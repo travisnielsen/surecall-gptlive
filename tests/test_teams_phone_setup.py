@@ -1,0 +1,238 @@
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+TENANT = "11111111-1111-1111-1111-111111111111"
+OTHER = "22222222-2222-2222-2222-222222222222"
+SUB = "33333333-3333-3333-3333-333333333333"
+APP = "44444444-4444-4444-4444-444444444444"
+ACS = "55555555-5555-5555-5555-555555555555"
+ACCOUNT = "66666666-6666-6666-6666-666666666666"
+SP = "77777777-7777-7777-7777-777777777777"
+ACS_ARM = (
+    f"/subscriptions/{SUB}/resourceGroups/example/providers/"
+    "Microsoft.Communication/communicationServices/example"
+)
+BOT_ARM = (
+    f"/subscriptions/{SUB}/resourceGroups/example/providers/"
+    "Microsoft.BotService/botServices/example"
+)
+SCRIPT = Path(__file__).resolve().parents[1] / "tools/new-teams-resource-account.ps1"
+
+HARNESS = r"""
+$ErrorActionPreference = 'Stop'
+$global:operations = [System.Collections.Generic.List[string]]::new()
+$global:azureCalls = 0
+$global:state = '__STATE__'
+$global:connectCount = 0
+function az {
+    $global:azureCalls++
+    if ('__AZURE_FAIL__' -eq 'yes') { $global:LASTEXITCODE = 1; return }
+    $global:LASTEXITCODE = 0
+    if ($args[0] -eq 'account') {
+        return (@{ tenantId = '__AZURE_CONTEXT__'; id = '__SUB__' } | ConvertTo-Json -Compress)
+    }
+    if ($args[0] -eq 'ad' -and $args[1] -eq 'app') {
+        return (@{ appId = '__APP__'; audience = '__AUDIENCE__' } | ConvertTo-Json -Compress)
+    }
+    if ($args[0] -eq 'ad' -and $args[1] -eq 'sp') {
+        return (@{ appId = '__APP__'; id = '__SP__' } | ConvertTo-Json -Compress)
+    }
+    $resource = $args[3]
+    if ($resource -eq '__ACS_ARM__') {
+        return (@{ id = $resource; immutableId = '__ACS__' } | ConvertTo-Json -Compress)
+    }
+    if ($resource -eq '__BOT_ARM__') {
+        return (@{
+            id = $resource; appId = '__BOT_APP__'; appType = 'SingleTenant';
+            tenantId = '__TENANT__'; endpoint = 'https://eventgrid.azure.net'
+        } | ConvertTo-Json -Compress)
+    }
+    if ($resource -eq '__BOT_ARM__/channels/MsTeamsChannel') {
+        return (@{
+            id = $resource; channel = 'MsTeamsChannel'; enabled = $true;
+            calling = ('__CALLING__' -eq 'yes'); webhook = '__WEBHOOK__'
+        } | ConvertTo-Json -Compress)
+    }
+    throw 'Unexpected mocked Azure request.'
+}
+function Connect-MicrosoftTeams {
+    param($TenantId)
+    $global:connectCount++
+    if ('__RACE__' -eq 'yes' -and $global:connectCount -gt 1) { $global:state = 'bound' }
+    return @{ TenantId = '__TEAMS_CONTEXT__' }
+}
+function Get-CsOnlineApplicationInstance {
+    param($Identity)
+    if ($global:state -eq 'absent') { return }
+    if ($Identity -eq '__ACCOUNT__' -and '__TIMEOUT__' -eq 'yes') { return }
+    $acs = if ($global:state -eq 'bound') { '__ACCOUNT_ACS__' } else { '' }
+    return @{
+        ObjectId = '__ACCOUNT__'; UserPrincipalName = 'fixture@example.test';
+        ApplicationId = '__ACCOUNT_APP__'; AcsResourceId = $acs
+    }
+}
+function New-CsOnlineApplicationInstance {
+    param($UserPrincipalName, $ApplicationId, $DisplayName)
+    $global:operations.Add('create')
+    $global:state = 'new'
+    return @{ ObjectId = '__ACCOUNT__' }
+}
+function Set-CsOnlineApplicationInstance {
+    param($Identity, $ApplicationId, $AcsResourceId)
+    $global:operations.Add('associate')
+    $global:state = 'bound'
+}
+function Sync-CsOnlineApplicationInstance {
+    param($ObjectId, $ApplicationId, $AcsResourceId)
+    $global:operations.Add('sync')
+    if ('__SYNC_FAILURE__' -eq 'yes') { throw 'Demo sync failure.' }
+}
+function Start-Sleep { param($Seconds) }
+function Read-Host { param($Prompt) return '__CONFIRM__' }
+try {
+    & '__SCRIPT__' -AzureTenantId '__TENANT__' -TeamsTenantId '__TEAMS_TENANT__' `
+        -SubscriptionId '__SUB__' -ApplicationClientId '__APP__' `
+        -AcsResourceId '__ACS_ARM__' -BotResourceId '__BOT_ARM__' `
+        -ResourceAccountUpn 'fixture@example.test' -DisplayName 'Fixture' __OPT_IN__ __APPLY__
+    Write-Output "OPERATIONS:$($global:operations -join ',')"
+    Write-Output "AZURE_CALLS:$global:azureCalls"
+} catch {
+    Write-Output "ERROR:$($_.Exception.Message)"
+    Write-Output "OPERATIONS:$($global:operations -join ',')"
+    Write-Output "AZURE_CALLS:$global:azureCalls"
+    exit 1
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("pwsh"), "PowerShell is required for Teams checks")
+class TeamsSetupTests(unittest.TestCase):
+    def run_setup(self, **overrides: str) -> subprocess.CompletedProcess[str]:
+        values = {
+            "STATE": "absent",
+            "AZURE_CONTEXT": TENANT,
+            "TENANT": TENANT,
+            "TEAMS_TENANT": TENANT,
+            "TEAMS_CONTEXT": TENANT,
+            "SUB": SUB,
+            "APP": APP,
+            "BOT_APP": APP,
+            "ACCOUNT_APP": APP,
+            "AUDIENCE": "AzureADMyOrg",
+            "ACCOUNT_ACS": ACS,
+            "ACS": ACS,
+            "ACCOUNT": ACCOUNT,
+            "SP": SP,
+            "ACS_ARM": ACS_ARM,
+            "BOT_ARM": BOT_ARM,
+            "SCRIPT": str(SCRIPT),
+            "CONFIRM": "CREATE",
+            "APPLY": "",
+            "OPT_IN": "",
+            "TIMEOUT": "no",
+            "SYNC_FAILURE": "no",
+            "RACE": "no",
+            "AZURE_FAIL": "no",
+            "CALLING": "yes",
+            "WEBHOOK": "https://eventgrid.azure.net/",
+        }
+        values.update(overrides)
+        command = HARNESS
+        for key, value in values.items():
+            command = command.replace(f"__{key}__", value)
+        return subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    def test_default_and_matching_rerun_do_not_mutate(self) -> None:
+        for values in ({}, {"STATE": "bound", "APPLY": "-Apply"}):
+            with self.subTest(values=values):
+                result = self.run_setup(**values)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("OPERATIONS:", result.stdout)
+                self.assertNotIn("OPERATIONS:create", result.stdout)
+
+    def test_cross_tenant_wrong_context_and_conflicts_are_rejected(self) -> None:
+        for values in (
+            {"TEAMS_TENANT": OTHER},
+            {"AZURE_CONTEXT": OTHER},
+            {"TEAMS_CONTEXT": OTHER},
+            {"BOT_APP": OTHER},
+            {"AZURE_FAIL": "yes"},
+            {"CALLING": "no"},
+            {"WEBHOOK": "https://example.test/"},
+            {"STATE": "bound", "ACCOUNT_APP": OTHER},
+            {"STATE": "bound", "ACCOUNT_ACS": OTHER},
+            {"STATE": "new"},
+        ):
+            with self.subTest(values=values):
+                result = self.run_setup(**values, APPLY="-Apply")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("OPERATIONS:", result.stdout)
+                self.assertNotIn("OPERATIONS:create", result.stdout)
+
+    def test_cross_tenant_rejected_before_cloud_checks(self) -> None:
+        result = self.run_setup(TEAMS_TENANT=OTHER, APPLY="-Apply")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AZURE_CALLS:0", result.stdout)
+        self.assertIn("OPERATIONS:\n", result.stdout)
+
+    def test_cross_tenant_experiment_guards(self) -> None:
+        experiment = {
+            "TEAMS_TENANT": OTHER,
+            "TEAMS_CONTEXT": OTHER,
+            "OPT_IN": "-AllowUnverifiedCrossTenant",
+            "AUDIENCE": "AzureADMultipleOrgs",
+        }
+        result = self.run_setup(**experiment)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OPERATIONS:\n", result.stdout)
+        result = self.run_setup(**experiment, APPLY="-Apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OPERATIONS:create,associate,sync", result.stdout)
+        for extra in (
+            {"AUDIENCE": "AzureADMyOrg"},
+            {"CONFIRM": "no"},
+            {"TEAMS_CONTEXT": TENANT},
+            {"STATE": "bound", "ACCOUNT_APP": OTHER},
+            {"STATE": "new"},
+        ):
+            with self.subTest(extra=extra):
+                result = self.run_setup(**(experiment | extra), APPLY="-Apply")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("OPERATIONS:create", result.stdout)
+
+    def test_explicit_confirmation_and_second_preflight_are_required(self) -> None:
+        for values in ({"CONFIRM": "no"}, {"RACE": "yes"}):
+            with self.subTest(values=values):
+                result = self.run_setup(**values, APPLY="-Apply")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("OPERATIONS:", result.stdout)
+                self.assertNotIn("OPERATIONS:create", result.stdout)
+
+    def test_authorized_new_account_is_created_bound_and_synced(self) -> None:
+        result = self.run_setup(APPLY="-Apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OPERATIONS:create,associate,sync", result.stdout)
+        self.assertIn(ACCOUNT, result.stdout)
+
+    def test_propagation_timeout_and_sync_failure_are_visible(self) -> None:
+        for values, expected in (
+            ({"TIMEOUT": "yes"}, "OPERATIONS:create"),
+            ({"SYNC_FAILURE": "yes"}, "OPERATIONS:create,associate,sync"),
+        ):
+            with self.subTest(values=values):
+                result = self.run_setup(**values, APPLY="-Apply")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(expected, result.stdout)
+                self.assertIn("ERROR:", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "scripts": {
+    "build": "esbuild operator.js --bundle --minify --outfile=dist/operator.js"
+  },
+  "dependencies": {
+    "@azure/msal-browser": "5.32.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

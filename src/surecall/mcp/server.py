@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from opentelemetry.trace import Tracer
+
+from ..backend.table_store import Conflict, NotFound, TableStore, Unavailable
+
+logger = logging.getLogger(__name__)
+
+
+class CallContextUnavailable(Conflict):
+    pass
+
+
+def _require_trusted_call_context() -> None:
+    raise CallContextUnavailable("The request cannot be associated with a verified phone call")
+
+
+def create_server(store: TableStore, tracer: Tracer | None = None) -> FastMCP:
+    server = FastMCP(
+        "surecall",
+        instructions="A handoff request does not mean a call was transferred.",
+        host="0.0.0.0",
+        stateless_http=True,
+        json_response=True,
+    )
+
+    def run(name: str, operation: Callable[[], Any]) -> dict[str, Any]:
+        if tracer is not None:
+            with tracer.start_as_current_span(
+                name, record_exception=False, set_status_on_exception=False
+            ) as span:
+                result = evaluate(operation)
+                span.set_attribute("surecall.outcome", result["outcome"])
+                if result.get("reason") == "call_context_unavailable":
+                    span.set_attribute("surecall.reason", "call_context_unavailable")
+                if name == "report_hazard":
+                    span.set_attribute("surecall.transfer", "not_attempted")
+                return result
+        return evaluate(operation)
+
+    def evaluate(operation: Callable[[], Any]) -> dict[str, Any]:
+        try:
+            _require_trusted_call_context()
+            result = operation()
+            return {
+                "outcome": "not_found" if result is None or result == [] else "confirmed",
+                "result": result,
+            }
+        except CallContextUnavailable:
+            logger.warning("MCP operation blocked: trusted call context unavailable")
+            return {"outcome": "blocked", "reason": "call_context_unavailable"}
+        except NotFound:
+            return {"outcome": "not_found"}
+        except Conflict:
+            return {"outcome": "blocked"}
+        except (Unavailable, ValueError):
+            return {"outcome": "unavailable"}
+
+    def routine(operation: Callable[[], Any]) -> Any:
+        store.require_routine()
+        result = operation()
+        store.require_routine()
+        return result
+
+    @server.tool(structured_output=True)
+    def get_open_work_order(wo_id: str) -> dict[str, Any]:
+        """Find a work order, or return no result."""
+        return run("lookup_order", lambda: routine(lambda: store.get_order(wo_id)))
+
+    @server.tool(structured_output=True)
+    def get_caller_history(caller_phone: str) -> dict[str, Any]:
+        """Find a caller and open work orders."""
+        return run("lookup_caller", lambda: routine(lambda: store.caller_history(caller_phone)))
+
+    @server.tool(structured_output=True)
+    def set_issue(caller_phone: str, unit: str, summary: str) -> dict[str, Any]:
+        """Record a new or changed issue; it resets the required safety response."""
+        return run("set_issue", lambda: store.set_issue(caller_phone, unit, summary))
+
+    @server.tool(structured_output=True)
+    def record_safety(issue_revision: int, safe: bool) -> dict[str, Any]:
+        """Record the agent-reported answer to the safety question for the current issue."""
+        return run("record_safety", lambda: store.record_safety(issue_revision, safe))
+
+    @server.tool(structured_output=True)
+    def report_hazard() -> dict[str, Any]:
+        """Latch danger and request human attention; this does not transfer the call."""
+        return run("report_hazard", store.report_hazard)
+
+    @server.tool(structured_output=True)
+    def create_work_order(issue_revision: int, safety_revision: int) -> dict[str, Any]:
+        """Create or reconcile an order after the reported safety check."""
+        return run("create_order", lambda: store.create_order(issue_revision, safety_revision))
+
+    return server

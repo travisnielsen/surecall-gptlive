@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SureCall operator</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; max-width: 72rem; margin: auto; padding: 1rem; }
+    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; }
+    section { border: 1px solid #999; border-radius: .4rem; padding: 1rem; }
+    label { display: block; margin: .5rem 0; }
+    input, select, textarea { display: block; box-sizing: border-box; width: 100%; padding: .4rem; }
+    button { margin: .25rem .25rem .25rem 0; padding: .45rem .7rem; }
+    li { margin: .5rem 0; overflow-wrap: anywhere; }
+    #message { min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <h1>SureCall operator</h1>
+  <p>Demo only. Not for real callers or emergencies.</p>
+  <button id="signin" type="button">Sign in</button>
+  <button id="signout" type="button" hidden>Sign out</button>
+  <button id="refresh" type="button">Refresh</button>
+  <button id="arm" type="button">Arm 15-minute voice session</button>
+  <p id="message" role="status" aria-live="polite"></p>
+  <main>
+    <section>
+      <h2>Callers</h2>
+      <form id="caller-form">
+        <label>Original phone (only when updating or retrying)
+          <input name="originalPhone" maxlength="20">
+        </label>
+        <label>Phone <input name="callerPhone" required maxlength="20"></label>
+        <label>Unit <input name="unit" required maxlength="80"></label>
+        <label>Name <input name="caller" required maxlength="80"></label>
+        <label>Street name <input name="streetName" maxlength="80"></label>
+        <label>Street number <input name="streetNumber" maxlength="20"></label>
+        <label>Address guidance <input name="addressHelp" maxlength="120"></label>
+        <label>Postal code <input name="zipCode" maxlength="20"></label>
+        <label>Province code <input name="provinceCode" maxlength="20"></label>
+        <label>Province <input name="province" maxlength="80"></label>
+        <label>Municipality code <input name="municipalityCode" maxlength="20"></label>
+        <label>Municipality <input name="municipality" maxlength="80"></label>
+        <button type="submit">Save caller</button>
+        <button type="button" id="caller-new">New caller</button>
+        <button type="button" id="caller-delete">Delete original caller</button>
+      </form>
+      <ul id="callers"></ul>
+    </section>
+    <section>
+      <h2>Work orders</h2>
+      <form id="order-form">
+        <label>Caller <select name="callerPhone" required></select></label>
+        <label>Work-order ID (starts with OP-) <input name="woId" required maxlength="100"></label>
+        <label>Description <textarea name="description" required maxlength="512"></textarea></label>
+        <label>Status <input name="status" required maxlength="80" value="RECEPCIONADO"></label>
+        <button type="submit">Save order</button>
+        <button type="button" id="order-new">New order</button>
+      </form>
+      <ul id="orders"></ul>
+    </section>
+  </main>
+  <script src="/operator/operator.js" defer></script>
+</body>
+</html>
