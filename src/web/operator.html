@@ -5,12 +5,25 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SureCall operator</title>
   <style>
+    :root { color-scheme: dark; background: #0c1421; color: #edf3fa; }
     body { font: 16px system-ui, sans-serif; max-width: 72rem; margin: auto; padding: 1rem; }
-    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; }
-    section { border: 1px solid #999; border-radius: .4rem; padding: 1rem; }
+    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem; }
+    section { background: #172335; border: 1px solid #607188; border-radius: .4rem; padding: 1rem; }
     label { display: block; margin: .5rem 0; }
-    input, select, textarea { display: block; box-sizing: border-box; width: 100%; padding: .4rem; }
-    button { margin: .25rem .25rem .25rem 0; padding: .45rem .7rem; }
+    .caller-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 0 .75rem; }
+    .caller-row label { min-width: 0; margin: .25rem 0; }
+    input, select, textarea {
+      display: block; box-sizing: border-box; width: 100%; padding: .4rem;
+      background: #0c1421; color: #edf3fa; border: 1px solid #8494a9; border-radius: .2rem;
+    }
+    input::placeholder { color: #aab9ca; opacity: 1; }
+    button {
+      margin: .25rem .25rem .25rem 0; padding: .45rem .7rem; color: #fff;
+      background: #304967; border: 1px solid #8195ac; border-radius: .25rem; cursor: pointer;
+    }
+    button:hover { background: #405e80; }
+    :focus-visible { outline: 3px solid #ffc45b; outline-offset: 2px; }
+    .hint { display: block; color: #c1ccda; font-size: .9rem; margin-top: .3rem; }
     li { margin: .5rem 0; overflow-wrap: anywhere; }
     #message { min-height: 1.5rem; }
   </style>
@@ -27,20 +40,41 @@
     <section>
       <h2>Callers</h2>
       <form id="caller-form">
-        <label>Original phone (only when updating or retrying)
-          <input name="originalPhone" maxlength="20">
-        </label>
-        <label>Phone <input name="callerPhone" required maxlength="20"></label>
-        <label>Unit <input name="unit" required maxlength="80"></label>
-        <label>Name <input name="caller" required maxlength="80"></label>
-        <label>Street name <input name="streetName" maxlength="80"></label>
-        <label>Street number <input name="streetNumber" maxlength="20"></label>
+        <div class="caller-row">
+          <label>Original phone
+            <input name="originalPhone" type="tel" inputmode="tel" maxlength="32"
+              placeholder="As saved, e.g. 12025550123" aria-describedby="original-phone-hint">
+            <span class="hint" id="original-phone-hint">
+              For edits or retries, use the stored number, including its country code if shown.
+            </span>
+          </label>
+          <label>Phone
+            <input name="callerPhone" type="tel" inputmode="tel" required maxlength="32"
+              placeholder="(202) 555-0123" aria-describedby="caller-phone-hint">
+            <span class="hint" id="caller-phone-hint">
+              US: (202) 555-0123. International: +44 20 7946 0958.
+              Country code 1 is added to 10-digit US numbers.
+            </span>
+          </label>
+        </div>
+        <div class="caller-row">
+          <label>Unit <input name="unit" required maxlength="80"></label>
+          <label>Name <input name="caller" required maxlength="80"></label>
+        </div>
+        <div class="caller-row">
+          <label>Street name <input name="streetName" maxlength="80"></label>
+          <label>Street number <input name="streetNumber" maxlength="20"></label>
+        </div>
         <label>Address guidance <input name="addressHelp" maxlength="120"></label>
-        <label>Postal code <input name="zipCode" maxlength="20"></label>
-        <label>Province code <input name="provinceCode" maxlength="20"></label>
-        <label>Province <input name="province" maxlength="80"></label>
-        <label>Municipality code <input name="municipalityCode" maxlength="20"></label>
-        <label>Municipality <input name="municipality" maxlength="80"></label>
+        <div class="caller-row">
+          <label>Postal code <input name="zipCode" maxlength="20"></label>
+          <label>Province code <input name="provinceCode" maxlength="20"></label>
+          <label>Province <input name="province" maxlength="80"></label>
+        </div>
+        <div class="caller-row">
+          <label>Municipality code <input name="municipalityCode" maxlength="20"></label>
+          <label>Municipality <input name="municipality" maxlength="80"></label>
+        </div>
         <button type="submit">Save caller</button>
         <button type="button" id="caller-new">New caller</button>
         <button type="button" id="caller-delete">Delete original caller</button>

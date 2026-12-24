@@ -9,14 +9,16 @@ speech, or transfer the caller. It is not a working voice-order workflow.
 
 Local source includes a FastAPI/streamable-MCP host, persistent Azure Tables
 adapter, single-caller policy, sanitized Azure Monitor spans, candidate
-Terraform and Foundry definitions. These are **not deployed or validated in
-Azure**. The original creation-disabled stdio experiment remains available
+Terraform and Foundry definitions. Their live integrations require separate
+validation. The original creation-disabled stdio experiment remains available
 separately for its existing tests.
 
-Source is organized under `src/`: `surecall/api` hosts the HTTP API,
-`surecall/mcp` contains the MCP adapters, `surecall/backend`
-holds shared logic and storage, and `web` contains the operator interface.
-The same Container App serves the API, MCP endpoint, and built web interface.
+Source is organized under `src/`: `surecall_backend` hosts the HTTP API, MCP
+adapters, shared logic and storage; `surecall_gateway` contains the candidate
+call/media bridge; and `web` contains the operator interface. The backend
+Container App serves the API, MCP endpoint, and built web interface. The
+gateway uses a separate image and Container App and is part of the standard
+deployment. Its Event Grid route remains separately gated.
 The Terraform candidate uses a VNet-integrated Container App and private Table
 Storage. Terraform manages the Foundry MCP connection and agent definitions;
 it can select the Azure MCP endpoint or an authenticated local backend through
@@ -35,13 +37,15 @@ the [detailed architecture](docs/architecture.md),
 [deployment and test guide](docs/deployment.md),
 [evaluation scenarios](docs/evaluation.md), and
 [Teams Phone setup](docs/teams-phone.md). Terraform, model availability,
-capacity, image registry, Key Vault, Foundry connections and routing require
+capacity, image registry, Foundry connections and routing require
 further validation and separate deployment approval.
 
 For persistent local Table Storage, see the
 [WSL Azurite setup](voice/backend-integration.md#local-azurite-storage).
-The [backend environment template](.env.example) is used for local setup; the
-operator page receives its configuration from the backend.
+Separate [backend](src/surecall_backend/.env.example) and
+[gateway](src/surecall_gateway/.env.example) environment templates document
+local configuration and its current limitations. The operator page receives
+its configuration from the backend.
 
 Customer-specific working material belongs in `.private/`, which is excluded
 from Git and container build contexts.

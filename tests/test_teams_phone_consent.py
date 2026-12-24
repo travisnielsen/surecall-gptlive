@@ -29,7 +29,11 @@ function az {
     return (@{ id = '__ACS_ARM__'; immutableId = '__ACS__'; host = '__HOST__' } |
         ConvertTo-Json -Compress)
 }
-function Connect-MicrosoftTeams { param($TenantId) return @{ TenantId = '__TEAMS_CONTEXT__' } }
+function Connect-MicrosoftTeams {
+    param($TenantId, [switch]$UseDeviceAuthentication)
+    return @{ TenantId = '__TEAMS_CONTEXT__' }
+}
+function Get-CsTenant { return @{ TenantId = '__TEAMS_CONTEXT__' } }
 function Get-CsOnlineApplicationInstance {
     param($Identity)
     return @{

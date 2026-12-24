@@ -1,10 +1,13 @@
 import { InteractionRequiredAuthError, PublicClientApplication } from "@azure/msal-browser";
+import { normalizeCallerPhone, normalizeOriginalPhone } from "./phone.mjs";
 
 const byId = (id) => document.getElementById(id);
 const callerForm = byId("caller-form");
 const orderForm = byId("order-form");
 const callerSelect = orderForm.elements.namedItem("callerPhone");
 const orderIdInput = orderForm.elements.namedItem("woId");
+const originalPhoneInput = callerForm.elements.namedItem("originalPhone");
+const callerPhoneInput = callerForm.elements.namedItem("callerPhone");
 let originalOrder = null;
 let auth = null;
 let config;
@@ -70,6 +73,24 @@ function button(label, action) {
 
 function resetCaller() {
   callerForm.reset();
+  originalPhoneInput.setCustomValidity("");
+  callerPhoneInput.setCustomValidity("");
+}
+
+function validPhone(input, normalize) {
+  try {
+    const value = normalize(input.value);
+    input.setCustomValidity("");
+    return value;
+  } catch (error) {
+    input.setCustomValidity(error instanceof Error ? error.message : "Invalid phone number.");
+    input.reportValidity();
+    throw error;
+  }
+}
+
+for (const input of [originalPhoneInput, callerPhoneInput]) {
+  input.addEventListener("input", () => input.setCustomValidity(""));
 }
 
 function resetOrder() {
@@ -100,7 +121,7 @@ async function refresh() {
     const item = document.createElement("li");
     item.append(document.createTextNode(option.textContent));
     item.append(button("Edit", () => {
-      callerForm.reset();
+      resetCaller();
       callerForm.elements.namedItem("originalPhone").value = caller.callerPhone;
       for (const [key, value] of Object.entries(caller)) {
         const field = callerForm.elements.namedItem(key);
@@ -148,7 +169,8 @@ async function refresh() {
 
 callerForm.addEventListener("submit", run(async () => {
   const values = formValues(callerForm);
-  const phone = values.originalPhone;
+  const phone = validPhone(originalPhoneInput, normalizeOriginalPhone);
+  values.callerPhone = validPhone(callerPhoneInput, (value) => normalizeCallerPhone(value, phone));
   delete values.originalPhone;
   await request(phone ? `/api/callers/${encodeURIComponent(phone)}` : "/api/callers",
     phone ? "PUT" : "POST", values);
@@ -173,7 +195,7 @@ orderForm.addEventListener("submit", run(async () => {
 }));
 byId("caller-new").addEventListener("click", resetCaller);
 byId("caller-delete").addEventListener("click", run(async () => {
-  const phone = callerForm.elements.namedItem("originalPhone").value.trim();
+  const phone = validPhone(originalPhoneInput, normalizeOriginalPhone);
   if (!phone) throw new Error("Enter the original phone to delete or retry deletion.");
   if (!confirm("Delete this caller and all linked work orders?")) return;
   await request(`/api/callers/${encodeURIComponent(phone)}`, "DELETE");

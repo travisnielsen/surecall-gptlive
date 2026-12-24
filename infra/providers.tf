@@ -22,7 +22,7 @@ terraform {
 }
 
 provider "azuread" {
-  tenant_id = var.teams_phone_azure_tenant_id
+  tenant_id = var.azure_tenant_id
 }
 
 provider "azurerm" {

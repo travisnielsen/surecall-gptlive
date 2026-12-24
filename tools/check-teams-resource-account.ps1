@@ -2,14 +2,13 @@ param(
     [Parameter(Mandatory)][guid]$TeamsTenantId,
     [Parameter(Mandatory)][guid]$ApplicationClientId,
     [Parameter(Mandatory)][guid]$AcsImmutableId,
-    [Parameter(Mandatory)][string]$ResourceAccountUpn
+    [Parameter(Mandatory)][string]$ResourceAccountUpn,
+    [hashtable]$TeamsSession = @{}
 )
 
 $ErrorActionPreference = 'Stop'
-$tenant = @(Connect-MicrosoftTeams -TenantId $TeamsTenantId)
-if ($tenant.Count -ne 1 -or [string]$tenant[0].TenantId -ne [string]$TeamsTenantId) {
-    throw 'The connected Teams tenant does not match the requested tenant.'
-}
+& (Join-Path $PSScriptRoot 'connect-teams-tenant.ps1') `
+    -TeamsTenantId $TeamsTenantId -TeamsSession $TeamsSession
 $accounts = @(Get-CsOnlineApplicationInstance -Identity $ResourceAccountUpn)
 if ($accounts.Count -ne 1 -or $null -eq $accounts[0]) {
     throw 'Expected exactly one existing resource account; no changes were made.'

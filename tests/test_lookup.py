@@ -1,6 +1,6 @@
 import unittest
 
-from surecall.backend.lookup import (
+from surecall_backend.backend.lookup import (
     Caller,
     InMemoryLookup,
     LookupStatus,

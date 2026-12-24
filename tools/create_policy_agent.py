@@ -5,7 +5,12 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse
 
-from azure.ai.projects.models import MCPTool, PromptAgentDefinition
+from azure.ai.projects.models import (
+    MCPTool,
+    PromptAgentDefinition,
+    PromptAgentDefinitionTextOptions,
+    TextResponseFormatText,
+)
 
 TOOLS = json.loads(
     (Path(__file__).resolve().parents[1] / "voice/backend-tools.json").read_text(encoding="utf-8")
@@ -25,6 +30,7 @@ def build_definition(model: str, server_url: str, connection: str) -> PromptAgen
     return PromptAgentDefinition(
         model=model,
         instructions=instructions,
+        text=PromptAgentDefinitionTextOptions(format=TextResponseFormatText()),
         tools=[
             MCPTool(
                 server_label="surecall",

@@ -2,6 +2,7 @@ resource "azurerm_container_app_environment" "backend" {
   name                       = "${local.prefix}-env"
   resource_group_name        = azurerm_resource_group.main.name
   location                   = azurerm_resource_group.main.location
+  logs_destination           = "log-analytics"
   log_analytics_workspace_id = azurerm_log_analytics_workspace.backend.id
   infrastructure_subnet_id   = azurerm_subnet.container_apps.id
   tags                       = local.tags
@@ -26,14 +27,8 @@ resource "azurerm_container_app" "backend" {
   }
 
   registry {
-    server   = var.backend_registry_server
+    server   = azurerm_container_registry.backend.login_server
     identity = azurerm_user_assigned_identity.backend.id
-  }
-
-  secret {
-    name                = "diagnostic-hmac-key"
-    identity            = azurerm_user_assigned_identity.backend.id
-    key_vault_secret_id = var.backend_diagnostic_secret_id
   }
 
   secret {
@@ -46,7 +41,7 @@ resource "azurerm_container_app" "backend" {
     max_replicas = 1
     container {
       name   = "backend"
-      image  = var.backend_container_image
+      image  = "${azurerm_container_registry.backend.login_server}/surecall-gptlive@${var.backend_image_digest == null ? "" : var.backend_image_digest}"
       cpu    = 0.5
       memory = "1Gi"
 
@@ -71,6 +66,10 @@ resource "azurerm_container_app" "backend" {
         value = "entra"
       }
       env {
+        name  = "LOG_LEVEL"
+        value = var.backend_log_level
+      }
+      env {
         name  = "ENTRA_TENANT_ID"
         value = data.azuread_client_config.backend.tenant_id
       }
@@ -90,13 +89,15 @@ resource "azurerm_container_app" "backend" {
         name  = "FOUNDRY_MCP_CLIENT_ID"
         value = data.azuread_service_principal.foundry_project.client_id
       }
-      env {
-        name        = "DIAGNOSTIC_HMAC_KEY"
-        secret_name = "diagnostic-hmac-key"
-      }
-      env {
-        name  = "DIAGNOSTIC_RUN_LABEL"
-        value = var.backend_diagnostic_run_label
+      dynamic "env" {
+        for_each = var.enable_gateway ? {
+          GATEWAY_MCP_PRINCIPAL_ID = azurerm_user_assigned_identity.gateway[0].principal_id
+          GATEWAY_MCP_CLIENT_ID    = azurerm_user_assigned_identity.gateway[0].client_id
+        } : {}
+        content {
+          name  = env.key
+          value = env.value
+        }
       }
       liveness_probe {
         transport = "HTTP"
@@ -126,11 +127,17 @@ resource "azurerm_container_app" "backend" {
     azurerm_role_assignment.table_data,
     azurerm_role_assignment.table_create,
     azurerm_role_assignment.registry_pull,
-    azurerm_role_assignment.vault_secrets,
     azurerm_private_endpoint.table,
     azurerm_private_dns_zone_virtual_network_link.table,
     azurerm_subnet_nat_gateway_association.container_apps,
     azurerm_subnet_network_security_group_association.container_apps,
     azurerm_subnet_network_security_group_association.private_endpoints,
   ]
+
+  lifecycle {
+    precondition {
+      condition     = var.backend_image_digest != null
+      error_message = "Build the backend image and supply backend_image_digest before deploying the Container App."
+    }
+  }
 }

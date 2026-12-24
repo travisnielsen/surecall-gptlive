@@ -56,3 +56,26 @@ resource "azurerm_cognitive_deployment" "backend" {
     capacity = var.backend_model_capacity
   }
 }
+
+resource "azurerm_cognitive_deployment" "backend_gpt54" {
+  name                 = var.backend_gpt54_deployment_name
+  cognitive_account_id = azurerm_cognitive_account.foundry.id
+
+  model {
+    format  = "OpenAI"
+    name    = "gpt-5.4"
+    version = var.backend_gpt54_model_version
+  }
+
+  sku {
+    name     = var.backend_gpt54_model_sku
+    capacity = var.backend_gpt54_model_capacity
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.backend_gpt54_deployment_name != var.backend_deployment_name
+      error_message = "The GPT-5.4 and existing backend deployment names must be distinct."
+    }
+  }
+}

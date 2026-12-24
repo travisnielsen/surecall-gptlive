@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import hmac
 import ipaddress
 import logging
 import os
-import re
 from contextlib import asynccontextmanager
-from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from azure.data.tables import TableClient, TableServiceClient
 from azure.identity import ManagedIdentityCredential
@@ -24,6 +21,7 @@ from starlette.responses import Response
 
 from ..auth import Authorizer, EntraAuthorizer
 from ..backend.table_store import Conflict, DemoError, NotFound, TableStore, Unavailable
+from ..diagnostics import configure_logging, debug_event, logger, request_metadata
 from ..mcp.server import create_server
 from ..telemetry import azure_tracer
 
@@ -77,18 +75,8 @@ def create_app(
     *,
     authorizer: Authorizer | None,
     tracer: Tracer | None = None,
-    diagnostic_key: str | None = None,
-    diagnostic_run: str | None = None,
     operator_config: dict[str, str] | None = None,
 ) -> FastAPI:
-    if bool(diagnostic_key) != bool(diagnostic_run):
-        raise ValueError("diagnostic run and key must be configured together")
-    if diagnostic_key and (
-        len(diagnostic_key) < 32
-        or not diagnostic_key.isascii()
-        or not re.fullmatch(r"[a-zA-Z0-9_-]{1,32}", diagnostic_run or "")
-    ):
-        raise ValueError("invalid diagnostic run or key")
     logging.getLogger("azure").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     server = create_server(store, tracer)
@@ -131,17 +119,24 @@ def create_app(
                     mcp=request.url.path.rstrip("/") == "/mcp",
                 )
                 if status != 200:
+                    if request.url.path.rstrip("/") == "/mcp":
+                        debug_event("mcp_auth_rejected", status=status)
                     return JSONResponse(
                         {"detail": "Authentication or authorization failed"}, status_code=status
                     )
-            if (
-                request.url.path.rstrip("/") == "/mcp"
-                and tracer and diagnostic_key and diagnostic_run
-            ):
+            is_mcp = request.url.path.rstrip("/") == "/mcp"
+            if is_mcp and logger.isEnabledFor(logging.DEBUG):
+                request.state.diagnostic_id = uuid4().hex
+                debug_event(
+                    "mcp_request",
+                    diagnostic_id=request.state.diagnostic_id,
+                    method=request.method,
+                    **request_metadata(request.headers),
+                )
+            if is_mcp and tracer:
                 with tracer.start_as_current_span(
                     "mcp_request", record_exception=False, set_status_on_exception=False
                 ) as span:
-                    span.set_attribute("surecall.diagnostic_run", diagnostic_run)
                     for header in (
                         "baggage",
                         "tracestate",
@@ -149,29 +144,30 @@ def create_app(
                         "x-ms-foundry-baggage",
                         "x-ms-conversation-id",
                         "x-ms-call-id",
+                        "traceparent",
+                        "x-ms-client-request-id",
                     ):
                         span.set_attribute(f"surecall.{header}.present", header in request.headers)
-                    for header in ("traceparent", "x-ms-client-request-id"):
-                        value = request.headers.get(header)
-                        span.set_attribute(f"surecall.{header}.present", value is not None)
-                        if value is not None and len(value) <= 256:
-                            fingerprint = hmac.new(
-                                diagnostic_key.encode(), value.encode(), sha256
-                            ).hexdigest()
-                            span.set_attribute(f"surecall.{header}.fingerprint", fingerprint)
                     context = TraceContextTextMapPropagator().extract(dict(request.headers))
                     incoming = get_current_span(context).get_span_context()
                     span.set_attribute("surecall.traceparent.valid", incoming.is_valid)
-                    if incoming.is_valid:
-                        trace_id = f"{incoming.trace_id:032x}"
-                        fingerprint = hmac.new(
-                            diagnostic_key.encode(), trace_id.encode(), sha256
-                        ).hexdigest()
-                        span.set_attribute("surecall.incoming_trace_id.fingerprint", fingerprint)
                     response = await call_next(request)
                     span.set_attribute("http.response.status_code", response.status_code)
+                    if logger.isEnabledFor(logging.DEBUG):
+                        debug_event(
+                            "mcp_response",
+                            diagnostic_id=request.state.diagnostic_id,
+                            status=response.status_code,
+                        )
                     return response
-            return await call_next(request)
+            response = await call_next(request)
+            if is_mcp and logger.isEnabledFor(logging.DEBUG):
+                debug_event(
+                    "mcp_response",
+                    diagnostic_id=request.state.diagnostic_id,
+                    status=response.status_code,
+                )
+            return response
 
     app.add_middleware(Authentication)
 
@@ -284,6 +280,7 @@ def create_app(
 
 
 def app_from_environment() -> FastAPI:
+    configure_logging()
     endpoint = os.environ["TABLES_ENDPOINT"]
     table_name = os.environ["TABLES_NAME"]
     storage_mode = os.environ.get("TABLES_AUTH_MODE", "managed_identity")
@@ -303,13 +300,9 @@ def app_from_environment() -> FastAPI:
             "UseDevelopmentStorage=true", table_name=table_name
         ).credential
         insights = os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
-        diagnostic_key = os.environ.get("DIAGNOSTIC_HMAC_KEY")
-        diagnostic_run = os.environ.get("DIAGNOSTIC_RUN_LABEL")
     elif storage_mode == "managed_identity":
         credential = ManagedIdentityCredential(client_id=os.environ.get("AZURE_CLIENT_ID"))
         insights = os.environ["APPLICATIONINSIGHTS_CONNECTION_STRING"]
-        diagnostic_key = os.environ["DIAGNOSTIC_HMAC_KEY"]
-        diagnostic_run = os.environ["DIAGNOSTIC_RUN_LABEL"]
     else:
         raise ValueError("TABLES_AUTH_MODE must be managed_identity or azurite")
     auth_mode = os.environ.get("AUTH_MODE", "entra")
@@ -319,6 +312,8 @@ def app_from_environment() -> FastAPI:
             os.environ["ENTRA_API_CLIENT_ID"],
             os.environ["FOUNDRY_MCP_PRINCIPAL_ID"],
             os.environ["FOUNDRY_MCP_CLIENT_ID"],
+            os.environ.get("GATEWAY_MCP_PRINCIPAL_ID"),
+            os.environ.get("GATEWAY_MCP_CLIENT_ID"),
         )
         operator_config = {
             "authMode": "entra",
@@ -342,7 +337,5 @@ def app_from_environment() -> FastAPI:
         TableStore(table, azurite=storage_mode == "azurite"),
         authorizer=authorizer,
         tracer=azure_tracer(insights) if insights is not None else None,
-        diagnostic_key=diagnostic_key,
-        diagnostic_run=diagnostic_run,
         operator_config=operator_config,
     )

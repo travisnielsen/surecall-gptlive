@@ -8,6 +8,8 @@ param(
     [Parameter(Mandatory)][string]$BotResourceId,
     [Parameter(Mandatory)][string]$ResourceAccountUpn,
     [Parameter(Mandatory)][string]$DisplayName,
+    [guid]$ResumeResourceAccountObjectId,
+    [hashtable]$TeamsSession = @{},
     [switch]$AllowUnverifiedCrossTenant,
     [switch]$Apply
 )
@@ -15,6 +17,10 @@ param(
 $ErrorActionPreference = 'Stop'
 foreach ($id in @($AzureTenantId, $TeamsTenantId, $SubscriptionId, $ApplicationClientId)) {
     if ($id -eq [guid]::Empty) { throw 'Tenant, subscription and application IDs must be nonempty GUIDs.' }
+}
+if ($PSBoundParameters.ContainsKey('ResumeResourceAccountObjectId') -and
+    $ResumeResourceAccountObjectId -eq [guid]::Empty) {
+    throw 'ResumeResourceAccountObjectId must be a nonempty GUID.'
 }
 if ($AzureTenantId -ne $TeamsTenantId -and -not $AllowUnverifiedCrossTenant) {
     throw 'Cross-tenant setup requires -AllowUnverifiedCrossTenant.'
@@ -104,18 +110,22 @@ function Get-VerifiedContext {
         throw 'Azure Bot Teams calling channel is not enabled as expected.'
     }
     Assert-EventGridUrl ([string]$channel.webhook)
-    $connection = @(Connect-MicrosoftTeams -TenantId $TeamsTenantId)
-    if ($connection.Count -ne 1 -or [string]$connection[0].TenantId -ne [string]$TeamsTenantId) {
-        throw 'The connected Teams tenant does not match the requested tenant.'
-    }
+    & (Join-Path $PSScriptRoot 'connect-teams-tenant.ps1') `
+        -TeamsTenantId $TeamsTenantId -TeamsSession $TeamsSession
     return $immutableId
 }
 
 function Get-ResourceAccount {
-    param([string]$Identity)
+    param([string]$Identity, [switch]$AllowAdminApiPropagation)
     try { return @(Get-CsOnlineApplicationInstance -Identity $Identity -ErrorAction Stop) }
     catch {
-        if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+        if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound -or
+            ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::InvalidOperation -and
+             $_.FullyQualifiedErrorId -ceq 'NotFound,Microsoft.Teams.ConfigAPI.Cmdlets.Generated.Cmdlets.GetCsOnlineApplicationInstanceV2_Get' -and
+             $_.Exception.GetType().FullName -ceq 'Microsoft.Teams.ConfigAPI.Cmdlets.Generated.Runtime.UndeclaredResponseException' -and
+             ($_.Exception.Message -ceq 'userId was not found' -or
+              ($AllowAdminApiPropagation -and
+               $_.Exception.Message -ieq "user $Identity was not found in AdminApi.")))) {
             return @()
         }
         throw
@@ -140,9 +150,52 @@ function Assert-Account {
     return $objectId
 }
 
+function Complete-ResourceAccount {
+    param($Account, [guid]$ImmutableId, [guid]$ObjectId)
+    [void](Assert-Account $Account $ImmutableId $ObjectId $true)
+    if ([string]$Account.AcsResourceId -ne [string]$ImmutableId) {
+        Set-CsOnlineApplicationInstance -Identity $ObjectId -ApplicationId $ApplicationClientId `
+            -AcsResourceId $ImmutableId -ErrorAction Stop | Out-Null
+    }
+    Sync-CsOnlineApplicationInstance -ObjectId $ObjectId -ApplicationId $ApplicationClientId `
+        -AcsResourceId $ImmutableId -ErrorAction Stop | Out-Null
+    $final = @(Get-ResourceAccount ([string]$ObjectId))
+    if ($final.Count -ne 1) { throw 'Could not verify the completed account; inspect it manually.' }
+    [void](Assert-Account $final[0] $ImmutableId $ObjectId $false)
+}
+
 $immutableId = Get-VerifiedContext
 $existing = @(Get-ResourceAccount $ResourceAccountUpn)
 if ($existing.Count -gt 1) { throw 'Resource-account lookup is ambiguous.' }
+if ($PSBoundParameters.ContainsKey('ResumeResourceAccountObjectId')) {
+    if ($existing.Count -ne 1) { throw 'The resource account to resume was not found.' }
+    [void](Assert-Account $existing[0] $immutableId $ResumeResourceAccountObjectId $true)
+    if ($null -eq $existing[0].PSObject.Properties['AcsResourceId']) {
+        throw 'The resource account ACS association could not be verified.'
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$existing[0].AcsResourceId)) {
+        throw 'The account is already associated with ACS; inspect it before proceeding.'
+    }
+    Write-Output "Proposed: associate and synchronize existing resource account $ResumeResourceAccountObjectId; no account will be created."
+    if (-not $Apply) { return }
+    if ((Read-Host 'Type RESUME to authorize this change') -cne 'RESUME') {
+        throw 'Authorization not confirmed; no changes made.'
+    }
+    $confirmedId = Get-VerifiedContext
+    if ($confirmedId -ne $immutableId) { throw 'ACS immutable ID changed after confirmation; stopping.' }
+    $confirmed = @(Get-ResourceAccount $ResourceAccountUpn)
+    if ($confirmed.Count -ne 1) { throw 'Resource account changed after confirmation; stopping.' }
+    [void](Assert-Account $confirmed[0] $immutableId $ResumeResourceAccountObjectId $true)
+    if ($null -eq $confirmed[0].PSObject.Properties['AcsResourceId']) {
+        throw 'The resource account ACS association could not be verified.'
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$confirmed[0].AcsResourceId)) {
+        throw 'Resource account association changed after confirmation; stopping.'
+    }
+    Complete-ResourceAccount $confirmed[0] $immutableId $ResumeResourceAccountObjectId
+    Write-Output "Existing account associated and verified. Foundry binding GUID: $ResumeResourceAccountObjectId"
+    return
+}
 if ($existing.Count -eq 1) {
     $objectId = Assert-Account $existing[0] $immutableId ([guid]::Empty) $false
     Write-Output "Matching account exists; no changes made. Foundry binding GUID: $objectId"
@@ -165,9 +218,10 @@ $createdId = [guid]::Empty
 if (-not [guid]::TryParse([string]$created.ObjectId, [ref]$createdId) -or $createdId -eq [guid]::Empty) {
     throw 'Created account did not return an object ID; inspect it manually before retrying.'
 }
+Write-Output "Created resource-account object ID: $createdId. If setup fails, inspect it before retrying."
 $visible = $null
 for ($attempt = 0; $attempt -lt 10; $attempt++) {
-    $matches = @(Get-ResourceAccount ([string]$createdId))
+    $matches = @(Get-ResourceAccount ([string]$createdId) -AllowAdminApiPropagation)
     if ($matches.Count -gt 1) { throw 'Created resource-account lookup is ambiguous; stop and inspect.' }
     if ($matches.Count -eq 1) { $visible = $matches[0]; break }
     if ($attempt -lt 9) { Start-Sleep -Seconds 30 }
@@ -175,14 +229,5 @@ for ($attempt = 0; $attempt -lt 10; $attempt++) {
 if ($null -eq $visible) {
     throw 'Created account did not propagate within 270 seconds; inspect it manually before retrying.'
 }
-[void](Assert-Account $visible $immutableId $createdId $true)
-if ([string]$visible.AcsResourceId -ne [string]$immutableId) {
-    Set-CsOnlineApplicationInstance -Identity $createdId -ApplicationId $ApplicationClientId `
-        -AcsResourceId $immutableId -ErrorAction Stop | Out-Null
-}
-Sync-CsOnlineApplicationInstance -ObjectId $createdId -ApplicationId $ApplicationClientId `
-    -AcsResourceId $immutableId -ErrorAction Stop | Out-Null
-$final = @(Get-ResourceAccount ([string]$createdId))
-if ($final.Count -ne 1) { throw 'Could not verify the completed account; inspect it manually.' }
-[void](Assert-Account $final[0] $immutableId $createdId $false)
+Complete-ResourceAccount $visible $immutableId $createdId
 Write-Output "Account created and verified. Foundry binding GUID: $createdId"

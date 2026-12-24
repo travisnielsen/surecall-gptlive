@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][guid]$AcsImmutableId,
     [Parameter(Mandatory)][string]$ResourceAccountUpn,
     [Parameter(Mandatory)][string]$PhoneNumber,
+    [hashtable]$TeamsSession = @{},
     [switch]$RequireExisting,
     [switch]$Apply
 )
@@ -18,7 +19,7 @@ if ($PhoneNumber -cnotmatch '^\+[1-9][0-9]{1,14}$') {
 function Get-NumberState {
     $account = & (Join-Path $PSScriptRoot 'check-teams-resource-account.ps1') `
         -TeamsTenantId $TeamsTenantId -ApplicationClientId $ApplicationClientId `
-        -AcsImmutableId $AcsImmutableId -ResourceAccountUpn $ResourceAccountUpn
+        -AcsImmutableId $AcsImmutableId -ResourceAccountUpn $ResourceAccountUpn -TeamsSession $TeamsSession
     $numbers = @(Get-CsPhoneNumberAssignment -TelephoneNumber $PhoneNumber -ErrorAction Stop)
     if ($numbers.Count -ne 1) {
         throw 'Expected exactly one available Teams service number; inspect the number manually.'

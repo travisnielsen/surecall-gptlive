@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][guid]$ApplicationClientId,
     [Parameter(Mandatory)][string]$AcsResourceId,
     [Parameter(Mandatory)][string]$ResourceAccountUpn,
+    [hashtable]$TeamsSession = @{},
     [switch]$AllowUnverifiedCrossTenant,
     [switch]$RequireExisting,
     [switch]$Apply
@@ -75,7 +76,7 @@ function Get-VerifiedTarget {
     }
     $account = & (Join-Path $PSScriptRoot 'check-teams-resource-account.ps1') `
         -TeamsTenantId $TeamsTenantId -ApplicationClientId $ApplicationClientId `
-        -AcsImmutableId $immutableId -ResourceAccountUpn $ResourceAccountUpn
+        -AcsImmutableId $immutableId -ResourceAccountUpn $ResourceAccountUpn -TeamsSession $TeamsSession
     return [pscustomobject]@{
         HostName = $hostName
         ImmutableId = $immutableId

@@ -66,7 +66,12 @@ $global:operations = [System.Collections.Generic.List[string]]::new()
 $global:assigned = '__ASSIGNED__'
 $global:connections = 0
 function Connect-MicrosoftTeams {
-    param($TenantId)
+    param($TenantId, [switch]$UseDeviceAuthentication)
+    $global:connections++
+    if ('__RACE__' -eq 'yes' -and $global:connections -gt 1) { $global:assigned = '__OTHER__' }
+    return @{ TenantId = '__CONTEXT__' }
+}
+function Get-CsTenant {
     $global:connections++
     if ('__RACE__' -eq 'yes' -and $global:connections -gt 1) { $global:assigned = '__OTHER__' }
     return @{ TenantId = '__CONTEXT__' }
@@ -112,12 +117,15 @@ try {
 FLOW_HARNESS = r"""
 $ErrorActionPreference = 'Stop'
 $global:operations = [System.Collections.Generic.List[string]]::new()
-$global:account = '__INITIAL__' -eq 'ready'
-$global:bound = $global:account
-$global:licensed = $global:account
-$global:number = $global:account
-$global:consent = $global:account -and '__NO_CONSENT__' -ne 'yes'
-$global:location = if ($global:account) { 'US' } else { '' }
+$global:account = '__INITIAL__' -in @('ready', 'partial')
+$global:bound = '__INITIAL__' -eq 'ready'
+$global:licensed = $global:bound
+$global:number = $global:bound
+$global:consent = $global:bound -and '__NO_CONSENT__' -ne 'yes'
+$global:location = if ($global:licensed) { 'US' } else { '' }
+$global:expectedUpn = '__EXPECTED_UPN__'
+$global:teamsConnections = 0
+$global:tenantChecks = 0
 function terraform {
     $global:LASTEXITCODE = 0
     return (@{
@@ -133,7 +141,9 @@ function uv {
 function az {
     $global:LASTEXITCODE = 0
     if ($args[0] -eq 'account') {
-        return (@{ tenantId = '__TENANT__'; id = '__SUB__' } | ConvertTo-Json -Compress)
+        if ('__AZ_ACCOUNT__' -eq 'error') { $global:LASTEXITCODE = 1; return }
+        if ('__AZ_ACCOUNT__' -eq 'invalid') { return 'invalid-json' }
+        return (@{ tenantId = '__AZ_TENANT__'; id = '__AZ_SUB__' } | ConvertTo-Json -Compress)
     }
     if ($args[0] -eq 'ad' -and $args[1] -eq 'app') {
         return (@{ appId = '__APP__'; audience = 'AzureADMyOrg' } | ConvertTo-Json -Compress)
@@ -160,13 +170,27 @@ function az {
     }
     throw 'Unexpected mocked Azure request.'
 }
-function Connect-MicrosoftTeams { param($TenantId) return @{ TenantId = '__TEAMS_TENANT__' } }
+function Connect-MicrosoftTeams {
+    param($TenantId, [switch]$UseDeviceAuthentication)
+    $global:teamsConnections++
+    return @{ TenantId = '__TEAMS_TENANT__' }
+}
+function Get-CsTenant {
+    $global:tenantChecks++
+    if ('__TENANT_CHECK__' -eq 'error') { throw 'Tenant check failed.' }
+    if ('__TENANT_CHECK__' -eq 'empty') { return }
+    if ('__TENANT_CHECK__' -eq 'multiple') {
+        return @(@{ TenantId = '__TEAMS_TENANT__' }, @{ TenantId = '__OTHER__' })
+    }
+    if ($global:tenantChecks -eq [int]'__CHANGE_AT__') { return @{ TenantId = '__OTHER__' } }
+    return @{ TenantId = '__TEAMS_TENANT__' }
+}
 function Get-CsOnlineApplicationInstance {
     param($Identity)
     if (-not $global:account) { return }
     $acs = if ($global:bound) { '__ACS__' } else { '' }
-    return @{
-        ObjectId = '__ACCOUNT__'; UserPrincipalName = 'fixture@example.test';
+    return [pscustomobject]@{
+        ObjectId = '__ACCOUNT__'; UserPrincipalName = $global:expectedUpn;
         ApplicationId = '__APP__'; AcsResourceId = $acs
     }
 }
@@ -185,15 +209,38 @@ function Sync-CsOnlineApplicationInstance {
     param($ObjectId, $ApplicationId, $AcsResourceId)
     $global:operations.Add('sync')
 }
-function Connect-MgGraph { param($TenantId, $Scopes, $NoWelcome) }
-function Get-MgContext { return @{ TenantId = '__TEAMS_TENANT__' } }
+function Connect-MgGraph {
+    param($TenantId, $Scopes, $NoWelcome)
+    if ([string]$TenantId -ne '__TEAMS_TENANT__') { throw 'Incorrect Graph tenant requested.' }
+    if ('__GRAPH_CONNECT__' -eq 'error' -and 'Domain.Read.All' -in $Scopes) {
+        throw 'Domain authorization failed.'
+    }
+}
+function Get-MgContext { return @{ TenantId = '__GRAPH_CONTEXT__' } }
+function Get-MgDomain {
+    param($All)
+    if ('__DOMAINS__' -eq 'error') { throw 'Domain lookup failed.' }
+    if ('__DOMAINS__' -eq 'none') { return }
+    $initial = [pscustomobject]@{
+        Id = '__DOMAIN__'; IsInitial = $true; IsVerified = ('__DOMAINS__' -ne 'unverified')
+    }
+    if ('__DOMAINS__' -eq 'duplicate') { return @($initial, $initial) }
+    if ('__DOMAINS__' -eq 'mixed') {
+        return @($initial, [pscustomobject]@{
+            Id = 'unverified.example.test'; IsInitial = $true; IsVerified = $false
+        })
+    }
+    return @($initial, [pscustomobject]@{
+        Id = 'other.example.test'; IsInitial = $false; IsVerified = $true
+    })
+}
 function Get-MgUser {
     param($UserId, $Property)
     $licenses = if ($global:licensed) {
         @([pscustomobject]@{ SkuId = '__SKU__'; DisabledPlans = @() })
     } else { @() }
     return [pscustomobject]@{
-        Id = '__ACCOUNT__'; UserPrincipalName = 'fixture@example.test';
+        Id = '__ACCOUNT__'; UserPrincipalName = $global:expectedUpn;
         UsageLocation = $global:location; AssignedLicenses = $licenses
     }
 }
@@ -233,6 +280,7 @@ function Read-Host {
     param($Prompt, [switch]$AsSecureString)
     if ($AsSecureString) { return (ConvertTo-SecureString 'ZGVtby1rZXk=' -AsPlainText -Force) }
     if ($Prompt -match 'CREATE') { return 'CREATE' }
+    if ($Prompt -match 'RESUME') { return 'RESUME' }
     if ($Prompt -match 'LICENSE') { return 'LICENSE' }
     if ($Prompt -match 'ASSIGN') { return 'ASSIGN' }
     if ($Prompt -match 'CONSENT') { return 'CONSENT' }
@@ -253,12 +301,14 @@ function Invoke-WebRequest {
     }
 }
 try {
-    & '__SCRIPT__' -ResourceAccountUpn 'fixture@example.test' -PhoneNumber '+12065550123' `
-        -UsageLocation US __PHASE__ __REVIEW__ __APPLY__
+    & '__SCRIPT__' __UPN_OPTION__ -PhoneNumber '+12065550123' `
+        -UsageLocation US __PHASE__ __REVIEW__ __RESUME__ __APPLY__
     Write-Output "OPERATIONS:$($global:operations -join ',')"
+    Write-Output "TEAMS_CONNECTIONS:$global:teamsConnections"
 } catch {
     Write-Output "ERROR:$($_.Exception.Message)"
     Write-Output "OPERATIONS:$($global:operations -join ',')"
+    Write-Output "TEAMS_CONNECTIONS:$global:teamsConnections"
     exit 1
 }
 """
@@ -274,10 +324,10 @@ class ProvisioningTests(unittest.TestCase):
             "TENANT": TENANT,
             "CONTEXT": TENANT,
             "ACCOUNT": ACCOUNT,
+            "OTHER": OTHER,
             "APP": APP,
             "ACCOUNT_APP": APP,
             "ACS": ACS,
-            "OTHER": OTHER,
             "SKU": "88888888-8888-8888-8888-888888888888",
             "ASSIGNED": "",
             "LOCATION": "US",
@@ -373,18 +423,31 @@ class ProvisioningTests(unittest.TestCase):
             "SCRIPT": str(ROOT / "tools/setup-teams-phone.ps1"),
             "TENANT": TENANT,
             "TEAMS_TENANT": TENANT,
+            "AZ_ACCOUNT": "valid",
+            "AZ_TENANT": TENANT,
+            "AZ_SUB": SUB,
+            "GRAPH_CONTEXT": TENANT,
+            "GRAPH_CONNECT": "valid",
             "SUB": SUB,
             "APP": APP,
             "SP": SP,
             "ACS": ACS,
             "ACCOUNT": ACCOUNT,
+            "OTHER": OTHER,
             "ACS_ARM": ACS_ARM,
             "BOT_ARM": BOT_ARM,
             "SKU": "88888888-8888-8888-8888-888888888888",
             "INITIAL": "new",
             "NO_CONSENT": "no",
             "ROUTE": "0",
+            "TENANT_CHECK": "valid",
+            "CHANGE_AT": "0",
+            "UPN_OPTION": "-ResourceAccountUpn 'fixture@example.test'",
+            "EXPECTED_UPN": "fixture@example.test",
+            "DOMAIN": "example.test",
+            "DOMAINS": "valid",
             "REVIEW": "",
+            "RESUME": "",
             "PHASE": "",
             "APPLY": "",
         }
@@ -400,6 +463,63 @@ class ProvisioningTests(unittest.TestCase):
             timeout=30,
         )
 
+    def test_guided_flow_discovers_upn_for_each_phase(self) -> None:
+        auto = {
+            "UPN_OPTION": "",
+            "EXPECTED_UPN": "surecall-voice@example.test",
+        }
+        for values in (
+            {},
+            {"APPLY": "-Apply"},
+            {"INITIAL": "ready", "APPLY": "-Apply"},
+            {"INITIAL": "ready", "PHASE": "-Phase Consent"},
+            {"INITIAL": "ready", "PHASE": "-Phase Verify"},
+        ):
+            with self.subTest(values=values):
+                result = self.run_flow(**(auto | values))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("surecall-voice@example.test", result.stdout)
+
+    def test_upn_discovery_fails_closed_for_invalid_tenant_or_domains(self) -> None:
+        auto = {"UPN_OPTION": "", "EXPECTED_UPN": "surecall-voice@example.test"}
+        for values, expected in (
+            ({"GRAPH_CONTEXT": OTHER}, "does not match the Teams tenant"),
+            ({"GRAPH_CONNECT": "error"}, "Domain authorization failed"),
+            ({"DOMAINS": "none"}, "verified initial Teams tenant domain"),
+            ({"DOMAINS": "unverified"}, "verified initial Teams tenant domain"),
+            ({"DOMAINS": "duplicate"}, "verified initial Teams tenant domain"),
+            ({"DOMAINS": "mixed"}, "verified initial Teams tenant domain"),
+            ({"DOMAINS": "error"}, "Domain lookup failed"),
+            ({"DOMAIN": "bad@domain"}, "verified initial Teams tenant domain"),
+        ):
+            with self.subTest(values=values):
+                result = self.run_flow(**(auto | values), APPLY="-Apply")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(expected, result.stdout)
+                self.assertIn("OPERATIONS:\n", result.stdout)
+
+    def test_explicit_upn_skips_domain_discovery(self) -> None:
+        result = self.run_flow(DOMAINS="error", GRAPH_CONNECT="error", APPLY="-Apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Resource-account UPN: fixture@example.test", result.stdout)
+
+    def test_setup_fails_early_with_azure_context_instructions(self) -> None:
+        for values in (
+            {"AZ_TENANT": OTHER},
+            {"AZ_SUB": OTHER},
+            {"AZ_ACCOUNT": "error"},
+            {"AZ_ACCOUNT": "invalid"},
+        ):
+            for phase in ("", "-Phase Consent", "-Phase Verify"):
+                with self.subTest(values=values, phase=phase):
+                    result = self.run_flow(**values, PHASE=phase)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("Azure CLI", result.stdout)
+                    if values.get("AZ_ACCOUNT") != "invalid":
+                        self.assertIn(f"az account set --subscription {SUB}", result.stdout)
+                        self.assertIn(f"az login --tenant {TENANT}", result.stdout)
+                    self.assertIn("OPERATIONS:\n", result.stdout)
+
     def test_guided_flow_orders_guarded_changes(self) -> None:
         result = self.run_flow(APPLY="-Apply")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -409,6 +529,45 @@ class ProvisioningTests(unittest.TestCase):
             result.stdout,
         )
         self.assertNotIn("ZGVtby1rZXk=", result.stdout + result.stderr)
+
+    def test_guided_flow_resumes_partial_account_without_creating(self) -> None:
+        options = {"INITIAL": "partial", "RESUME": f"-ResumeResourceAccountObjectId {ACCOUNT}"}
+        result = self.run_flow(**options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OPERATIONS:routes\n", result.stdout)
+        result = self.run_flow(**options, APPLY="-Apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OPERATIONS:routes,associate,sync,location,license,assign-number", result.stdout)
+        self.assertNotIn("create-account", result.stdout)
+
+    def test_setup_reuses_one_teams_connection_per_run(self) -> None:
+        for values in (
+            {"APPLY": "-Apply"},
+            {"INITIAL": "partial", "RESUME": f"-ResumeResourceAccountObjectId {ACCOUNT}", "APPLY": "-Apply"},
+            {"INITIAL": "ready", "PHASE": "-Phase Consent", "NO_CONSENT": "yes", "APPLY": "-Apply"},
+            {"INITIAL": "ready", "PHASE": "-Phase Verify"},
+        ):
+            with self.subTest(values=values):
+                result = self.run_flow(**values)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("TEAMS_CONNECTIONS:1\n", result.stdout)
+
+    def test_reused_teams_connection_must_still_match_before_changes(self) -> None:
+        for values in (
+            {"CHANGE_AT": "1"},
+            {"TENANT_CHECK": "error"},
+            {"TENANT_CHECK": "empty"},
+            {"TENANT_CHECK": "multiple"},
+        ):
+            with self.subTest(values=values):
+                result = self.run_flow(**values, APPLY="-Apply")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("OPERATIONS:routes\n", result.stdout)
+                self.assertIn("TEAMS_CONNECTIONS:1\n", result.stdout)
+        result = self.run_flow(CHANGE_AT="4", APPLY="-Apply")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("assign-number", result.stdout)
+        self.assertIn("TEAMS_CONNECTIONS:1\n", result.stdout)
 
     def test_consent_phase_runs_after_existing_account_setup(self) -> None:
         result = self.run_flow(

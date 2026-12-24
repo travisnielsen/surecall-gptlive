@@ -1,12 +1,12 @@
 import unittest
 
-from surecall.backend.policy import (
+from surecall_backend.backend.policy import (
     CreateReason,
     EvidenceStatus,
     ExperimentPolicy,
     SafetyState,
 )
-from surecall.backend.simulation import SimulatedOutcome, simulate_submission
+from surecall_backend.backend.simulation import SimulatedOutcome, simulate_submission
 
 
 class SimulationTests(unittest.TestCase):

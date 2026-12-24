@@ -13,12 +13,23 @@ class Authorizer(Protocol):
 
 class EntraAuthorizer:
     def __init__(
-        self, tenant_id: str, audience: str, mcp_principal_id: str, mcp_client_id: str
+        self,
+        tenant_id: str,
+        audience: str,
+        mcp_principal_id: str,
+        mcp_client_id: str,
+        gateway_principal_id: str | None = None,
+        gateway_client_id: str | None = None,
     ) -> None:
         self.tenant_id = str(UUID(tenant_id))
         self.audience = str(UUID(audience))
         self.mcp_principal_id = str(UUID(mcp_principal_id))
         self.mcp_client_id = str(UUID(mcp_client_id))
+        if (gateway_principal_id is None) != (gateway_client_id is None):
+            raise ValueError("Both gateway principal and client IDs are required")
+        self.mcp_identities = {(self.mcp_principal_id, self.mcp_client_id)}
+        if gateway_principal_id is not None and gateway_client_id is not None:
+            self.mcp_identities.add((str(UUID(gateway_principal_id)), str(UUID(gateway_client_id))))
         self.issuer = f"https://login.microsoftonline.com/{self.tenant_id}/v2.0"
         self.keys = jwt.PyJWKClient(
             f"https://login.microsoftonline.com/{self.tenant_id}/discovery/v2.0/keys",
@@ -52,10 +63,12 @@ class EntraAuthorizer:
         if not isinstance(roles, list) or not all(isinstance(role, str) for role in roles):
             return 403
         if mcp:
+            principal, client = claims.get("oid"), claims.get("azp")
             if (
                 "Surecall.Mcp" in roles
-                and claims.get("oid") == self.mcp_principal_id
-                and claims.get("azp") == self.mcp_client_id
+                and isinstance(principal, str)
+                and isinstance(client, str)
+                and (principal, client) in self.mcp_identities
                 and "scp" not in claims
             ):
                 return 200

@@ -46,6 +46,17 @@ output "network_id" {
   value       = azurerm_virtual_network.main.id
 }
 
+output "backend_registry_name" {
+  description = "Terraform-managed backend image registry."
+  value       = azurerm_container_registry.backend.name
+}
+
+output "backend_registry_subscription_id" {
+  description = "Subscription containing the backend image registry."
+  value       = var.subscription_id
+  depends_on  = [azurerm_container_registry.backend]
+}
+
 output "table_private_endpoint_id" {
   description = "Private endpoint for the backend Table service."
   value       = azurerm_private_endpoint.table.id
@@ -66,7 +77,7 @@ output "backend_mcp_endpoint" {
 }
 
 output "backend_application_insights_id" {
-  description = "Application Insights resource to connect to the Foundry project."
+  description = "Application Insights resource connected to the Foundry project."
   value       = azurerm_application_insights.backend.id
 }
 

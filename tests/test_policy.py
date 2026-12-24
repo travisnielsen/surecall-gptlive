@@ -1,7 +1,7 @@
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from surecall.backend.policy import (
+from surecall_backend.backend.policy import (
     CreateReason,
     EvidenceStatus,
     ExperimentPolicy,

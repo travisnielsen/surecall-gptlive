@@ -8,10 +8,10 @@ from unittest.mock import patch
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from surecall.backend.lookup import InMemoryLookup, WorkOrder
-from surecall.backend.policy import ExperimentPolicy
-from surecall.backend.session import AgentSession
-from surecall.mcp import stdio as mcp_server
+from surecall_backend.backend.lookup import InMemoryLookup, WorkOrder
+from surecall_backend.backend.policy import ExperimentPolicy
+from surecall_backend.backend.session import AgentSession
+from surecall_backend.mcp import stdio as mcp_server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -81,7 +81,7 @@ def deny_network(*args, **kwargs):
 
 socket.create_connection = deny_network
 socket.socket.connect = deny_network
-runpy.run_module("surecall.mcp.stdio", run_name="__main__")
+runpy.run_module("surecall_backend.mcp.stdio", run_name="__main__")
 """
         params = StdioServerParameters(
             command=sys.executable,

@@ -1,0 +1,267 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
+from urllib.parse import urlsplit
+
+from azure.core.exceptions import AzureError
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.responses import JSONResponse
+
+from .calls import Admission, Call, CallRegistry
+
+logger = logging.getLogger("surecall.gateway")
+_MAX_BODY = 65536
+
+
+class Authorizer(Protocol):
+    def authorize(self, header: str) -> int: ...
+
+
+class CallControl(Protocol):
+    async def answer(self, incoming_context: str, callback_url: str, media_url: str) -> str: ...
+    async def hang_up(self, connection_id: str) -> None: ...
+
+
+class MediaRelay(Protocol):
+    async def __call__(self, websocket: WebSocket, call: Call) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class GatewaySettings:
+    public_url: str
+    acs_resource_id: str
+    target_raw_id: str
+    max_calls: int = 1
+    answer_timeout: float = 15
+    media_timeout: float = 20
+    call_timeout: float = 900
+
+    def __post_init__(self) -> None:
+        url = urlsplit(self.public_url)
+        if (
+            url.scheme != "https"
+            or not url.netloc
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or url.path.rstrip("/")
+        ):
+            raise ValueError("gateway public URL must be an HTTPS origin")
+        if not self.acs_resource_id.strip() or not self.target_raw_id.strip():
+            raise ValueError("ACS resource ID and incoming target are required")
+        if min(self.max_calls, self.answer_timeout, self.media_timeout, self.call_timeout) <= 0:
+            raise ValueError("gateway limits must be positive")
+
+
+async def _read_events(request: Request) -> list[dict[str, Any]]:
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > _MAX_BODY:
+            raise HTTPException(413, "Event payload is too large")
+    try:
+        events = json.loads(body)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise HTTPException(400, "Invalid event payload") from error
+    if not isinstance(events, list) or not events or len(events) > 20:
+        raise HTTPException(400, "Expected a non-empty event array")
+    if not all(isinstance(event, dict) for event in events):
+        raise HTTPException(400, "Invalid event")
+    return events
+
+
+async def _authorize(authorizer: Authorizer, header: str) -> None:
+    status = await asyncio.to_thread(authorizer.authorize, header)
+    if status != 200:
+        raise HTTPException(status, "Provider authorization failed")
+
+
+def _is_recent(value: object, *, now: datetime) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return timestamp.tzinfo is not None and now - timedelta(
+        seconds=90
+    ) <= timestamp <= now + timedelta(seconds=30)
+
+
+def create_app(
+    settings: GatewaySettings,
+    eventgrid_auth: Authorizer,
+    acs_auth: Authorizer,
+    acs: CallControl,
+    relay: MediaRelay,
+    *,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    shutdown: Callable[[], Awaitable[None]] | None = None,
+) -> FastAPI:
+    registry = CallRegistry(max_calls=settings.max_calls)
+    guards: set[asyncio.Task[None]] = set()
+
+    async def finish(call: Call, *, hang_up: bool) -> None:
+        if not await registry.close(call) or not hang_up or not call.connection_id:
+            return
+        try:
+            await asyncio.wait_for(acs.hang_up(call.connection_id), timeout=10)
+        except (AzureError, TimeoutError):
+            logger.error("Call hangup failed")
+
+    async def guard(call: Call) -> None:
+        try:
+            await asyncio.wait_for(call.media_ready.wait(), timeout=settings.media_timeout)
+            if not call.closed.is_set():
+                await asyncio.wait_for(call.closed.wait(), timeout=settings.call_timeout)
+        except TimeoutError:
+            logger.warning("Call timed out")
+            await finish(call, hang_up=True)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            try:
+                for call in await registry.active_calls():
+                    await finish(call, hang_up=True)
+                for task in tuple(guards):
+                    task.cancel()
+                if guards:
+                    await asyncio.gather(*guards, return_exceptions=True)
+            finally:
+                if shutdown is not None:
+                    await shutdown()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "alive"}
+
+    @app.post("/events")
+    async def incoming(request: Request) -> JSONResponse:
+        await _authorize(eventgrid_auth, request.headers.get("authorization", ""))
+        events = await _read_events(request)
+        if (
+            len(events) == 1
+            and events[0].get("eventType") == "Microsoft.EventGrid.SubscriptionValidationEvent"
+        ):
+            data = events[0].get("data")
+            code = data.get("validationCode") if isinstance(data, dict) else None
+            if not isinstance(code, str) or not code or len(code) > 512:
+                raise HTTPException(400, "Missing validation code")
+            return JSONResponse({"validationResponse": code})
+        for event in events:
+            data = event.get("data")
+            target = data.get("to") if isinstance(data, dict) else None
+            if (
+                event.get("eventType") != "Microsoft.Communication.IncomingCall"
+                or not isinstance(event.get("topic"), str)
+                or event["topic"].casefold() != settings.acs_resource_id.casefold()
+                or not isinstance(data, dict)
+                or not isinstance(target, dict)
+                or target.get("rawId") != settings.target_raw_id
+                or not isinstance(event.get("id"), str)
+                or not isinstance(data.get("incomingCallContext"), str)
+            ):
+                raise HTTPException(400, "Unexpected incoming event")
+            if not _is_recent(event.get("eventTime"), now=now()):
+                logger.warning("Stale incoming event rejected")
+                continue
+            try:
+                admission, call = await registry.admit(event["id"], data["incomingCallContext"])
+            except ValueError as error:
+                raise HTTPException(400, "Invalid incoming event") from error
+            if admission is Admission.DUPLICATE:
+                logger.info("Duplicate incoming event ignored")
+                continue
+            if admission is Admission.BUSY:
+                raise HTTPException(503, "Gateway is at capacity")
+            assert call is not None
+            base_url = settings.public_url.rstrip("/")
+            media_url = "wss://" + urlsplit(base_url).netloc + f"/media/{call.handle}"
+            try:
+                connection_id = await asyncio.wait_for(
+                    acs.answer(
+                        data["incomingCallContext"],
+                        f"{base_url}/callbacks/{call.handle}",
+                        media_url,
+                    ),
+                    timeout=settings.answer_timeout,
+                )
+            except (AzureError, TimeoutError, RuntimeError) as error:
+                await registry.close(call)
+                logger.error("Incoming call answer failed")
+                raise HTTPException(502, "Call answer failed") from error
+            if not await registry.bind_answer(call, connection_id):
+                try:
+                    await asyncio.wait_for(acs.hang_up(connection_id), timeout=10)
+                except (AzureError, TimeoutError):
+                    logger.error("Unbound call hangup failed")
+                await registry.close(call)
+                raise HTTPException(409, "Call connection could not be bound")
+            task = asyncio.create_task(guard(call))
+            guards.add(task)
+            task.add_done_callback(guards.discard)
+        return JSONResponse({"accepted": True})
+
+    @app.post("/callbacks/{handle}")
+    async def callback(handle: str, request: Request) -> JSONResponse:
+        await _authorize(acs_auth, request.headers.get("authorization", ""))
+        events = await _read_events(request)
+        for event in events:
+            data = event.get("data")
+            connection_id = data.get("callConnectionId") if isinstance(data, dict) else None
+            event_type = event.get("type")
+            if not isinstance(connection_id, str) or not isinstance(event_type, str):
+                raise HTTPException(400, "Invalid call event")
+            call = await registry.match(handle, connection_id)
+            if call is None:
+                raise HTTPException(404, "Unknown call")
+            if event_type in {
+                "Microsoft.Communication.CallDisconnected",
+                "Microsoft.Communication.AnswerFailed",
+            }:
+                await finish(call, hang_up=False)
+        return JSONResponse({"accepted": True})
+
+    @app.websocket("/media/{handle}")
+    async def media(websocket: WebSocket, handle: str) -> None:
+        status = await asyncio.to_thread(
+            acs_auth.authorize, websocket.headers.get("authorization", "")
+        )
+        if status != 200:
+            logger.warning("Media connection rejected: ACS authentication returned %s", status)
+            await websocket.close(code=1008)
+            return
+        connection_id = websocket.headers.get("x-ms-call-connection-id", "")
+        if not connection_id:
+            logger.warning("Media connection rejected: call connection header is missing")
+            await websocket.close(code=1008)
+            return
+        call = await registry.match(handle, connection_id)
+        if call is None:
+            logger.warning("Media connection rejected: no matching active call")
+            await websocket.close(code=1008)
+            return
+        if not await registry.attach_media(call):
+            logger.warning("Media connection rejected: call already has media")
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        try:
+            await relay(websocket, call)
+        finally:
+            await finish(call, hang_up=True)
+
+    return app

@@ -81,7 +81,11 @@ class TeamsAccountTests(unittest.TestCase):
     ) -> subprocess.CompletedProcess[str]:
         script = Path(__file__).resolve().parents[1] / "tools/check-teams-resource-account.ps1"
         command = f"""
-        function Connect-MicrosoftTeams {{ param($TenantId) @{{ TenantId = '{tenant}' }} }}
+        function Connect-MicrosoftTeams {{
+            param($TenantId, [switch]$UseDeviceAuthentication)
+            if ($IsLinux -and -not $UseDeviceAuthentication) {{ throw 'Linux requires device authentication.' }}
+            @{{ TenantId = '{tenant}' }}
+        }}
         function Get-CsOnlineApplicationInstance {{
             param($Identity)
             @{{ ObjectId = '{ACCOUNT}'; ApplicationId = '{app}'; AcsResourceId = '{acs}';

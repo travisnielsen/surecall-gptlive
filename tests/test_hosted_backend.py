@@ -1,15 +1,14 @@
 import copy
-import hmac
 import io
+import json
 import logging
 import os
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from azure.core import MatchConditions
 from azure.core.credentials import AzureNamedKeyCredential
@@ -25,9 +24,40 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from surecall.api.app import app_from_environment, create_app
-from surecall.backend.table_store import Conflict, TableStore, Unavailable
+from surecall_backend.api.app import app_from_environment, create_app
+from surecall_backend.api.local import main as start_local_mcp
+from surecall_backend.backend.table_store import Conflict, TableStore, Unavailable
+from surecall_backend.diagnostics import configure_logging
 from tools.create_policy_agent import TOOLS, build_definition
+
+
+class LocalMcpCommandTests(unittest.TestCase):
+    def test_requires_environment_file(self):
+        with TemporaryDirectory() as directory:
+            missing = Path(directory) / ".env"
+            with patch("surecall_backend.api.local.Path", return_value=missing):
+                with self.assertRaisesRegex(FileNotFoundError, "Create .env"):
+                    start_local_mcp()
+
+    def test_starts_on_loopback_without_trusting_proxy_headers(self):
+        with TemporaryDirectory() as directory:
+            env_file = Path(directory) / ".env"
+            env_file.touch()
+            with (
+                patch("surecall_backend.api.local.Path", return_value=env_file),
+                patch("surecall_backend.api.local.uvicorn.run") as run,
+            ):
+                start_local_mcp()
+
+        run.assert_called_once_with(
+            "surecall_backend.api.app:app_from_environment",
+            factory=True,
+            host="127.0.0.1",
+            port=8000,
+            env_file=str(env_file),
+            access_log=False,
+            proxy_headers=False,
+        )
 
 
 class Entity(dict):
@@ -502,7 +532,7 @@ class HostedHttpTests(unittest.TestCase):
             script = dist / "operator.js"
             script.write_text("test bundle", encoding="utf-8")
             host_file = root / "surecall" / "api" / "app.py"
-            with patch("surecall.api.app.__file__", str(host_file)):
+            with patch("surecall_backend.api.app.__file__", str(host_file)):
                 app = create_app(
                     TableStore(FakeTable()),
                     authorizer=FakeAuthorizer(),
@@ -629,8 +659,6 @@ class HostedHttpTests(unittest.TestCase):
             "TABLES_ENDPOINT": "https://example.table.core.windows.net",
             "TABLES_NAME": "SurecallDemo",
             "APPLICATIONINSIGHTS_CONNECTION_STRING": "demo",
-            "DIAGNOSTIC_HMAC_KEY": "x" * 32,
-            "DIAGNOSTIC_RUN_LABEL": "test",
             "ENTRA_TENANT_ID": tenant,
             "ENTRA_API_CLIENT_ID": api,
             "OPERATOR_SPA_CLIENT_ID": browser,
@@ -639,7 +667,7 @@ class HostedHttpTests(unittest.TestCase):
         }
         with (
             patch.dict(os.environ, environment, clear=True),
-            patch("surecall.api.app.azure_tracer", return_value=None),
+            patch("surecall_backend.api.app.azure_tracer", return_value=None),
             patch.object(
                 TableServiceClient,
                 "create_table_if_not_exists",
@@ -682,6 +710,75 @@ class HostedHttpTests(unittest.TestCase):
                 with patch.dict(os.environ, values, clear=True):
                     with self.assertRaises(ValueError):
                         app_from_environment()
+
+    def test_connectivity_tool_is_authenticated_and_does_not_access_call_data(self):
+        store = Mock(spec=TableStore)
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        app = create_app(
+            store,
+            authorizer=FakeAuthorizer(),
+            tracer=provider.get_tracer("test"),
+        )
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "check_connectivity", "arguments": {}},
+        }
+        with TestClient(app) as client:
+            self.assertEqual(client.post("/mcp", json=request).status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/mcp", headers={"authorization": "Bearer operator-token"}, json=request
+                ).status_code,
+                403,
+            )
+            response = client.post(
+                "/mcp",
+                headers={
+                    "authorization": "Bearer mcp-token",
+                    "accept": "application/json, text/event-stream",
+                },
+                json=request,
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.json()["result"]["structuredContent"],
+                {"outcome": "confirmed", "message": "SureCall backend connection is working."},
+            )
+        self.assertEqual(store.mock_calls, [])
+        spans = exporter.get_finished_spans()
+        operation = next(span for span in spans if span.name == "check_connectivity")
+        request_span = next(span for span in spans if span.name == "mcp_request")
+        self.assertEqual(operation.attributes["surecall.outcome"], "confirmed")
+        self.assertEqual(operation.parent.span_id, request_span.context.span_id)
+
+    def test_connectivity_rejects_untrusted_correlation_values_in_logs(self):
+        app = create_app(Mock(spec=TableStore), authorizer=FakeAuthorizer())
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "check_connectivity", "arguments": {}},
+        }
+        with TestClient(app) as client:
+            for value in ("not-a-uuid", "11111111-1111-1111-1111-111111111111"):
+                with self.subTest(value=value):
+                    with self.assertLogs("surecall.mcp.server", level="WARNING") as logs:
+                        response = client.post(
+                            "/mcp",
+                            headers={
+                                "authorization": "Bearer mcp-token",
+                                "accept": "application/json, text/event-stream",
+                                "x-surecall-check-id": value,
+                            },
+                            json=request,
+                        )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn("Invalid MCP connectivity correlation ID", logs.output[0])
+                    self.assertNotIn(value, str(logs.output))
 
     def test_mcp_operations_fail_closed_without_trusted_call_context(self):
         table = FakeTable()
@@ -786,6 +883,7 @@ class HostedHttpTests(unittest.TestCase):
             self.assertEqual(
                 tools,
                 {
+                    "check_connectivity",
                     "get_open_work_order",
                     "get_caller_history",
                     "set_issue",
@@ -826,8 +924,6 @@ class HostedHttpTests(unittest.TestCase):
             "TABLES_ENDPOINT": "https://example.table.core.windows.net",
             "TABLES_NAME": "SurecallDemo",
             "APPLICATIONINSIGHTS_CONNECTION_STRING": "test",
-            "DIAGNOSTIC_HMAC_KEY": "k" * 32,
-            "DIAGNOSTIC_RUN_LABEL": "test",
         }
         with patch.dict(os.environ, environment, clear=True):
             with self.assertRaises(ValueError):
@@ -849,8 +945,6 @@ class HostedHttpTests(unittest.TestCase):
             TableStore(FakeTable()),
             authorizer=FakeAuthorizer(),
             tracer=provider.get_tracer("test"),
-            diagnostic_key="k" * 32,
-            diagnostic_run="test-run",
         )
         with TestClient(app) as client:
             response = client.post(
@@ -875,12 +969,12 @@ class HostedHttpTests(unittest.TestCase):
         request = next(span for span in spans if span.name == "mcp_request")
         self.assertEqual(operation.attributes["surecall.outcome"], "blocked")
         self.assertTrue(request.attributes["surecall.traceparent.present"])
-        self.assertTrue(request.attributes["surecall.traceparent.fingerprint"])
+        self.assertNotIn("surecall.traceparent.fingerprint", request.attributes)
         self.assertFalse(request.attributes["surecall.traceparent.valid"])
         self.assertNotIn("surecall.incoming_trace_id.fingerprint", request.attributes)
         self.assertFalse(request.attributes["surecall.x-ms-client-request-id.present"])
 
-    def test_handoff_diagnostics_record_trace_fingerprint_without_raw_metadata(self):
+    def test_handoff_diagnostics_do_not_record_trace_or_raw_metadata(self):
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -888,8 +982,6 @@ class HostedHttpTests(unittest.TestCase):
             TableStore(FakeTable()),
             authorizer=FakeAuthorizer(),
             tracer=provider.get_tracer("test"),
-            diagnostic_key="k" * 32,
-            diagnostic_run="test-run",
         )
         trace_id = "1234567890abcdef1234567890abcdef"
         with TestClient(app) as client:
@@ -918,8 +1010,7 @@ class HostedHttpTests(unittest.TestCase):
         self.assertTrue(request.attributes["surecall.traceparent.valid"])
         self.assertTrue(request.attributes["surecall.x-ms-foundry-baggage.present"])
         self.assertEqual(request.attributes["http.response.status_code"], 200)
-        expected = hmac.new(b"k" * 32, trace_id.encode(), sha256).hexdigest()
-        self.assertEqual(request.attributes["surecall.incoming_trace_id.fingerprint"], expected)
+        self.assertNotIn("surecall.incoming_trace_id.fingerprint", request.attributes)
         self.assertEqual(handoff.attributes["surecall.reason"], "call_context_unavailable")
         self.assertEqual(handoff.attributes["surecall.transfer"], "not_attempted")
         self.assertEqual(handoff.parent.span_id, request.context.span_id)
@@ -955,6 +1046,118 @@ class HostedHttpTests(unittest.TestCase):
             root.removeHandler(handler)
         self.assertNotIn("SENTINEL-SECRET", stream.getvalue())
         self.assertNotIn("SENTINEL-INPUT", stream.getvalue())
+
+    def test_debug_logging_captures_correlatable_metadata_without_payloads_or_secrets(self):
+        app = create_app(TableStore(FakeTable()), authorizer=FakeAuthorizer())
+        call_id = "12345678-1234-4234-8234-123456789abc"
+        conversation_id = "abcdefab-1234-4234-8234-123456789abc"
+        trace_id = "1234567890abcdef1234567890abcdef"
+        with self.assertLogs("surecall", level="DEBUG") as captured, TestClient(app) as client:
+            response = client.post(
+                "/mcp",
+                headers={
+                    "authorization": "Bearer mcp-token",
+                    "accept": "application/json, text/event-stream",
+                    "cookie": "SENTINEL-COOKIE",
+                    "x-ms-call-id": call_id,
+                    "x-ms-communication-call-id": "SENTINEL-UNRECOGNIZED",
+                    "x-ms-access-token": "SENTINEL-TOKEN",
+                    "x-caller-id": "+12045550101",
+                    "x-ms-foundry-baggage": "SENTINEL-BAGGAGE",
+                    "traceparent": f"00-{trace_id}-1234567890abcdef-01",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_open_work_order",
+                        "arguments": {"wo_id": "SENTINEL-ARGUMENT"},
+                        "_meta": {
+                            "context": {"conversationId": conversation_id},
+                            "callerPhone": "+12045550102",
+                            "authorization": "SENTINEL-META-SECRET",
+                            "requestId": "SENTINEL-NON-UUID",
+                        },
+                    },
+                },
+            )
+        self.assertEqual(response.json()["result"]["structuredContent"]["outcome"], "blocked")
+        events = {}
+        for record in captured.records:
+            if record.name == "surecall.diagnostics":
+                name, body = record.getMessage().split(" ", 1)
+                events[name] = json.loads(body)
+        request = events["mcp_request"]
+        tool = events["mcp_tool"]
+        self.assertEqual(request["diagnostic_id"], tool["diagnostic_id"])
+        self.assertEqual(request["diagnostic_id"], events["mcp_response"]["diagnostic_id"])
+        self.assertEqual(request["identifiers"]["x-ms-call-id"], call_id)
+        self.assertEqual(request["identifiers"]["x-caller-id"], "+12045550101")
+        self.assertEqual(request["identifiers"]["trace_id"], trace_id)
+        self.assertIn("x-ms-foundry-baggage", request["headers_present"])
+        self.assertIn("x-ms-communication-call-id", request["headers_present"])
+        self.assertIn(
+            {"name": "context.conversationId", "type": "str", "value": conversation_id},
+            tool["metadata"],
+        )
+        self.assertIn(
+            {"name": "callerPhone", "type": "str", "value": "+12045550102"}, tool["metadata"]
+        )
+        output = " ".join(captured.output)
+        for secret in (
+            "mcp-token",
+            "SENTINEL-COOKIE",
+            "SENTINEL-BAGGAGE",
+            "SENTINEL-ARGUMENT",
+            "SENTINEL-META-SECRET",
+            "SENTINEL-NON-UUID",
+            "SENTINEL-UNRECOGNIZED",
+            "SENTINEL-TOKEN",
+        ):
+            self.assertNotIn(secret, output)
+
+    def test_info_logging_excludes_debug_metadata(self):
+        app = create_app(TableStore(FakeTable()), authorizer=FakeAuthorizer())
+        with self.assertLogs("surecall", level="INFO") as captured, TestClient(app) as client:
+            client.post(
+                "/mcp",
+                headers={
+                    "authorization": "Bearer mcp-token",
+                    "accept": "application/json, text/event-stream",
+                    "x-caller-id": "+12045550101",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "report_hazard", "arguments": {}},
+                },
+            )
+        self.assertNotIn("+12045550101", " ".join(captured.output))
+        self.assertFalse(any(record.levelno == logging.DEBUG for record in captured.records))
+
+    def test_log_level_configuration_validates_values(self):
+        app_logger = logging.getLogger("surecall")
+        with (
+            patch.object(app_logger, "handlers", [logging.NullHandler()]),
+            patch.object(app_logger, "setLevel") as set_level,
+            patch.object(logging.getLogger("mcp"), "setLevel") as set_mcp_level,
+            patch.object(app_logger, "propagate"),
+        ):
+            with patch.dict(os.environ, {}, clear=True):
+                configure_logging()
+            set_level.assert_called_with("INFO")
+            with patch.dict(os.environ, {"LOG_LEVEL": "debug"}, clear=True):
+                configure_logging()
+            set_level.assert_called_with("DEBUG")
+            set_mcp_level.assert_called_with(logging.INFO)
+            with patch.dict(os.environ, {"LOG_LEVEL": "ERROR"}, clear=True):
+                configure_logging()
+            set_mcp_level.assert_called_with(logging.ERROR)
+            with patch.dict(os.environ, {"LOG_LEVEL": "invalid"}, clear=True):
+                with self.assertRaisesRegex(ValueError, "LOG_LEVEL must be"):
+                    configure_logging()
 
 
 if __name__ == "__main__":

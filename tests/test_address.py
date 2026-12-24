@@ -1,6 +1,6 @@
 import unittest
 
-from surecall.backend.address import Address, address_matches
+from surecall_backend.backend.address import Address, address_matches
 
 
 class AddressMatchingTests(unittest.TestCase):

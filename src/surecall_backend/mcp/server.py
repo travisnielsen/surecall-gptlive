@@ -3,13 +3,16 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
 from opentelemetry.trace import Tracer
 
 from ..backend.table_store import Conflict, NotFound, TableStore, Unavailable
+from ..diagnostics import debug_event, tool_metadata
+from ..diagnostics import logger as diagnostics_logger
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("surecall.mcp.server")
 
 
 class CallContextUnavailable(Conflict):
@@ -29,7 +32,21 @@ def create_server(store: TableStore, tracer: Tracer | None = None) -> FastMCP:
         json_response=True,
     )
 
+    def log_tool(name: str) -> None:
+        if not diagnostics_logger.isEnabledFor(logging.DEBUG):
+            return
+        context = server.get_context().request_context
+        metadata = context.meta.model_extra if context.meta else None
+        request = context.request
+        debug_event(
+            "mcp_tool",
+            diagnostic_id=getattr(request.state, "diagnostic_id", None) if request else None,
+            operation=name,
+            metadata=tool_metadata(metadata or {}),
+        )
+
     def run(name: str, operation: Callable[[], Any]) -> dict[str, Any]:
+        log_tool(name)
         if tracer is not None:
             with tracer.start_as_current_span(
                 name, record_exception=False, set_status_on_exception=False
@@ -66,6 +83,26 @@ def create_server(store: TableStore, tracer: Tracer | None = None) -> FastMCP:
         result = operation()
         store.require_routine()
         return result
+
+    @server.tool(structured_output=True)
+    def check_connectivity() -> dict[str, str]:
+        """Check MCP connectivity without accessing caller, session, or work-order data."""
+        log_tool("check_connectivity")
+        request = server.get_context().request_context.request
+        correlation_id = request.headers.get("x-surecall-check-id") if request else None
+        if correlation_id:
+            try:
+                parsed_id = UUID(correlation_id)
+                if parsed_id.version != 4 or str(parsed_id) != correlation_id:
+                    raise ValueError("Invalid connectivity correlation ID")
+            except ValueError:
+                logger.warning("Invalid MCP connectivity correlation ID")
+            else:
+                logger.info("MCP connectivity check executed: correlation_id=%s", correlation_id)
+        if tracer is not None:
+            with tracer.start_as_current_span("check_connectivity") as span:
+                span.set_attribute("surecall.outcome", "confirmed")
+        return {"outcome": "confirmed", "message": "SureCall backend connection is working."}
 
     @server.tool(structured_output=True)
     def get_open_work_order(wo_id: str) -> dict[str, Any]:

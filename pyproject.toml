@@ -4,18 +4,34 @@ version = "0.1.0"
 description = "SureCall GPT-Live voice agent demonstration"
 requires-python = ">=3.11"
 dependencies = [
+    "aiohttp>=3.9,<4",
+    "azure-communication-callautomation>=1.6,<2",
     "azure-data-tables>=12.7,<13",
     "azure-identity>=1.20,<2",
     "azure-monitor-opentelemetry-exporter>=1.0.0b46,<2",
     "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
     "mcp>=1.26,<2",
     "opentelemetry-sdk>=1.30,<2",
     "pyjwt[crypto]>=2.10,<3",
+    "python-dotenv>=1.0,<2",
     "uvicorn>=0.30,<1",
+    "websockets>=15,<18",
 ]
 
+[project.scripts]
+surecall-mcp = "surecall_backend.api.local:main"
+surecall-gateway = "surecall_gateway.main:main"
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14"]
+build-backend = "uv_build"
+
 [tool.uv]
-package = false
+package = true
+
+[tool.uv.build-backend]
+module-name = ["surecall_backend", "surecall_gateway"]
 
 [tool.ruff]
 target-version = "py311"
@@ -33,5 +49,6 @@ typeCheckingMode = "standard"
 dev = [
     "azure-ai-projects>=2.0,<3",
     "basedpyright==1.39.10",
+    "honcho>=2.0.0",
     "ruff==0.16.6",
 ]

@@ -2,7 +2,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
-from surecall.backend.lookup import (
+from surecall_backend.backend.lookup import (
     Caller,
     HistoryResult,
     InMemoryLookup,
@@ -10,13 +10,13 @@ from surecall.backend.lookup import (
     LookupStatus,
     WorkOrder,
 )
-from surecall.backend.policy import (
+from surecall_backend.backend.policy import (
     EvidenceStatus,
     ExperimentPolicy,
     HazardDirective,
     SafetyState,
 )
-from surecall.backend.session import (
+from surecall_backend.backend.session import (
     AgentSession,
     LookupCancelled,
     LookupOutcome,

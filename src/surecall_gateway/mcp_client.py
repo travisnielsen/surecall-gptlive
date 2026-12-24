@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from enum import Enum
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from azure.core.credentials_async import AsyncTokenCredential
+from azure.core.exceptions import AzureError
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import McpError
+
+logger = logging.getLogger("surecall.gateway")
+
+
+class ConnectivityOutcome(Enum):
+    CONFIRMED = "confirmed"
+    DENIED = "denied"
+    FAILED = "failed"
+    UNAVAILABLE = "unavailable"
+
+
+def _authorization_denied(error: BaseException) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in {401, 403}
+    if isinstance(error, BaseExceptionGroup):
+        return any(_authorization_denied(child) for child in error.exceptions)
+    return False
+
+
+class McpConnectivityClient:
+    def __init__(
+        self,
+        endpoint: str,
+        scope: str | None,
+        credential: AsyncTokenCredential | None,
+        *,
+        auth_mode: str = "entra",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        url = urlsplit(endpoint)
+        if (
+            not url.hostname
+            or url.username
+            or url.password
+            or url.query
+            or url.fragment
+            or url.path.rstrip("/") != "/mcp"
+        ):
+            raise ValueError("Invalid MCP endpoint")
+        if auth_mode == "entra":
+            if url.scheme != "https":
+                raise ValueError("Authenticated MCP endpoint must use HTTPS")
+            if not scope or not scope.startswith("api://") or not scope.endswith("/.default"):
+                raise ValueError("MCP scope must use the backend application ID URI")
+            if credential is None:
+                raise ValueError("Authenticated MCP requires a credential")
+        elif auth_mode == "disabled":
+            if url.scheme != "http" or url.hostname != "127.0.0.1" or url.port is None:
+                raise ValueError("Unauthenticated MCP requires a loopback HTTP endpoint and port")
+        else:
+            raise ValueError("MCP_AUTH_MODE must be entra or disabled")
+        self.endpoint = endpoint.rstrip("/")
+        self.scope = scope
+        self.credential = credential
+        self.auth_mode = auth_mode
+        self.transport = transport
+
+    async def check(self) -> ConnectivityOutcome:
+        correlation_id = str(uuid4())
+        logger.info("MCP connectivity check started: correlation_id=%s", correlation_id)
+        try:
+            async with asyncio.timeout(12):
+                headers = {"X-Surecall-Check-Id": correlation_id}
+                if self.auth_mode == "entra":
+                    assert self.credential is not None and self.scope is not None
+                    token = await self.credential.get_token(self.scope)
+                    headers["Authorization"] = f"Bearer {token.token}"
+                async with httpx.AsyncClient(
+                    headers=headers,
+                    transport=self.transport,
+                    timeout=httpx.Timeout(8),
+                    follow_redirects=False,
+                    trust_env=self.auth_mode != "disabled",
+                ) as client:
+                    async with streamable_http_client(self.endpoint, http_client=client) as streams:
+                        async with ClientSession(streams[0], streams[1]) as session:
+                            await session.initialize()
+                            result = await session.call_tool("check_connectivity", {})
+        except (AzureError, httpx.HTTPError, McpError, TimeoutError, ExceptionGroup) as error:
+            if _authorization_denied(error):
+                logger.warning("MCP connectivity check denied")
+                outcome = ConnectivityOutcome.DENIED
+            else:
+                logger.warning("MCP connectivity check unavailable")
+                outcome = ConnectivityOutcome.UNAVAILABLE
+        else:
+            outcome = self._outcome(result.isError, result.structuredContent)
+        logger.info(
+            "MCP connectivity check completed: correlation_id=%s outcome=%s",
+            correlation_id,
+            outcome.value,
+        )
+        return outcome
+
+    @staticmethod
+    def _outcome(is_error: bool, content: object) -> ConnectivityOutcome:
+        if is_error:
+            logger.warning("MCP connectivity tool failed")
+            return ConnectivityOutcome.FAILED
+        if (
+            not isinstance(content, dict)
+            or content.get("outcome") != "confirmed"
+            or content.get("message") != "SureCall backend connection is working."
+        ):
+            logger.warning("MCP connectivity result was not confirmed")
+            return ConnectivityOutcome.FAILED
+        return ConnectivityOutcome.CONFIRMED

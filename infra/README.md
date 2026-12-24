@@ -1,0 +1,265 @@
+# Terraform deployment
+
+This directory manages the Azure infrastructure, identities, model
+deployments, and Foundry agents for the SureCall GPT-Live demo. This guide
+describes their dependencies and the sequence for building images, deploying
+the gateway, and enabling call routing. Run commands from the repository root.
+
+**Demo only:** The gateway currently supports a connectivity check, not real
+work orders, emergency handoff, or guaranteed safety detection. Do not use it
+for real callers or emergencies.
+
+## Deployment phases
+
+These phases summarize the sequence; the numbered sections below explain
+the inputs and approval gates. The base deployment can be reused if it
+already exists.
+
+```mermaid
+flowchart TD
+    A["1. Prepare access, inputs and Teams"]
+    B["2. Prepare or reuse base infrastructure"]
+    C["3-4. Prepare the topic and identity inputs"]
+    D["5. Build images; deploy apps and Foundry"]
+    E["6. Verify apps, agents, roles and routes"]
+    F["7. Approve and enable call routing"]
+    G["8. Approve and run a synthetic test"]
+
+    A --> B --> C --> D --> E --> F --> G
+```
+
+Each apply needs a reviewed plan and approval. The gateway deployment does
+not enable the event subscription by itself. A separate routing approval and
+live-test approval are required. Retirement of the old agents and Foundry MCP
+connection is a separate reviewed change.
+
+## Image deployment handoff
+
+For `bash scripts/deploy.sh --build`, the image handoff is:
+
+```mermaid
+flowchart LR
+    A["Review and apply registry bootstrap"] --> B["ACR Tasks builds images"]
+    B --> C["Script retrieves image digests"]
+    C --> D["Review and apply full Terraform plan"]
+    D --> E["Container Apps pull digest-pinned images"]
+```
+
+1. The script runs Terraform initialization and validation, then plans the
+   registry bootstrap. It applies that plan only after the first `APPLY`
+   confirmation. This can change Azure before the full plan is shown.
+2. ACR Tasks builds the backend image from [Dockerfile](../Dockerfile) and the
+   gateway image from [Dockerfile.gateway](../Dockerfile.gateway). The script
+   retrieves and prints each image's digest from the registry.
+3. The script passes those digests to the full plan as
+   `backend_image_digest` and `gateway_image_digest` and enables the gateway
+   and webhook identity. After review and the second
+   `APPLY` confirmation, Terraform configures both Container Apps with
+   `registry/repository@digest` image references.
+4. Each Container App uses its own managed identity and ACR pull role to pull
+   the configured image. Terraform also configures the apps' environment,
+   identities, networking, and related Foundry resources. A successful apply
+   does not establish that the apps or provider integrations are ready.
+
+Use `--build-gateway` or `--build-backend` to build just one service. The
+other service keeps the image recorded in Terraform state; if none exists,
+use `--build` for the first deployment. Both switches may also be combined.
+Without any build switch, the script resolves the latest tagged images for
+both services. Review the complete plan in all cases: Terraform configuration
+changes can still affect either app or other resources.
+
+## Infrastructure and dependencies
+
+The native Foundry resources are still managed by the current configuration,
+even though the new gateway does not use them.
+
+### Terraform file map
+
+| Area | Configuration |
+| --- | --- |
+| Providers and shared resources | [providers.tf](providers.tf), [main.tf](main.tf), [variables.tf](variables.tf) |
+| Registry, network, storage, and telemetry | [registry.tf](registry.tf), [networking.tf](networking.tf), [data.tf](data.tf), [observability.tf](observability.tf) |
+| Backend compute and identities | [compute.tf](compute.tf), [security.tf](security.tf) |
+| Foundry models and existing native agents | [aiservices.tf](aiservices.tf), [foundry-agents.tf](foundry-agents.tf) |
+| Gateway, client-delegation agent, topic, and route | [gateway.tf](gateway.tf) |
+| Optional Teams calling identity and outputs | [teams-phone.tf](teams-phone.tf), [outputs.tf](outputs.tf) |
+
+### Identity relationships
+
+| Identity | Purpose and access |
+| --- | --- |
+| Terraform deployer | Creates Azure and Entra resources and assignments; needs Foundry data-plane access and ACR build/read permissions. The subscription writer must also have Event Grid and webhook application permissions. |
+| Backend managed identity | Pulls its image from ACR and accesses Table Storage using its assigned roles. |
+| Gateway managed identity | Pulls its image, accesses the Foundry project and ACS, and receives the backend MCP application role. Its ACS role is broad; review it before deployment. |
+| Foundry project managed identity | Accesses the backend MCP application for the existing native path and is assigned a telemetry publishing role. It is not the gateway identity. |
+| Backend API and operator applications | Expose the backend MCP and operator permissions; the operator user and browser application use separate authorization from the gateway. |
+| Gateway webhook application | Defines the role assigned to the existing Event Grid service principal and the selected subscription writer for authenticated event delivery. |
+| Teams calling application and Azure Bot | Connect the Teams resource account to ACS. Terraform manages the calling application and bot when enabled; the Teams resource account, number, and consent require the separate [Teams setup](../docs/teams-phone.md). |
+
+## 1. Prepare
+
+- Follow the [deployment prerequisites](../docs/deployment.md#1-prepare):
+  tools, Azure access, model availability, quota, costs, and permissions.
+  Complete the [Teams Phone prerequisites](../docs/teams-phone.md#prerequisites)
+  and resource-account setup for the intended test number.
+- Select the intended Azure tenant and subscription. Protect Terraform state,
+  saved plans, credentials, and environment-specific variables; do not commit
+  or share them.
+- If `infra/terraform.tfvars` does not exist, copy
+  [terraform.tfvars.example](terraform.tfvars.example) to that name. Set the
+  required environment, model, identity, and networking inputs described in
+  [variables.tf](variables.tf) and the
+  [configuration guide](../docs/deployment.md#2-configure-terraform).
+
+Check the configuration locally:
+
+```sh
+terraform -chdir=infra init -input=false
+terraform -chdir=infra fmt -check -recursive
+terraform -chdir=infra validate
+terraform -chdir=infra test -filter=foundry-agents.tftest.hcl
+```
+
+## 2. Prepare or reuse the base infrastructure
+
+If the base infrastructure is already deployed, reuse it and continue to
+step 3. For a first deployment, complete the gateway inputs in step 4 before
+running the standard deployment in step 5. The script bootstraps the registry
+before building both images and applying the full stack. Review both plans;
+the bootstrap can change Azure **before** the full plan is shown.
+
+The full plan creates or updates the network, storage, Container Apps
+environment, backend identity and app, Foundry account and project, model
+deployments, monitoring, and Entra applications and assignments. It also
+manages the existing Foundry MCP connection, policy agent, and native voice
+agent in [foundry-agents.tf](foundry-agents.tf). They remain in the plan even
+when the intended future path is client delegation. Review any changes to
+them; `prevent_destroy` protects the two existing agents from Terraform
+destruction.
+
+## 3. Prepare the ACS system topic
+
+Set `enable_acs_eventgrid_topic = true` in `infra/terraform.tfvars`. First
+check whether a system topic already exists for the intended ACS resource:
+Azure permits only one per source. Reuse an existing Terraform-managed topic;
+if an existing topic is unmanaged, resolve ownership before proceeding.
+If the ACS resource is new, the full plan creates the topic after the resource.
+
+For a new topic, include it in the full deployment plan in step 5 without
+enabling the gateway subscription. Review the entire plan, including
+unrelated changes; do not apply changes outside the approved scope. After
+deployment, verify the topic's source and provisioning state. A topic alone
+does not deliver calls.
+
+Keep the topic flag enabled in future plans, or Terraform will propose
+deleting the topic. See the
+[gateway preparation guide](../docs/deployment.md#gateway-preparation-not-a-cutover).
+
+## 4. Configure gateway and webhook identities
+
+In `infra/terraform.tfvars`, configure:
+
+| Input | Purpose |
+| --- | --- |
+| `gateway_target_raw_id` | Expected incoming ACS destination. For Teams Phone, the peer implementation documents `28:orgid:<resource-account-object-id>`. Verify the value during integration. |
+| `gateway_eventgrid_client_id` | Application client ID of the existing `Microsoft.EventGrid` service principal in the Azure workload tenant. |
+| `gateway_eventgrid_writer_object_id` | Object ID of the user or service principal that will apply the subscription plan. |
+
+Terraform creates the webhook application and service principal and assigns
+the Event Grid and writer application roles when the webhook identity is
+enabled. The writer also needs Azure permission to create the subscription.
+See [secure webhook delivery](https://learn.microsoft.com/azure/event-grid/secure-webhook-delivery).
+
+The standard deployment creates the gateway and webhook identity together.
+For a deliberately staged Terraform-only identity preparation, explicitly set
+`enable_gateway = false` and review the plan; this does not create the gateway
+or a route. Restore the gateway setting for the full deployment.
+
+## 5. Deploy the gateway
+
+With the required inputs configured and deployment approved, run:
+
+```sh
+bash scripts/deploy.sh --build
+```
+
+The script reviews and applies the registry bootstrap first, builds both
+images, prints their digests, and presents a full plan. The gateway image is
+built from [Dockerfile.gateway](../Dockerfile.gateway). Review both image
+digests and the plan before the second `APPLY`.
+
+The script passes `enable_gateway = true`,
+`enable_gateway_webhook_identity = true`, and both image digests to
+Terraform. The full plan adds the
+gateway managed identity and its role assignments, webhook identity, gateway
+Container App, and a separate Foundry voice agent with client delegation.
+It may also update the backend to authorize the gateway identity and change
+other resources already under Terraform management. The event subscription
+remains disabled unless its separate flag was enabled.
+
+The gateway agent uses the GPT-Live model deployment and `store: false`.
+Terraform passes its returned agent version to the gateway. The existing
+native voice agent delegates to the existing policy agent and Foundry MCP
+connection instead. `mcp_mode` selects the native Foundry MCP endpoint; the
+gateway always calls the Azure backend MCP endpoint directly.
+
+For subsequent deployments, use `bash scripts/deploy.sh --build-gateway` or
+`--build-backend` to build only the changed image and keep the other
+Terraform-recorded image. `bash scripts/deploy.sh` without build switches
+selects the latest tagged images, which can include a declined or failed
+deployment: check both printed digests. The gateway calls the Azure backend MCP
+endpoint directly; it does not invoke the native Foundry policy agent.
+
+## 6. Verify before routing calls
+
+Verify the gateway endpoint, webhook identity, Event Grid and writer role
+assignments, role propagation, and the intended ACS and Teams bindings.
+Inventory incoming-call routes and resolve any overlap before continuing.
+Confirm the backend and gateway images and ingress, the Foundry project and
+model deployments, and the gateway's client-delegation agent version. The
+`gateway`, `gateway_webhook`, `backend_mcp_endpoint`, and Foundry outputs
+provide deployment references; protect any sensitive values in state and
+plans. The gateway's `/health` endpoint indicates liveness only; it does not
+prove provider connectivity, authenticated Event Grid delivery, or call
+readiness.
+
+The gateway's ACS role matches the peer project but also permits ACS resource
+deletion and key management. Review that scope and its implications before
+deploying. Follow the
+[Teams bridge checklist](../docs/teams-phone.md#client-delegation-bridge-cutover)
+for the complete checks.
+
+## 7. Enable the incoming-call subscription
+
+After the gateway and identity are ready and the route change is separately
+approved, set `enable_gateway_event_subscription = true` in
+`infra/terraform.tfvars`. Keep the topic and webhook identity enabled, and
+keep the gateway and image-digest inputs in the deployment plan. The
+subscription writer must be the principal applying the plan.
+
+Review and apply a fresh **full** plan; for example, use
+`bash scripts/deploy.sh` after checking the image digests and both
+approval prompts. Terraform creates an Entra-authenticated `/events`
+subscription for `Microsoft.Communication.IncomingCall`, filtered to
+`gateway_target_raw_id`. Verify subscription validation, authentication, and
+the absence of overlapping call consumers. Terraform dependencies alone do
+not prove the webhook is ready.
+
+Keep `enable_gateway_event_subscription = true` in later plans while the
+route should exist. Removing it proposes deleting the subscription.
+
+## 8. Test and retire old resources
+
+With separate approval, place a synthetic test call and follow the
+[bridge test procedure](../docs/teams-phone.md#client-delegation-bridge-cutover):
+verify bidirectional audio, interruption, authenticated delivery, and the
+correlated backend connectivity check. A successful health check or spoken
+response alone does not prove integration or safety.
+
+If no event arrives, check routing and the expected target independently.
+The Event Grid target filter prevents unmatched events from reaching the
+gateway, so silence does not verify the configured `rawId`.
+
+Retire the old native voice agent, policy agent, and Foundry MCP connection
+only in a separately reviewed change after the new deployment. They are not
+removed by the gateway deployment.

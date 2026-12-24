@@ -37,7 +37,7 @@ To run the backend locally, set `TABLES_AUTH_MODE=azurite`,
 ```sh
 npm ci --prefix src/web
 npm run build --prefix src/web
-PYTHONPATH=src uv run --locked uvicorn surecall.api.app:app_from_environment \
+PYTHONPATH=src uv run --locked uvicorn surecall_backend.api.app:app_from_environment \
   --factory --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers
 ```
 
@@ -62,12 +62,9 @@ managed identity; the operator API requires the `Surecall.Operator` user role
 and delegated `Operator.Access` scope. Neither identity identifies a phone
 call. `/health` is unauthenticated liveness and `/ready` checks Table
 connectivity without returning records.
-The deployment uses a user-assigned managed identity for Azure Table Storage,
-Key Vault and registry access. Key Vault must already contain a random,
-high-entropy diagnostic HMAC key of at least 32 ASCII characters. This key is
-for telemetry fingerprinting, not API authentication. Rotate it, restrict
-access, and keep it out of source, shell arguments, Terraform variables and
-logs.
+The deployment uses a user-assigned managed identity for Azure Table Storage
+and registry access. Terraform creates the registry; no Key Vault or
+diagnostic key is required.
 
 The candidate Container Apps environment uses a dedicated VNet subnet. Table
 Storage disables public access and shared keys; the `table` private endpoint
@@ -78,9 +75,8 @@ has account-scoped table-create permission and table-scoped entity access.
 Choose non-overlapping VNet and subnet CIDRs for
 the target environment, and verify any custom DNS forwards the private zones.
 The NAT gateway provides outbound access to dependencies such as Entra ID.
-Existing registry and Key Vault network access must also permit the app to
-pull its image and resolve its secret; this configuration does not create
-private endpoints for those existing resources.
+The Basic registry has a public endpoint; the app pulls its image using its
+managed identity.
 The demo storage uses LRS and Microsoft-managed encryption. The Terraform
 does not configure customer-managed keys, queue logging or soft-delete
 settings; check tenant policies before deployment.
@@ -125,13 +121,13 @@ scope with `az account get-access-token --scope <backend_operator_scope>`,
 subject to tenant consent and policy. The backend needs outbound HTTPS access
 to the tenant's Entra signing-key endpoint.
 
-Connect Application Insights to the Foundry project using the Foundry Traces
-page; the Terraform output identifies the resource. Application Insights uses
-connection-string ingestion. The Foundry connection and trace ingestion
+Terraform connects Application Insights to the Foundry project using its
+managed identity; the Terraform output identifies the resource. The backend
+uses connection-string ingestion. The Foundry connection and trace ingestion
 require live verification. Do not enable sensitive-content capture, recording,
 or conversation storage without separate authorization.
 
-Terraform attaches the six tools in [`backend-tools.json`](backend-tools.json)
+Terraform attaches the seven tools in [`backend-tools.json`](backend-tools.json)
 and uses `require_approval="never"` because this phone delegation path cannot
 complete interactive MCP approvals. This is a POC exception, not authorization
 for real business writes. Terraform supplies the backend and GPT-Live deployment
@@ -141,7 +137,16 @@ names and the policy-agent version; the `model.id` and `agentVersion` values in
 `tools/create_policy_agent.py` only validates a definition locally; do not
 deploy these agents independently or concurrently outside Terraform.
 
-The hosted MCP tools currently all return `blocked` with reason
+Managed delegation requires tagged plain-text assistant messages, including
+progress messages. The policy prompt requests this format, but cannot enforce
+it. The [deployment guide](../docs/deployment.md#4-plan-and-deploy) describes
+the direct diagnostic for a deployed policy version. It uses a 40,000-token
+per-request output limit that does not apply to managed voice delegation.
+Successful direct diagnostics do not establish end-to-end voice behavior.
+
+The data-free `check_connectivity` tool can confirm that the policy agent
+reached the authenticated MCP server without accessing call or customer data.
+All caller, order, and safety tools return `blocked` with reason
 `call_context_unavailable`. The managed-agent credential and the operator's
 armed session identify neither the current call nor its caller. Consequently,
 the voice agent cannot look up callers or orders, record safety or hazards,
@@ -169,8 +174,8 @@ implemented. Safety handoff remains the priority for reported danger.
 3. Before each call, `POST /api/session/arm` with
    `{"minutes":15}`. Arming replaces prior session state.
    Expiry is limited to 1–60 minutes. Do not rearm while requests are in flight.
-4. Do not use the hosted voice tools for a call: they are blocked until a
-   trusted call association and address verification are implemented.
+4. Do not use the caller, order, or safety tools for a call: they are blocked
+   until a trusted call association and address verification are implemented.
    The store's existing issue and safety state is not an authorization
    boundary for a voice caller.
 
@@ -207,23 +212,20 @@ peer's complete schema.
 
 ## Telemetry and limitations
 
-The application exports only explicitly authored operation spans. When the
-diagnostic key and run label are configured, authenticated MCP requests also
-record presence and per-run HMAC fingerprints of `traceparent` and
-`x-ms-client-request-id`. A valid W3C `traceparent` also produces a fingerprint
-of its lowercase 32-character trace ID, suitable for comparison with a
-separately obtained Foundry call-record trace ID using the same HMAC key.
-The `baggage`, `tracestate`, `mcp-session-id`, `x-ms-foundry-baggage`,
-`x-ms-conversation-id` and `x-ms-call-id` headers are recorded as presence
-booleans only; their presence is not a documented identity contract. Request
+The application exports only explicitly authored operation spans. Authenticated
+MCP request spans record the presence of selected trace and call-related
+headers and whether `traceparent` is valid, without recording their values.
+Their presence is not a documented identity contract. Request
 spans include the HTTP status, and a `report_hazard` operation span explicitly
 records `surecall.transfer=not_attempted`. The service has no transfer tool,
 so no successful transfer can be observed through it. Raw header values,
 caller information, tool arguments and credentials are not span attributes.
-Rotate the key and label for each controlled test run, keep the
-key out of telemetry, and compare only against independently obtained
-Foundry evidence. Missing or unmatched metadata is inconclusive; neither a
-match nor a trace identifier is a supported call identity. Trace ingestion,
+Separately, opt-in `DEBUG` process logs may contain selected caller phone and
+call/session/trace identifiers and sanitized MCP metadata. See
+[local and Azure logging configuration](../docs/deployment.md#5-start-the-local-backend-local-mode-only);
+these logs are sensitive, and their identifiers are untrusted.
+Missing metadata is inconclusive; a trace identifier is not a supported call
+identity. Trace ingestion,
 Foundry content-capture settings and service-side log privacy require live
 verification. Uvicorn access logging is disabled in the container.
 
@@ -233,7 +235,7 @@ spans in Log Analytics:
 ```kusto
 AppDependencies
 | where TimeGenerated > ago(1h)
-| where Name in ("mcp_request", "report_hazard")
+| where Name in ("mcp_request", "check_connectivity", "report_hazard")
 | project TimeGenerated, Name, OperationId, Id, ParentId, Properties
 | order by TimeGenerated asc
 ```
@@ -250,6 +252,5 @@ prompting an announcement before transfer or hangup does not guarantee that it
 finishes playing. The candidate instructions request a truthful explanation
 when transfer is unavailable, but the service has no transfer or end-call
 tool. A shared active session cannot bind a request to a phone call. Native
-pre-greeting lookup, caller ID, call-control correlation, Azure, voice routing
-and all spoken behavior remain unverified until separately authorized live
-testing.
+caller ID, call-control correlation, Azure, voice routing and all spoken
+behavior remain unverified until separately authorized live testing.

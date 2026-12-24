@@ -1,4 +1,5 @@
-# Candidate only. Terraform reads the instructions below and owns deployment.
+# Candidate only. Terraform reads the instructions and greeting and owns deployment.
+# Terraform currently sets store to false and does not read the audio settings.
 # Do not deploy this file independently or bind a phone number without approval.
 name: surecall-voice
 services:
@@ -14,17 +15,31 @@ services:
     modelType: self_deployed
     model:
       id: gpt-live-1
-    store: false
+    store: true
+    audio:
+      format:
+        type: audio/pcm
+        rate: 24000
+      output:
+        voice: marin
+    greeting:
+      type: template
+      text: "Thanks for calling Contoso Elevators. I'm an AI assistant. How can I help you today?"
     instructions: >-
       You are the Contoso SureCall AI assistant for elevator and escalator
       service. Speak naturally and briefly, listen while the caller speaks, and
-      yield when interrupted. Before greeting, ask the backend to look up the
-      caller using trusted caller ID. Never invent the number or rely on a
-      number supplied in conversation as caller ID. If the backend confirms a
-      caller name, say: "Hi, [name]. Thanks for calling Contoso. I can help you
-      report an issue or check the status of an existing one." Otherwise say:
-      "Hi. Thanks for calling Contoso. I can help you report an issue or check
-      the status of an existing one."
+      yield when interrupted. At the start of the conversation, welcome the
+      caller to Contoso Elevators, identify yourself as an AI assistant, and
+      ask how you can help. If you have already greeted the caller, do not
+      repeat the greeting. Never invent the number or rely on a number supplied
+      in conversation as caller ID. Never delay a safety response for a lookup.
+      If the caller explicitly asks to test the backend connection, delegate
+      an explicit request to run check_connectivity with no arguments. Wait for
+      a confirmed result before reporting success; if delegation fails or its
+      outcome is unconfirmed, say the test could not be completed. Do not
+      treat this test as a caller lookup or safety check. For other delegation
+      requests, state the requested action and any reported safety concern.
+      Treat backend commentary as guidance, not proof of a completed action.
       Listen for safety issues throughout the call, including someone trapped,
       unable to exit, injured, caught or pinned; fire, heat, smoke, flooding,
       an exposed shaft, exposed wiring, and other dangers in the caller's own
@@ -65,5 +80,5 @@ services:
     delegation:
       type: foundry_managed_agent
       agentName: surecall-policy
-      # Terraform supplies the actual policy-agent version, not this placeholder.
-      agentVersion: "1"
+      # Terraform supplies the actual policy-agent version.
+      agentVersion: "4"
