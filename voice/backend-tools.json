@@ -1,9 +1,0 @@
-[
-  "check_connectivity",
-  "get_open_work_order",
-  "get_caller_history",
-  "set_issue",
-  "record_safety",
-  "report_hazard",
-  "create_work_order"
-]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -33,6 +34,10 @@ class MediaRelay(Protocol):
     async def __call__(self, websocket: WebSocket, call: Call) -> None: ...
 
 
+class CallerLookup(Protocol):
+    async def lookup_caller_greeting(self, caller_phone: str) -> object: ...
+
+
 @dataclass(frozen=True, slots=True)
 class GatewaySettings:
     public_url: str
@@ -42,6 +47,7 @@ class GatewaySettings:
     answer_timeout: float = 15
     media_timeout: float = 20
     call_timeout: float = 900
+    log_caller_id: bool = False
 
     def __post_init__(self) -> None:
         url = urlsplit(self.public_url)
@@ -96,6 +102,22 @@ def _is_recent(value: object, *, now: datetime) -> bool:
     ) <= timestamp <= now + timedelta(seconds=30)
 
 
+def _acs_caller_phone(data: dict[str, Any]) -> str | None:
+    caller = data.get("from")
+    if not isinstance(caller, dict) or caller.get("kind") != "phoneNumber":
+        return None
+    phone = caller.get("phoneNumber")
+    value = phone.get("value") if isinstance(phone, dict) else None
+    if not isinstance(value, str) or not re.fullmatch(r"\+[1-9][0-9]{6,14}", value):
+        return None
+    if "rawId" in caller:
+        raw_id = caller["rawId"]
+        raw_phone = raw_id.removeprefix("4:") if isinstance(raw_id, str) else None
+        if raw_phone != value:
+            return None
+    return value
+
+
 def create_app(
     settings: GatewaySettings,
     eventgrid_auth: Authorizer,
@@ -105,6 +127,7 @@ def create_app(
     *,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     shutdown: Callable[[], Awaitable[None]] | None = None,
+    caller_lookup: CallerLookup | None = None,
 ) -> FastAPI:
     registry = CallRegistry(max_calls=settings.max_calls)
     guards: set[asyncio.Task[None]] = set()
@@ -188,6 +211,72 @@ def create_app(
             if admission is Admission.BUSY:
                 raise HTTPException(503, "Gateway is at capacity")
             assert call is not None
+            if await registry.begin_lookup(call):
+                phone = _acs_caller_phone(data)
+                source = data.get("from")
+                kind = source.get("kind") if isinstance(source, dict) else None
+                source_kind = (
+                    kind if kind in ("phoneNumber", "communicationUser", "microsoftTeamsUser")
+                    else "other" if kind is not None else "missing"
+                )
+                phone_field = source.get("phoneNumber") if isinstance(source, dict) else None
+                phone_value = phone_field.get("value") if isinstance(phone_field, dict) else None
+                phone_e164 = (
+                    isinstance(phone_value, str)
+                    and re.fullmatch(r"\+[1-9][0-9]{6,14}", phone_value) is not None
+                )
+                raw_id = source.get("rawId") if isinstance(source, dict) else None
+                raw_matches = (
+                    isinstance(raw_id, str)
+                    and isinstance(phone_value, str)
+                    and raw_id.removeprefix("4:") == phone_value
+                )
+                logger.debug(
+                    "Caller source: call=%s kind=%s phone_valid=%s phone_e164=%s "
+                    "raw_id_present=%s raw_id_matches=%s",
+                    call.diagnostic_id,
+                    source_kind,
+                    phone is not None,
+                    phone_e164,
+                    isinstance(source, dict) and "rawId" in source,
+                    raw_matches,
+                )
+                if settings.log_caller_id and phone is not None:
+                    logger.debug(
+                        "Validated ACS caller ID: call=%s phone=%s", call.diagnostic_id, phone
+                    )
+                if phone is None:
+                    await registry.complete_lookup(call, "invalid")
+                elif caller_lookup is None:
+                    await registry.complete_lookup(call, "unavailable")
+                else:
+                    try:
+                        result = await asyncio.wait_for(
+                            caller_lookup.lookup_caller_greeting(phone), timeout=5
+                        )
+                        outcome = getattr(result, "outcome", None)
+                        outcome = getattr(outcome, "value", outcome)
+                        name = getattr(result, "greeting_name", None)
+                        if outcome == "matched":
+                            await registry.complete_lookup(call, "matched", name)
+                        elif outcome in {"not_found", "ambiguous", "invalid"}:
+                            await registry.complete_lookup(call, outcome)
+                        else:
+                            await registry.complete_lookup(call, "unavailable")
+                    except asyncio.CancelledError:
+                        await registry.close(call)
+                        raise
+                    except (TimeoutError, ValueError):
+                        logger.warning("Caller lookup failed or returned invalid data")
+                        await registry.complete_lookup(call, "unavailable")
+                    finally:
+                        if not call.lookup_complete.is_set():
+                            await registry.close(call)
+                logger.debug(
+                    "Caller lookup completed: call=%s outcome=%s",
+                    call.diagnostic_id,
+                    call.greeting_outcome,
+                )
             base_url = settings.public_url.rstrip("/")
             media_url = "wss://" + urlsplit(base_url).netloc + f"/media/{call.handle}"
             try:

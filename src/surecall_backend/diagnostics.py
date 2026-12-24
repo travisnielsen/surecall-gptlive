@@ -39,12 +39,10 @@ _PRESENCE_HEADERS = (
 _META_IDS = frozenset(
     {"callid", "conversationid", "sessionid", "requestid", "correlationid", "traceid"}
 )
-_META_PHONES = frozenset({"callerid", "callerphone", "callerphonenumber", "phonenumber"})
 _SAFE_META_NAME = re.compile(
     r"(?i)^(?:call|caller|conversation|session|request|correlation|trace|phone|telephony|"
     r"communication|context|id|number|source|from|azure|ms|foundry|agent|client|x|[._/-])+$"
 )
-_PHONE = re.compile(r"\+?[1-9][0-9]{6,14}\Z")
 
 
 def configure_logging() -> None:
@@ -70,10 +68,6 @@ def _uuid(value: object) -> str | None:
         return None
 
 
-def _phone(value: object) -> str | None:
-    return value if isinstance(value, str) and _PHONE.fullmatch(value) else None
-
-
 def request_metadata(headers: Mapping[str, str]) -> dict[str, object]:
     candidates = sorted(
         name for name in headers if len(name) <= 80 and _SAFE_META_NAME.fullmatch(name)
@@ -87,9 +81,6 @@ def request_metadata(headers: Mapping[str, str]) -> dict[str, object]:
     identifiers: dict[str, str] = {}
     for name in _ID_HEADERS:
         if value := _uuid(headers.get(name)):
-            identifiers[name] = value
-    for name in _PHONE_HEADERS:
-        if value := _phone(headers.get(name)):
             identifiers[name] = value
     incoming = get_current_span(TraceContextTextMapPropagator().extract(headers)).get_span_context()
     if incoming.is_valid:
@@ -114,8 +105,6 @@ def tool_metadata(extra: Mapping[str, object]) -> list[dict[str, str]]:
                 continue
             normalized = re.sub(r"[^a-z]", "", key.lower())
             identifier = _uuid(value) if normalized in _META_IDS else None
-            if normalized in _META_PHONES:
-                identifier = _phone(value)
             field = {"name": name, "type": type(value).__name__}
             if identifier is not None:
                 field["value"] = identifier

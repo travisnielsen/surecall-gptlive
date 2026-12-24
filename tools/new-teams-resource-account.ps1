@@ -193,16 +193,16 @@ if ($PSBoundParameters.ContainsKey('ResumeResourceAccountObjectId')) {
         throw 'Resource account association changed after confirmation; stopping.'
     }
     Complete-ResourceAccount $confirmed[0] $immutableId $ResumeResourceAccountObjectId
-    Write-Output "Existing account associated and verified. Foundry binding GUID: $ResumeResourceAccountObjectId"
+    Write-Output "Existing account associated and verified. Resource-account object ID: $ResumeResourceAccountObjectId"
     return
 }
 if ($existing.Count -eq 1) {
     $objectId = Assert-Account $existing[0] $immutableId ([guid]::Empty) $false
-    Write-Output "Matching account exists; no changes made. Foundry binding GUID: $objectId"
+    Write-Output "Matching account exists; no changes made. Resource-account object ID: $objectId"
     return
 }
 Write-Output 'Proposed: create a new resource account, associate it with the verified ACS resource, and synchronize it.'
-Write-Output 'No phone number, server consent, Foundry binding, or Event Grid subscription will be changed.'
+Write-Output 'No phone number, server consent, or Event Grid subscription will be changed.'
 if (-not $Apply) { return }
 if ((Read-Host 'Type CREATE to authorize these changes') -cne 'CREATE') {
     throw 'Authorization not confirmed; no changes made.'
@@ -230,4 +230,4 @@ if ($null -eq $visible) {
     throw 'Created account did not propagate within 270 seconds; inspect it manually before retrying.'
 }
 Complete-ResourceAccount $visible $immutableId $createdId
-Write-Output "Account created and verified. Foundry binding GUID: $createdId"
+Write-Output "Account created and verified. Resource-account object ID: $createdId"

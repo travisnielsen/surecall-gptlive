@@ -59,6 +59,37 @@ class CallRegistryTests(unittest.IsolatedAsyncioTestCase):
         await registry.close(call)
         self.assertIsNone(await waiting)
 
+    async def test_lookup_is_single_per_call_stale_safe_and_cleared_on_close(self):
+        registry = CallRegistry(max_calls=1)
+        _, call = await registry.admit("event", "context")
+        assert call is not None
+        self.assertTrue(await registry.begin_lookup(call))
+        self.assertFalse(await registry.begin_lookup(call))
+        self.assertTrue(await registry.complete_lookup(call, "matched", "Demo Caller"))
+        self.assertEqual(call.greeting_name, "Demo Caller")
+        self.assertTrue(call.lookup_complete.is_set())
+        self.assertFalse(await registry.complete_lookup(call, "matched", "Late Caller"))
+        self.assertEqual(call.greeting_name, "Demo Caller")
+        self.assertTrue(await registry.close(call))
+        self.assertIsNone(call.greeting_name)
+        self.assertIsNone(call.greeting_outcome)
+        self.assertFalse(await registry.complete_lookup(call, "matched", "Stale Caller"))
+
+    async def test_lookup_rejects_bad_outcomes_and_unvalidated_names(self):
+        registry = CallRegistry(max_calls=1)
+        _, call = await registry.admit("event", "context")
+        assert call is not None
+        self.assertTrue(await registry.begin_lookup(call))
+        for outcome, name in (
+            ("matched", None),
+            ("matched", "  "),
+            ("not_found", "Unexpected Name"),
+            ("other", None),
+        ):
+            with self.subTest(outcome=outcome, name=name), self.assertRaises(ValueError):
+                await registry.complete_lookup(call, outcome, name)
+        self.assertFalse(call.lookup_complete.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

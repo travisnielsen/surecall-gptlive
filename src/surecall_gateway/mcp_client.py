@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -14,6 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 
 logger = logging.getLogger("surecall.gateway")
+_E164 = re.compile(r"^\+[1-9][0-9]{6,14}$")
 
 
 class ConnectivityOutcome(Enum):
@@ -21,6 +24,21 @@ class ConnectivityOutcome(Enum):
     DENIED = "denied"
     FAILED = "failed"
     UNAVAILABLE = "unavailable"
+
+
+class CallerLookupOutcome(Enum):
+    MATCHED = "matched"
+    NOT_FOUND = "not_found"
+    AMBIGUOUS = "ambiguous"
+    INVALID = "invalid"
+    DENIED = "denied"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class CallerLookupResult:
+    outcome: CallerLookupOutcome
+    greeting_name: str | None = None
 
 
 def _authorization_denied(error: BaseException) -> bool:
@@ -105,6 +123,63 @@ class McpConnectivityClient:
             outcome.value,
         )
         return outcome
+
+    async def lookup_caller_greeting(self, caller_phone: str) -> CallerLookupResult:
+        if not isinstance(caller_phone, str) or not _E164.fullmatch(caller_phone):
+            return CallerLookupResult(CallerLookupOutcome.INVALID)
+        try:
+            async with asyncio.timeout(10):
+                headers: dict[str, str] = {}
+                if self.auth_mode == "entra":
+                    assert self.credential is not None and self.scope is not None
+                    token = await self.credential.get_token(self.scope)
+                    headers["Authorization"] = f"Bearer {token.token}"
+                async with httpx.AsyncClient(
+                    headers=headers,
+                    transport=self.transport,
+                    timeout=httpx.Timeout(8),
+                    follow_redirects=False,
+                    trust_env=self.auth_mode != "disabled",
+                ) as client:
+                    async with streamable_http_client(self.endpoint, http_client=client) as streams:
+                        async with ClientSession(streams[0], streams[1]) as session:
+                            await session.initialize()
+                            result = await session.call_tool(
+                                "lookup_caller_greeting", {"caller_phone": caller_phone}
+                            )
+        except (AzureError, httpx.HTTPError, McpError, TimeoutError, ExceptionGroup) as error:
+            if _authorization_denied(error):
+                return CallerLookupResult(CallerLookupOutcome.DENIED)
+            logger.warning("MCP caller lookup unavailable")
+            return CallerLookupResult(CallerLookupOutcome.UNAVAILABLE)
+        if result.isError:
+            return CallerLookupResult(CallerLookupOutcome.UNAVAILABLE)
+        content = result.structuredContent
+        if not isinstance(content, dict) or not isinstance(content.get("outcome"), str):
+            return CallerLookupResult(CallerLookupOutcome.INVALID)
+        outcome = content["outcome"]
+        if outcome == "matched":
+            name = content.get("greeting_name")
+            if (
+                set(content) != {"outcome", "greeting_name"}
+                or not isinstance(name, str)
+                or not name
+                or len(name) > 80
+                or name != name.strip()
+                or any(ord(character) < 32 or ord(character) == 127 for character in name)
+            ):
+                return CallerLookupResult(CallerLookupOutcome.INVALID)
+            return CallerLookupResult(CallerLookupOutcome.MATCHED, name)
+        outcomes = {
+            "not_found": CallerLookupOutcome.NOT_FOUND,
+            "ambiguous": CallerLookupOutcome.AMBIGUOUS,
+            "invalid": CallerLookupOutcome.INVALID,
+            "unavailable": CallerLookupOutcome.UNAVAILABLE,
+            "blocked": CallerLookupOutcome.DENIED,
+        }
+        if set(content) != {"outcome"} or outcome not in outcomes:
+            return CallerLookupResult(CallerLookupOutcome.INVALID)
+        return CallerLookupResult(outcomes[outcome])
 
     @staticmethod
     def _outcome(is_error: bool, content: object) -> ConnectivityOutcome:

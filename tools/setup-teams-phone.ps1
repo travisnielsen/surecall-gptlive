@@ -2,7 +2,7 @@
 param(
     [string]$ResourceAccountUpn,
     [Parameter(Mandatory)][string]$PhoneNumber,
-    [string]$DisplayName = 'Foundry Voice Agent',
+    [string]$DisplayName = 'SureCall Voice Assistant',
     [string]$UsageLocation,
     [ValidateSet('Prepare', 'Consent', 'Verify')][string]$Phase = 'Prepare',
     [guid]$ResumeResourceAccountObjectId,
@@ -179,6 +179,7 @@ if ($Phase -ne 'Prepare') {
 }
 
 if ($Phase -eq 'Verify') { Test-Routes }
-Write-Output "Foundry resource-account object ID: $($account.FoundryBindingId)"
+Write-Output "Resource-account object ID: $($account.ResourceAccountObjectId)"
+Write-Output "Gateway target raw ID: $($account.TargetRawId)"
 Write-Output "ACS resource ID: $($voiceAgentAzureDeployment.acs_resource_id)"
-Write-Output 'Use the deployment guide to configure or inspect the Foundry phone binding and secure delivery.'
+Write-Output 'Use the deployment guide to review the gateway route and secure delivery.'

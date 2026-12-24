@@ -17,6 +17,7 @@
       background: #0c1421; color: #edf3fa; border: 1px solid #8494a9; border-radius: .2rem;
     }
     input::placeholder { color: #aab9ca; opacity: 1; }
+    input[readonly] { background: #243246; }
     button {
       margin: .25rem .25rem .25rem 0; padding: .45rem .7rem; color: #fff;
       background: #304967; border: 1px solid #8195ac; border-radius: .25rem; cursor: pointer;
@@ -42,10 +43,11 @@
       <form id="caller-form">
         <div class="caller-row">
           <label>Original phone
-            <input name="originalPhone" type="tel" inputmode="tel" maxlength="32"
-              placeholder="As saved, e.g. 12025550123" aria-describedby="original-phone-hint">
+            <input name="originalPhone" type="tel" maxlength="32" readonly
+              placeholder="Selected when editing" aria-describedby="original-phone-hint">
             <span class="hint" id="original-phone-hint">
-              For edits or retries, use the stored number, including its country code if shown.
+              Filled automatically when editing. For an interrupted operation,
+              use the recovery action below.
             </span>
           </label>
           <label>Phone
@@ -78,6 +80,7 @@
         <button type="submit">Save caller</button>
         <button type="button" id="caller-new">New caller</button>
         <button type="button" id="caller-delete">Delete original caller</button>
+        <button type="button" id="caller-recover">Recover interrupted operation</button>
       </form>
       <ul id="callers"></ul>
     </section>

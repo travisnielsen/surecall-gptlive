@@ -87,66 +87,6 @@ variable "gpt_live_model_capacity" {
   default     = 6
 }
 
-variable "backend_deployment_name" {
-  description = "Deployment name for the candidate managed backend agent."
-  type        = string
-}
-
-variable "backend_model_name" {
-  description = "Verified backend model name."
-  type        = string
-}
-
-variable "backend_model_version" {
-  description = "Verified backend model version."
-  type        = string
-}
-
-variable "backend_model_sku" {
-  description = "Verified backend deployment SKU."
-  type        = string
-}
-
-variable "backend_model_capacity" {
-  description = "Verified backend deployment capacity."
-  type        = number
-}
-
-variable "backend_active_model" {
-  description = "Backend deployment used by the policy agent: gpt-5.4 or existing."
-  type        = string
-  default     = "gpt-5.4"
-
-  validation {
-    condition     = contains(["gpt-5.4", "existing"], var.backend_active_model)
-    error_message = "backend_active_model must be gpt-5.4 or existing."
-  }
-}
-
-variable "backend_gpt54_deployment_name" {
-  description = "Separate GPT-5.4 backend deployment name."
-  type        = string
-  default     = "surecall-backend-gpt54"
-}
-
-variable "backend_gpt54_model_version" {
-  description = "GPT-5.4 model version, subject to regional availability."
-  type        = string
-  default     = "2026-03-05"
-}
-
-variable "backend_gpt54_model_sku" {
-  description = "GPT-5.4 backend deployment SKU."
-  type        = string
-  default     = "GlobalStandard"
-}
-
-variable "backend_gpt54_model_capacity" {
-  description = "GPT-5.4 backend deployment capacity."
-  type        = number
-  default     = 10
-}
-
 variable "backend_image_digest" {
   description = "Digest of the backend image built in the Terraform-managed registry."
   type        = string
@@ -166,6 +106,17 @@ variable "backend_log_level" {
   validation {
     condition     = contains(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], var.backend_log_level)
     error_message = "backend_log_level must be DEBUG, INFO, WARNING, ERROR, or CRITICAL."
+  }
+}
+
+variable "gateway_log_level" {
+  description = "Gateway application log level; DEBUG logs call diagnostic metadata."
+  type        = string
+  default     = "INFO"
+
+  validation {
+    condition     = contains(["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], var.gateway_log_level)
+    error_message = "gateway_log_level must be DEBUG, INFO, WARNING, ERROR, or CRITICAL."
   }
 }
 
@@ -255,29 +206,4 @@ variable "gateway_eventgrid_writer_object_id" {
 variable "backend_operator_user_object_id" {
   description = "Entra object ID of the user authorized to operate the demo."
   type        = string
-}
-
-variable "mcp_mode" {
-  description = "MCP endpoint configured in Foundry: azure or local. The Azure backend is deployed in both modes."
-  type        = string
-  default     = "azure"
-
-  validation {
-    condition     = contains(["azure", "local"], var.mcp_mode)
-    error_message = "mcp_mode must be azure or local."
-  }
-}
-
-variable "devtunnel_url" {
-  description = "HTTPS dev tunnel origin or /mcp URL, required when mcp_mode is local."
-  type        = string
-  default     = null
-
-  validation {
-    condition = var.devtunnel_url == null ? true : can(regex(
-      "^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+(/mcp)?/?$",
-      var.devtunnel_url
-    ))
-    error_message = "devtunnel_url must be an HTTPS hostname, optionally followed by /mcp, without credentials, a port, query, or fragment."
-  }
 }

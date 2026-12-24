@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 from base64 import urlsafe_b64encode
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from itertools import islice
 from typing import Any
 from uuid import uuid4
 
@@ -30,6 +32,7 @@ CALLER_ADDRESS_LIMITS = {
     "municipalityCode": 20,
     "municipality": 80,
 }
+_E164 = re.compile(r"^\+[1-9][0-9]{6,14}$")
 
 
 class DemoError(Exception):
@@ -101,15 +104,14 @@ def _conditional_delete(entity: Any) -> tuple[Any, ...]:
 class TableStore:
     """Single-partition store; the service credential is not a call identity."""
 
-    def __init__(self, table: TableClient, *, azurite: bool = False) -> None:
+    def __init__(self, table: TableClient) -> None:
         self.table = table
-        self.azurite = azurite
 
     def _entity_missing(self, error: ResourceNotFoundError) -> bool:
         code = getattr(error, "error_code", None)
         if code == TableErrorCode.ENTITY_NOT_FOUND:
             return True
-        if self.azurite and code == TableErrorCode.RESOURCE_NOT_FOUND:
+        if code == TableErrorCode.RESOURCE_NOT_FOUND:
             self.check_ready()
             return True
         return False
@@ -127,6 +129,16 @@ class TableStore:
     def _query(self, expression: str, parameters: dict[str, str]) -> list[Any]:
         try:
             return list(self.table.query_entities(expression, parameters=parameters))
+        except AzureError as error:
+            raise Unavailable("storage unavailable") from error
+
+    def _query_limited(
+        self, expression: str, parameters: dict[str, str], limit: int
+    ) -> list[Any]:
+        try:
+            return list(islice(
+                self.table.query_entities(expression, parameters=parameters), limit
+            ))
         except AzureError as error:
             raise Unavailable("storage unavailable") from error
 
@@ -434,6 +446,46 @@ class TableStore:
                 if order["status"].upper() not in {"CERRADO", "ANULADO"}
             ],
         }]
+
+    def lookup_caller_greeting(self, phone: str) -> dict[str, str]:
+        if not isinstance(phone, str) or not _E164.fullmatch(phone):
+            return {"outcome": "invalid"}
+        normalized = _phone(phone)
+        try:
+            callers = self._query_limited(
+                "PartitionKey eq @partition and callerPhone eq @phone "
+                "and RowKey ge @start and RowKey lt @end",
+                {
+                    "partition": PARTITION,
+                    "phone": normalized,
+                    "start": "caller_",
+                    "end": "caller`",
+                },
+                2,
+            )
+        except Unavailable:
+            return {"outcome": "unavailable"}
+        if not callers:
+            return {"outcome": "not_found"}
+        if len(callers) > 1:
+            return {"outcome": "ambiguous"}
+        caller = callers[0]
+        if caller.get("deleted"):
+            return {"outcome": "not_found"}
+        if caller.get("maintenance"):
+            return {"outcome": "ambiguous"}
+        if caller.get("callerPhone") != normalized:
+            return {"outcome": "unavailable"}
+        name = caller.get("caller")
+        if not isinstance(name, str):
+            return {"outcome": "unavailable"}
+        try:
+            name = _text(name, "name", 80)
+        except ValueError:
+            return {"outcome": "unavailable"}
+        if any(ord(character) < 32 or ord(character) == 127 for character in name):
+            return {"outcome": "unavailable"}
+        return {"outcome": "matched", "greeting_name": name}
 
     def list_callers(self) -> list[dict[str, object]]:
         callers = self._query(

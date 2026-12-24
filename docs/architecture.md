@@ -1,9 +1,8 @@
 # Voice demo architecture
 
-**Status:** The client-delegation bridge is implemented locally but has not
-been deployed or validated with a live call. Terraform defines an optional
-gateway and a separate Foundry voice agent; it does not switch the existing
-native phone route. Deployment, cutover, and live testing require separate
+**Status:** The client-delegation bridge has not been validated with a live
+call. Terraform defines a gateway and its Foundry voice assistant; it does not
+automatically switch an existing phone route. Deployment and live testing require separate
 approval. Use synthetic data only; this demo is not suitable for real callers
 or emergencies.
 
@@ -28,10 +27,7 @@ flowchart LR
   end
 
   subgraph Foundry["Microsoft Foundry"]
-    Live["GPT-Live voice agent<br/>client delegation<br/>store: false"]
-    Native["Existing native voice agent<br/>managed-agent delegation"]
-    Policy["Managed prompt agent<br/>MCP project connection"]
-    Native -->|"managed delegation"| Policy
+    Live["GPT-Live voice assistant<br/>client delegation<br/>store: false"]
   end
 
   Operator["Operator browser<br/>Entra sign-in"]
@@ -44,9 +40,7 @@ flowchart LR
   Events -.->|"proposed authenticated<br/>incoming-call delivery"| Gateway
   Gateway <-->|"answer / callbacks;<br/>bidirectional audio"| ACS
   Gateway <-->|"paced PCM +<br/>delegation events / commentary"| Live
-  Gateway -->|"HTTPS MCP; managed identity<br/>check_connectivity only"| Backend
-  Events -.->|"existing native route;<br/>retain until approved cutover"| Native
-  Policy -->|"HTTPS MCP; Foundry<br/>project identity"| Backend
+  Gateway -->|"HTTPS MCP; managed identity"| Backend
   Operator -->|"HTTPS; delegated Entra token"| Backend
   Backend -->|"operator data + session state"| Table
   Identity -.->|"authorizes gateway access"| Gateway
@@ -80,10 +74,25 @@ UUID links gateway completion and backend tool-execution logs; it is not a call
 identity or authorization credential. Neither an MCP result nor a commentary
 acknowledgment proves what the caller heard.
 
+For the greeting, the gateway extracts an E.164 caller number only from a
+validated incoming phone-number event. It asks MCP for a unique demo record's
+greeting name, before answering the call; no caller record or number is sent
+to the voice agent. Caller ID is a lookup signal, not identity verification.
+With a match, the gateway supplies the greeting suffix as a Foundry
+`structured_inputs` WebSocket query parameter and appends minimal context after
+`session.started`. It holds caller audio and early output until the matching
+append acknowledgment. On failure it discards provisional output and retries
+once with a generic greeting and the retained input. Buffer overflow ends the
+call rather than silently discarding audio.
+
+The demo greeting name appears in the Foundry connection URL and may be
+recorded by external infrastructure. Review telemetry access and retention;
+`store: false` does not prevent URL logging. An acknowledgment confirms
+acceptance, not model use or speech.
+
 The gateway uses its own managed identity for Foundry, ACS, and backend MCP
 access. The backend accepts its explicitly configured principal and client
-alongside the existing Foundry project identity; operator API authorization is
-separate. Terraform assigns the gateway `Communication and Email Service
+for MCP access; operator API authorization is separate. Terraform assigns the gateway `Communication and Email Service
 Owner` at ACS resource scope, matching the peer application. This broad role
 also permits access-key management and resource deletion; it has not been
 applied or established as the minimum required role.
@@ -91,9 +100,10 @@ applied or established as the minimum required role.
 ## Backend and safety boundaries
 
 The data-free connectivity check does not access caller, session, or
-work-order data. Hosted MCP caller lookup, work-order operations, safety
-recording, and hazard reporting fail closed because a trusted phone-call
-identity is unavailable. The gateway does not dispatch those operations and
+work-order data. The separate greeting lookup returns only a validated name
+for one match, and requires the gateway application identity; that identity
+does not independently prove telephony provenance to the backend. Other hosted
+MCP caller-history, work-order, safety and hazard tools fail closed. The gateway does not dispatch those operations and
 cannot transfer or summon help. The operator REST API remains separately
 authorized and can use shared backend and Table Storage logic; operator
 creation is independent of the model-reported safety gate.
@@ -105,21 +115,17 @@ deterministic safety behavior require future design and validation.
 
 The new agent and sessions request `store: false`, and the gateway does not
 start ACS recording. Platform telemetry may still retain metadata under the
-configured Azure policies. Foundry-to-MCP traffic on the retained native path
-uses public HTTPS; the Foundry private endpoint provides inbound access from
-VNet clients and does not make agent egress private. Native Teams Phone is not
-supported with Foundry VNet injection.
+configured Azure policies. The Foundry private endpoint provides inbound access
+from VNet clients; the gateway contacts the backend MCP endpoint directly.
 
 ## Local verification and limitations
 
 Local tests exercise simulated provider events and audio plus an in-process
 MCP server. A gateway container has passed a synthetic health check. These
-checks do not validate live provider tokens, Azure role propagation, route
+checks do not validate Teams Phone caller-number availability, live provider tokens, Azure role propagation, route
 exclusivity, audio quality, interruption, or spoken behavior.
 
-Running both the gateway and backend on a workstation for real-provider calls
-is deferred. The existing dev-tunnel procedure is for the native
-Foundry-to-local-MCP path and is not a complete bridge debugging setup. See
+See
 the [deployment guide](deployment.md#gateway-preparation-not-a-cutover)
 for gateway prerequisites and the
 [editable Excalidraw component diagram](surecall-architecture.excalidraw) for

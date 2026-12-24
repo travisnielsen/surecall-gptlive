@@ -81,14 +81,6 @@ resource "azurerm_container_app" "backend" {
         name  = "OPERATOR_SPA_CLIENT_ID"
         value = azuread_application_registration.operator_browser.client_id
       }
-      env {
-        name  = "FOUNDRY_MCP_PRINCIPAL_ID"
-        value = azurerm_cognitive_account_project.main.identity[0].principal_id
-      }
-      env {
-        name  = "FOUNDRY_MCP_CLIENT_ID"
-        value = data.azuread_service_principal.foundry_project.client_id
-      }
       dynamic "env" {
         for_each = var.enable_gateway ? {
           GATEWAY_MCP_PRINCIPAL_ID = azurerm_user_assigned_identity.gateway[0].principal_id

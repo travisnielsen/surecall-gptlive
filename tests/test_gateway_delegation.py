@@ -8,7 +8,12 @@ from mcp.server.fastmcp import FastMCP
 from surecall_backend.api.app import create_app
 from surecall_backend.backend.table_store import TableStore
 from surecall_gateway.delegation import ConnectivityDelegation
-from surecall_gateway.mcp_client import ConnectivityOutcome, McpConnectivityClient
+from surecall_gateway.mcp_client import (
+    CallerLookupOutcome,
+    CallerLookupResult,
+    ConnectivityOutcome,
+    McpConnectivityClient,
+)
 from tests.test_hosted_backend import FakeAuthorizer, FakeTable
 
 
@@ -55,7 +60,9 @@ def delegation(identifier, offset=1000):
 
 class DelegationTests(unittest.IsolatedAsyncioTestCase):
     async def test_local_unauthenticated_mcp(self):
-        backend = create_app(TableStore(FakeTable()), authorizer=None)
+        store = TableStore(FakeTable())
+        store.create_caller("12045550100", "TEST-1", "Demo Caller")
+        backend = create_app(store, authorizer=None)
         async with backend.router.lifespan_context(backend):
             client = McpConnectivityClient(
                 "http://127.0.0.1:8002/mcp",
@@ -65,6 +72,22 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=backend),
             )
             self.assertEqual(await client.check(), ConnectivityOutcome.CONFIRMED)
+            self.assertEqual(
+                await client.lookup_caller_greeting("+12045550100"),
+                CallerLookupResult(CallerLookupOutcome.MATCHED, "Demo Caller"),
+            )
+            self.assertEqual(
+                (
+                    await client.lookup_caller_greeting("+12045550199")
+                ).outcome,
+                CallerLookupOutcome.NOT_FOUND,
+            )
+            self.assertEqual(
+                (
+                    await client.lookup_caller_greeting("12045550100")
+                ).outcome,
+                CallerLookupOutcome.INVALID,
+            )
 
     async def test_unauthenticated_mcp_rejects_non_loopback_endpoints(self):
         for endpoint in (
@@ -78,7 +101,9 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 McpConnectivityClient(endpoint, None, None, auth_mode="disabled")
 
     async def test_real_mcp_connectivity_and_denied_identity(self):
-        backend = create_app(TableStore(FakeTable()), authorizer=FakeAuthorizer())
+        store = TableStore(FakeTable())
+        store.create_caller("12045550100", "TEST-1", "Demo Caller")
+        backend = create_app(store, authorizer=FakeAuthorizer())
         async with backend.router.lifespan_context(backend):
             client = McpConnectivityClient(
                 "https://backend.example/mcp",
@@ -87,6 +112,22 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=backend),
             )
             self.assertEqual(await client.check(), ConnectivityOutcome.CONFIRMED)
+            self.assertEqual(
+                (
+                    await client.lookup_caller_greeting("+12045550100")
+                ).outcome,
+                CallerLookupOutcome.DENIED,
+            )
+            gateway = McpConnectivityClient(
+                "https://backend.example/mcp",
+                "api://backend/.default",
+                Credential("gateway-token"),
+                transport=httpx.ASGITransport(app=backend),
+            )
+            self.assertEqual(
+                await gateway.lookup_caller_greeting("+12045550100"),
+                CallerLookupResult(CallerLookupOutcome.MATCHED, "Demo Caller"),
+            )
             denied = McpConnectivityClient(
                 "https://backend.example/mcp",
                 "api://backend/.default",
@@ -94,6 +135,49 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=backend),
             )
             self.assertEqual(await denied.check(), ConnectivityOutcome.DENIED)
+
+    async def test_caller_lookup_rejects_malformed_results_and_handles_unavailability(self):
+        def disconnected(request):
+            raise httpx.ConnectError("unavailable", request=request)
+
+        unavailable = McpConnectivityClient(
+            "https://backend.example/mcp",
+            "api://backend/.default",
+            Credential("gateway-token"),
+            transport=httpx.MockTransport(disconnected),
+        )
+        self.assertEqual(
+            (
+                await unavailable.lookup_caller_greeting("+12045550100")
+            ).outcome,
+            CallerLookupOutcome.UNAVAILABLE,
+        )
+
+        server = FastMCP("malformed", host="0.0.0.0", stateless_http=True, json_response=True)
+
+        @server.tool(structured_output=True)
+        def lookup_caller_greeting(caller_phone: str) -> dict[str, str]:
+            return {
+                "outcome": "matched",
+                "greeting_name": "Demo Caller",
+                "callerPhone": caller_phone,
+            }
+
+        app = server.streamable_http_app()
+        async with app.router.lifespan_context(app):
+            client = McpConnectivityClient(
+                "http://127.0.0.1:8002/mcp",
+                None,
+                None,
+                auth_mode="disabled",
+                transport=httpx.ASGITransport(app=app),
+            )
+            self.assertEqual(
+                (
+                    await client.lookup_caller_greeting("+12045550100")
+                ).outcome,
+                CallerLookupOutcome.INVALID,
+            )
 
     async def test_failed_mcp_results_are_reported_to_the_matching_delegation(self):
         for result_kind in ("tool_error", "unconfirmed_result"):

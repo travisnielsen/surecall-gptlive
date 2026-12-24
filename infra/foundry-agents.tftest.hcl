@@ -10,8 +10,6 @@ variables {
   azure_tenant_id                   = null
   teams_phone_teams_tenant_id       = null
   enable_teams_phone_identity       = false
-  mcp_mode                          = "azure"
-  devtunnel_url                     = null
   subscription_id                   = "33333333-3333-3333-3333-333333333333"
   resource_group_name               = "example-rg"
   location                          = "eastus2"
@@ -20,11 +18,6 @@ variables {
   gpt_live_deployment_name          = "live-deployment"
   gpt_live_model_version            = "example"
   gpt_live_model_sku                = "Standard"
-  backend_deployment_name           = "policy-deployment"
-  backend_model_name                = "example"
-  backend_model_version             = "example"
-  backend_model_sku                 = "Standard"
-  backend_model_capacity            = 1
   backend_image_digest              = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   backend_operator_user_object_id   = "44444444-4444-4444-4444-444444444444"
   gateway_image_digest              = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -242,20 +235,6 @@ override_resource {
 }
 
 override_resource {
-  target          = azapi_resource.foundry_mcp
-  override_during = plan
-  values = {
-    id = "/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/example-rg/providers/Microsoft.CognitiveServices/accounts/example/projects/surecall-voice/connections/surecall-mcp"
-  }
-}
-
-override_resource {
-  target          = azapi_data_plane_resource.policy_agent
-  override_during = plan
-  values          = { output = { versions = { latest = { version = "7" } } } }
-}
-
-override_resource {
   target          = azurerm_user_assigned_identity.gateway[0]
   override_during = plan
   values = {
@@ -345,56 +324,9 @@ run "azure_mode" {
 
   assert {
     condition = (
-      output.backend_mcp_endpoint == "https://backend.example.azurecontainerapps.io/mcp" &&
-      output.foundry_mcp_endpoint == output.backend_mcp_endpoint &&
-      azapi_resource.foundry_mcp.body.properties.target == output.backend_mcp_endpoint &&
-      azapi_data_plane_resource.policy_agent.body.definition.tools[0].server_url == output.backend_mcp_endpoint
+      output.backend_mcp_endpoint == "https://backend.example.azurecontainerapps.io/mcp"
     )
-    error_message = "Azure mode must configure the Container App endpoint in both the connection and agent."
-  }
-
-  assert {
-    condition = (
-      azapi_resource.foundry_mcp.body.properties.category == "RemoteTool" &&
-      azapi_resource.foundry_mcp.body.properties.authType == "ProjectManagedIdentity" &&
-      azapi_resource.foundry_mcp.body.properties.audience == "api://55555555-5555-5555-5555-555555555555" &&
-      azapi_data_plane_resource.policy_agent.body.definition.tools[0].project_connection_id == azapi_resource.foundry_mcp.id &&
-      azapi_data_plane_resource.policy_agent.body.definition.tools[0].require_approval == "never" &&
-      toset(azapi_data_plane_resource.policy_agent.body.definition.tools[0].allowed_tools) == toset([
-        "check_connectivity", "get_open_work_order", "get_caller_history", "set_issue",
-        "record_safety", "report_hazard", "create_work_order"
-      ])
-    )
-    error_message = "The policy agent must use the authenticated connection and the intended tool allowlist."
-  }
-
-  assert {
-    condition = (
-      azapi_data_plane_resource.policy_agent.parent_id == "example.services.ai.azure.com/api/projects/surecall-voice" &&
-      azurerm_cognitive_deployment.backend.name == "policy-deployment" &&
-      azurerm_cognitive_deployment.backend_gpt54.model[0].name == "gpt-5.4" &&
-      azapi_data_plane_resource.policy_agent.body.definition.model == "surecall-backend-gpt54" &&
-      azapi_data_plane_resource.policy_agent.body.definition.text.format.type == "text" &&
-      azurerm_cognitive_deployment.gpt_live.sku[0].capacity == 6 &&
-      azapi_data_plane_resource.voice_agent.body.definition.model == "live-deployment" &&
-      azapi_data_plane_resource.voice_agent.body.definition.delegation.agent_name == "surecall-policy" &&
-      azapi_data_plane_resource.voice_agent.body.definition.delegation.agent_version == "7" &&
-      azapi_data_plane_resource.voice_agent.body.definition.store == false &&
-      azapi_data_plane_resource.voice_agent.create_headers["Foundry-Features"] == "VoiceAgents=V1Preview" &&
-      azapi_data_plane_resource.voice_agent.read_headers["Foundry-Features"] == "VoiceAgents=V1Preview" &&
-      azapi_data_plane_resource.voice_agent.update_headers["Foundry-Features"] == "VoiceAgents=V1Preview" &&
-      azapi_data_plane_resource.voice_agent.delete_headers["Foundry-Features"] == "VoiceAgents=V1Preview"
-    )
-    error_message = "The voice agent must use the deployed models, policy version, and preview headers."
-  }
-
-  assert {
-    condition = (
-      azapi_data_plane_resource.voice_agent.body.definition.greeting == yamldecode(file("${path.module}/../voice/azure.yaml")).services["surecall-voice"].greeting &&
-      azapi_data_plane_resource.voice_agent.body.definition.greeting.type == "template" &&
-      length(trimspace(azapi_data_plane_resource.voice_agent.body.definition.greeting.text)) > 0
-    )
-    error_message = "The voice agent must use the fixed greeting configured in voice/azure.yaml."
+    error_message = "The gateway must use the Container App MCP endpoint."
   }
 }
 
@@ -408,6 +340,7 @@ run "gateway_mcp_identity" {
     gateway_target_raw_id              = "28:orgid:example"
     gateway_eventgrid_client_id        = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
     gateway_eventgrid_writer_object_id = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    gateway_log_level                  = "DEBUG"
   }
 
   override_resource {
@@ -446,10 +379,12 @@ run "gateway_mcp_identity" {
 
   assert {
     condition = (
+      azapi_data_plane_resource.gateway_voice_agent[0].name == "surecall-voice-assistant" &&
       azapi_data_plane_resource.gateway_voice_agent[0].body.definition.delegation.type == "client" &&
       azapi_data_plane_resource.gateway_voice_agent[0].body.definition.store == false &&
+      azapi_data_plane_resource.gateway_voice_agent[0].body.definition.greeting == local.gateway_voice_config.greeting &&
+      azapi_data_plane_resource.gateway_voice_agent[0].body.definition.structured_inputs == local.gateway_voice_config.structured_inputs &&
       length(azurerm_eventgrid_system_topic_event_subscription.gateway) == 0 &&
-      azapi_data_plane_resource.voice_agent.body.definition.delegation.type == "foundry_managed_agent" &&
       azurerm_role_assignment.gateway_foundry_consumer[0].scope == azurerm_cognitive_account_project.main.id &&
       azurerm_role_assignment.gateway_registry_pull[0].scope == azurerm_container_registry.backend.id &&
       azurerm_role_assignment.gateway_acs_operator[0].scope == azurerm_communication_service.main.id &&
@@ -459,10 +394,21 @@ run "gateway_mcp_identity" {
       azurerm_container_app.gateway[0].template[0].max_replicas == 1 &&
       azurerm_container_app.gateway[0].ingress[0].target_port == 8001 &&
       azurerm_container_app.gateway[0].template[0].container[0].image == "example.azurecr.io/surecall-gateway@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["GATEWAY_LOG_LEVEL"] == "DEBUG" &&
       { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["FOUNDRY_VOICE_AGENT_VERSION"] == "3"
     )
     error_message = "The gateway must use its own pinned client agent, scoped identities, and one-replica container."
   }
+}
+
+run "gateway_rejects_invalid_log_level" {
+  command = plan
+
+  variables {
+    gateway_log_level = "verbose"
+  }
+
+  expect_failures = [var.gateway_log_level]
 }
 
 run "webhook_identity_without_gateway" {
@@ -549,144 +495,4 @@ run "gateway_rejects_invalid_writer" {
     gateway_eventgrid_writer_object_id = "not-an-object-id"
   }
   expect_failures = [var.gateway_eventgrid_writer_object_id]
-}
-
-run "select_existing_backend" {
-  command = plan
-
-  variables {
-    backend_active_model = "existing"
-  }
-
-  assert {
-    condition     = azapi_data_plane_resource.policy_agent.body.definition.model == "policy-deployment"
-    error_message = "Selecting the existing backend must direct the policy agent to that deployment."
-  }
-}
-
-run "reject_unknown_backend" {
-  command = plan
-
-  variables {
-    backend_active_model = "unknown"
-  }
-
-  expect_failures = [var.backend_active_model]
-}
-
-run "reject_duplicate_backend_names" {
-  command = plan
-
-  variables {
-    backend_gpt54_deployment_name = "policy-deployment"
-  }
-
-  expect_failures = [azurerm_cognitive_deployment.backend_gpt54]
-}
-
-run "local_mode" {
-  command = plan
-
-  variables {
-    mcp_mode      = "local"
-    devtunnel_url = "https://example.devtunnels.ms/"
-  }
-
-  assert {
-    condition = (
-      output.backend_mcp_endpoint == "https://backend.example.azurecontainerapps.io/mcp" &&
-      output.foundry_mcp_endpoint == "https://example.devtunnels.ms/mcp" &&
-      azapi_resource.foundry_mcp.body.properties.target == output.foundry_mcp_endpoint &&
-      azapi_data_plane_resource.policy_agent.body.definition.tools[0].server_url == output.foundry_mcp_endpoint &&
-      azurerm_container_app.backend.template[0].container[0].image == "example.azurecr.io/surecall-gptlive@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    )
-    error_message = "Local mode must select the tunnel without omitting the Azure Container App."
-  }
-}
-
-run "local_endpoint_with_path" {
-  command = plan
-
-  variables {
-    mcp_mode      = "local"
-    devtunnel_url = "https://example.devtunnels.ms/mcp"
-  }
-
-  assert {
-    condition     = output.foundry_mcp_endpoint == "https://example.devtunnels.ms/mcp"
-    error_message = "An explicit /mcp path must not be duplicated."
-  }
-}
-
-run "reject_unknown_mode" {
-  command = plan
-  variables {
-    mcp_mode = "other"
-  }
-  expect_failures = [var.mcp_mode]
-}
-
-run "require_local_url" {
-  command = plan
-  variables {
-    mcp_mode = "local"
-  }
-  expect_failures = [azapi_resource.foundry_mcp]
-}
-
-run "reject_insecure_url" {
-  command = plan
-  variables {
-    mcp_mode      = "local"
-    devtunnel_url = "http://example.devtunnels.ms"
-  }
-  expect_failures = [var.devtunnel_url]
-}
-
-run "reject_url_credentials" {
-  command = plan
-  variables {
-    mcp_mode      = "local"
-    devtunnel_url = "https://user:password@example.devtunnels.ms/mcp"
-  }
-  expect_failures = [var.devtunnel_url]
-}
-
-run "reject_url_query" {
-  command = plan
-  variables {
-    mcp_mode      = "local"
-    devtunnel_url = "https://example.devtunnels.ms/mcp?token=example"
-  }
-  expect_failures = [var.devtunnel_url]
-}
-
-run "reject_url_fragment" {
-  command = plan
-  variables {
-    mcp_mode      = "local"
-    devtunnel_url = "https://example.devtunnels.ms/mcp#fragment"
-  }
-  expect_failures = [var.devtunnel_url]
-}
-
-run "reject_unexpected_url_path" {
-  command = plan
-  variables {
-    mcp_mode      = "local"
-    devtunnel_url = "https://example.devtunnels.ms/other"
-  }
-  expect_failures = [var.devtunnel_url]
-}
-
-run "reject_invalid_policy_version" {
-  command = plan
-
-  override_resource {
-    target          = azapi_data_plane_resource.policy_agent
-    override_during = plan
-    values          = { output = { versions = { latest = { version = "0" } } } }
-  }
-
-  expect_failures = [azapi_data_plane_resource.voice_agent]
 }

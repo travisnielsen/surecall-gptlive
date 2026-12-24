@@ -23,9 +23,14 @@ class Call:
     started_at: float
     connection_id: str | None = None
     media_attached: bool = False
+    lookup_started: bool = False
+    lookup_complete: asyncio.Event = field(default_factory=asyncio.Event)
+    greeting_outcome: str | None = None
+    greeting_name: str | None = None
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     media_ready: asyncio.Event = field(default_factory=asyncio.Event)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
+    diagnostic_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
 
 class CallRegistry:
@@ -117,6 +122,47 @@ class CallRegistry:
             call.media_ready.set()
             return True
 
+    async def begin_lookup(self, call: Call) -> bool:
+        async with self._lock:
+            if (
+                self._active.get(call.handle) is not call
+                or call.closed.is_set()
+                or call.lookup_started
+            ):
+                return False
+            call.lookup_started = True
+            return True
+
+    async def complete_lookup(
+        self, call: Call, outcome: str, greeting_name: str | None = None
+    ) -> bool:
+        if outcome not in {"matched", "not_found", "ambiguous", "invalid", "unavailable"}:
+            raise ValueError("invalid caller lookup outcome")
+        if outcome == "matched":
+            if (
+                not isinstance(greeting_name, str)
+                or not greeting_name
+                or not greeting_name.strip()
+                or greeting_name != greeting_name.strip()
+                or len(greeting_name) > 80
+                or any(ord(character) < 32 or ord(character) == 127 for character in greeting_name)
+            ):
+                raise ValueError("invalid caller greeting name")
+        elif greeting_name is not None:
+            raise ValueError("greeting name is only allowed for a matched caller")
+        async with self._lock:
+            if (
+                self._active.get(call.handle) is not call
+                or call.closed.is_set()
+                or not call.lookup_started
+                or call.lookup_complete.is_set()
+            ):
+                return False
+            call.greeting_outcome = outcome
+            call.greeting_name = greeting_name
+            call.lookup_complete.set()
+            return True
+
     async def active_calls(self) -> tuple[Call, ...]:
         async with self._lock:
             return tuple(self._active.values())
@@ -127,8 +173,12 @@ class CallRegistry:
                 return False
             del self._active[call.handle]
             call.closed.set()
+            call.lookup_started = False
+            call.greeting_outcome = None
+            call.greeting_name = None
             call.ready.set()
             call.media_ready.set()
+            call.lookup_complete.set()
             now = self._clock()
             self._event_history[call.event_id] = now
             self._context_history[call.context_hash] = now

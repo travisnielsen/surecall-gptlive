@@ -30,8 +30,12 @@ flowchart TD
 
 Each apply needs a reviewed plan and approval. The gateway deployment does
 not enable the event subscription by itself. A separate routing approval and
-live-test approval are required. Retirement of the old agents and Foundry MCP
-connection is a separate reviewed change.
+live-test approval are required. Review any proposed resource replacements
+or deletions before applying.
+
+Existing local Terraform variable files can contain retired settings. Remove
+those settings from your own variable files if Terraform reports them as
+undeclared; this repository does not update ignored local files.
 
 ## Image deployment handoff
 
@@ -70,8 +74,7 @@ changes can still affect either app or other resources.
 
 ## Infrastructure and dependencies
 
-The native Foundry resources are still managed by the current configuration,
-even though the new gateway does not use them.
+Terraform manages one client-delegation voice assistant.
 
 ### Terraform file map
 
@@ -80,7 +83,7 @@ even though the new gateway does not use them.
 | Providers and shared resources | [providers.tf](providers.tf), [main.tf](main.tf), [variables.tf](variables.tf) |
 | Registry, network, storage, and telemetry | [registry.tf](registry.tf), [networking.tf](networking.tf), [data.tf](data.tf), [observability.tf](observability.tf) |
 | Backend compute and identities | [compute.tf](compute.tf), [security.tf](security.tf) |
-| Foundry models and existing native agents | [aiservices.tf](aiservices.tf), [foundry-agents.tf](foundry-agents.tf) |
+| Foundry model and configuration | [aiservices.tf](aiservices.tf), [foundry-agents.tf](foundry-agents.tf) |
 | Gateway, client-delegation agent, topic, and route | [gateway.tf](gateway.tf) |
 | Optional Teams calling identity and outputs | [teams-phone.tf](teams-phone.tf), [outputs.tf](outputs.tf) |
 
@@ -91,7 +94,7 @@ even though the new gateway does not use them.
 | Terraform deployer | Creates Azure and Entra resources and assignments; needs Foundry data-plane access and ACR build/read permissions. The subscription writer must also have Event Grid and webhook application permissions. |
 | Backend managed identity | Pulls its image from ACR and accesses Table Storage using its assigned roles. |
 | Gateway managed identity | Pulls its image, accesses the Foundry project and ACS, and receives the backend MCP application role. Its ACS role is broad; review it before deployment. |
-| Foundry project managed identity | Accesses the backend MCP application for the existing native path and is assigned a telemetry publishing role. It is not the gateway identity. |
+| Foundry project managed identity | Publishes telemetry. It is not the gateway identity. |
 | Backend API and operator applications | Expose the backend MCP and operator permissions; the operator user and browser application use separate authorization from the gateway. |
 | Gateway webhook application | Defines the role assigned to the existing Event Grid service principal and the selected subscription writer for authenticated event delivery. |
 | Teams calling application and Azure Bot | Connect the Teams resource account to ACS. Terraform manages the calling application and bot when enabled; the Teams resource account, number, and consent require the separate [Teams setup](../docs/teams-phone.md). |
@@ -131,11 +134,8 @@ the bootstrap can change Azure **before** the full plan is shown.
 The full plan creates or updates the network, storage, Container Apps
 environment, backend identity and app, Foundry account and project, model
 deployments, monitoring, and Entra applications and assignments. It also
-manages the existing Foundry MCP connection, policy agent, and native voice
-agent in [foundry-agents.tf](foundry-agents.tf). They remain in the plan even
-when the intended future path is client delegation. Review any changes to
-them; `prevent_destroy` protects the two existing agents from Terraform
-destruction.
+manages the client-delegation voice assistant in [gateway.tf](gateway.tf).
+Review any proposed agent replacement or deletion before applying.
 
 ## 3. Prepare the ACS system topic
 
@@ -198,17 +198,15 @@ other resources already under Terraform management. The event subscription
 remains disabled unless its separate flag was enabled.
 
 The gateway agent uses the GPT-Live model deployment and `store: false`.
-Terraform passes its returned agent version to the gateway. The existing
-native voice agent delegates to the existing policy agent and Foundry MCP
-connection instead. `mcp_mode` selects the native Foundry MCP endpoint; the
-gateway always calls the Azure backend MCP endpoint directly.
+Terraform passes its returned agent version to the gateway. The gateway calls
+the Azure backend MCP endpoint directly.
 
 For subsequent deployments, use `bash scripts/deploy.sh --build-gateway` or
 `--build-backend` to build only the changed image and keep the other
 Terraform-recorded image. `bash scripts/deploy.sh` without build switches
 selects the latest tagged images, which can include a declined or failed
 deployment: check both printed digests. The gateway calls the Azure backend MCP
-endpoint directly; it does not invoke the native Foundry policy agent.
+endpoint directly.
 
 ## 6. Verify before routing calls
 
@@ -260,6 +258,6 @@ If no event arrives, check routing and the expected target independently.
 The Event Grid target filter prevents unmatched events from reaching the
 gateway, so silence does not verify the configured `rawId`.
 
-Retire the old native voice agent, policy agent, and Foundry MCP connection
-only in a separately reviewed change after the new deployment. They are not
-removed by the gateway deployment.
+When updating an existing deployment, review the Terraform plan for removal
+of retired resources and replacement of the gateway agent. Applying the plan
+and changing call routes require separate approval.

@@ -28,7 +28,6 @@ from surecall_backend.api.app import app_from_environment, create_app
 from surecall_backend.api.local import main as start_local_mcp
 from surecall_backend.backend.table_store import Conflict, TableStore, Unavailable
 from surecall_backend.diagnostics import configure_logging
-from tools.create_policy_agent import TOOLS, build_definition
 
 
 class LocalMcpCommandTests(unittest.TestCase):
@@ -134,11 +133,14 @@ class FakeTable:
 
 class FakeAuthorizer:
     def authorize(self, header, *, mcp):
-        if header not in {"Bearer operator-token", "Bearer mcp-token"}:
+        if header not in {"Bearer operator-token", "Bearer mcp-token", "Bearer gateway-token"}:
             return 401
-        if (header == "Bearer mcp-token") != mcp:
+        if (header != "Bearer operator-token") != mcp:
             return 403
         return 200
+
+    def authorize_gateway(self, header):
+        return 200 if header == "Bearer gateway-token" else 403
 
 
 class HostedStoreTests(unittest.TestCase):
@@ -207,6 +209,40 @@ class HostedStoreTests(unittest.TestCase):
         for field in ("streetName", "streetNumber", "municipality", "zipCode"):
             self.assertEqual(history[field], created[field])
         self.assertIn(created, reopened.list_callers())
+
+    def test_gateway_greeting_lookup_returns_only_validated_name(self):
+        self.assertEqual(
+            self.store.lookup_caller_greeting("+12045550100"),
+            {"outcome": "matched", "greeting_name": "Demo Caller"},
+        )
+        duplicate_table = FakeTable()
+        duplicate_store = TableStore(duplicate_table)
+        duplicate_store.create_caller("12045550100", "TEST-1", "Demo Caller")
+        duplicate_table.create_entity(
+            {
+                "PartitionKey": "surecall",
+                "RowKey": "caller_duplicate",
+                "callerPhone": "12045550100",
+                "unit": "TEST-2",
+                "caller": "Another Caller",
+            }
+        )
+        self.assertEqual(
+            duplicate_store.lookup_caller_greeting("+12045550100"),
+            {"outcome": "ambiguous"},
+        )
+        self.assertEqual(
+            self.store.lookup_caller_greeting("+12045550199"), {"outcome": "not_found"}
+        )
+        self.assertEqual(
+            self.store.lookup_caller_greeting("12045550100"), {"outcome": "invalid"}
+        )
+        caller = self.table.get_entity("surecall", "caller_12045550100")
+        caller["maintenance"] = "update"
+        self.table.update_entity(caller, etag=caller.metadata["etag"])
+        self.assertEqual(
+            self.store.lookup_caller_greeting("+12045550100"), {"outcome": "ambiguous"}
+        )
 
     def test_caller_rekey_updates_orders_and_invalidates_active_issue(self):
         issue, safety = self.ready()
@@ -458,20 +494,28 @@ class HostedStoreTests(unittest.TestCase):
             with self.assertRaises(Unavailable):
                 self.store.get_order("TEST-1")
 
-    def test_azurite_generic_missing_entity_requires_a_reachable_table(self):
+    def test_generic_missing_entity_requires_a_reachable_table(self):
         error = ResourceNotFoundError()
         error.error_code = TableErrorCode.RESOURCE_NOT_FOUND
-        store = TableStore(self.table, azurite=True)
         with patch.object(self.table, "get_entity", side_effect=error):
-            self.assertIsNone(store.get_order("TEST-1"))
+            self.assertIsNone(self.store.get_order("TEST-1"))
             with patch.object(
                 self.table, "query_entities", side_effect=ServiceResponseError("unavailable")
             ):
                 with self.assertRaises(Unavailable):
-                    store.get_order("TEST-1")
-        with patch.object(self.table, "get_entity", side_effect=error):
-            with self.assertRaises(Unavailable):
-                self.store.get_order("TEST-1")
+                    self.store.get_order("TEST-1")
+
+    def test_operator_missing_caller_is_not_reported_as_storage_failure(self):
+        error = ResourceNotFoundError()
+        error.error_code = TableErrorCode.RESOURCE_NOT_FOUND
+        app = create_app(self.store, authorizer=FakeAuthorizer())
+        with TestClient(app) as client, patch.object(self.table, "get_entity", side_effect=error):
+            response = client.put(
+                "/api/callers/12045550101",
+                headers={"authorization": "Bearer operator-token"},
+                json={"callerPhone": "12045550101", "unit": "TEST-2", "caller": "Demo"},
+            )
+        self.assertEqual(response.status_code, 404)
 
     def test_expired_session_fails_closed(self):
         state = self.table.get_entity("surecall", "session")
@@ -662,8 +706,6 @@ class HostedHttpTests(unittest.TestCase):
             "ENTRA_TENANT_ID": tenant,
             "ENTRA_API_CLIENT_ID": api,
             "OPERATOR_SPA_CLIENT_ID": browser,
-            "FOUNDRY_MCP_PRINCIPAL_ID": "00000000-0000-0000-0000-000000000004",
-            "FOUNDRY_MCP_CLIENT_ID": "00000000-0000-0000-0000-000000000005",
         }
         with (
             patch.dict(os.environ, environment, clear=True),
@@ -890,6 +932,7 @@ class HostedHttpTests(unittest.TestCase):
                     "record_safety",
                     "report_hazard",
                     "create_work_order",
+                    "lookup_caller_greeting",
                 },
             )
 
@@ -929,14 +972,6 @@ class HostedHttpTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app_from_environment()
 
-    def test_prompt_agent_configuration_allowlists_tools_without_approval(self):
-        definition = build_definition("test-model", "https://example.com/mcp", "connection")
-        tool = dict(definition)["tools"][0]
-        self.assertEqual(tool["allowed_tools"], TOOLS)
-        self.assertEqual(tool["require_approval"], "never")
-        with self.assertRaises(ValueError):
-            build_definition("test-model", "http://example.com/mcp", "connection")
-
     def test_application_spans_do_not_include_tool_arguments(self):
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
@@ -973,6 +1008,108 @@ class HostedHttpTests(unittest.TestCase):
         self.assertFalse(request.attributes["surecall.traceparent.valid"])
         self.assertNotIn("surecall.incoming_trace_id.fingerprint", request.attributes)
         self.assertFalse(request.attributes["surecall.x-ms-client-request-id.present"])
+
+    def test_gateway_caller_lookup_is_identity_scoped_and_minimal(self):
+        store = TableStore(FakeTable())
+        store.create_caller("12045550100", "TEST-1", "Demo Caller")
+        app = create_app(store, authorizer=FakeAuthorizer())
+        request = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_caller_greeting",
+                "arguments": {"caller_phone": "+12045550100"},
+            },
+        }
+        with TestClient(app) as client:
+            found = client.post(
+                "/mcp",
+                headers={
+                    "authorization": "Bearer gateway-token",
+                    "accept": "application/json, text/event-stream",
+                },
+                json=request,
+            )
+            self.assertEqual(found.status_code, 200)
+            self.assertEqual(
+                found.json()["result"]["structuredContent"],
+                {"outcome": "matched", "greeting_name": "Demo Caller"},
+            )
+            with self.assertLogs("surecall.mcp.server", level="WARNING") as logs:
+                blocked = client.post(
+                    "/mcp",
+                    headers={
+                        "authorization": "Bearer mcp-token",
+                        "accept": "application/json, text/event-stream",
+                    },
+                    json=request,
+                )
+            self.assertEqual(
+                blocked.json()["result"]["structuredContent"], {"outcome": "blocked"}
+            )
+            self.assertNotIn("+12045550100", "\n".join(logs.output))
+            self.assertNotIn("Demo Caller", "\n".join(logs.output))
+            self.assertEqual(
+                client.post(
+                    "/mcp",
+                    headers={"authorization": "Bearer operator-token"},
+                    json=request,
+                ).status_code,
+                403,
+            )
+            caller_history = {
+                **request,
+                "id": 4,
+                "params": {
+                    "name": "get_caller_history",
+                    "arguments": {"caller_phone": "+12045550100"},
+                },
+            }
+            still_blocked = client.post(
+                "/mcp",
+                headers={
+                    "authorization": "Bearer gateway-token",
+                    "accept": "application/json, text/event-stream",
+                },
+                json=caller_history,
+            )
+            self.assertEqual(
+                still_blocked.json()["result"]["structuredContent"]["outcome"], "blocked"
+            )
+
+    def test_local_gateway_caller_lookup_requires_unforwarded_loopback(self):
+        store = TableStore(FakeTable())
+        store.create_caller("12045550100", "TEST-1", "Demo Caller")
+        app = create_app(store, authorizer=None)
+        request = {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "lookup_caller_greeting",
+                "arguments": {"caller_phone": "+12045550100"},
+            },
+        }
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            found = client.post(
+                "/mcp",
+                headers={"accept": "application/json, text/event-stream"},
+                json=request,
+            )
+            self.assertEqual(
+                found.json()["result"]["structuredContent"],
+                {"outcome": "matched", "greeting_name": "Demo Caller"},
+            )
+            forwarded = client.post(
+                "/mcp",
+                headers={
+                    "accept": "application/json, text/event-stream",
+                    "x-forwarded-for": "192.0.2.1",
+                },
+                json=request,
+            )
+            self.assertEqual(forwarded.status_code, 403)
 
     def test_handoff_diagnostics_do_not_record_trace_or_raw_metadata(self):
         exporter = InMemorySpanExporter()
@@ -1093,7 +1230,8 @@ class HostedHttpTests(unittest.TestCase):
         self.assertEqual(request["diagnostic_id"], tool["diagnostic_id"])
         self.assertEqual(request["diagnostic_id"], events["mcp_response"]["diagnostic_id"])
         self.assertEqual(request["identifiers"]["x-ms-call-id"], call_id)
-        self.assertEqual(request["identifiers"]["x-caller-id"], "+12045550101")
+        self.assertIn("x-caller-id", request["headers_present"])
+        self.assertNotIn("x-caller-id", request["identifiers"])
         self.assertEqual(request["identifiers"]["trace_id"], trace_id)
         self.assertIn("x-ms-foundry-baggage", request["headers_present"])
         self.assertIn("x-ms-communication-call-id", request["headers_present"])
@@ -1102,7 +1240,7 @@ class HostedHttpTests(unittest.TestCase):
             tool["metadata"],
         )
         self.assertIn(
-            {"name": "callerPhone", "type": "str", "value": "+12045550102"}, tool["metadata"]
+            {"name": "callerPhone", "type": "str"}, tool["metadata"]
         )
         output = " ".join(captured.output)
         for secret in (
@@ -1114,6 +1252,8 @@ class HostedHttpTests(unittest.TestCase):
             "SENTINEL-NON-UUID",
             "SENTINEL-UNRECOGNIZED",
             "SENTINEL-TOKEN",
+            "+12045550101",
+            "+12045550102",
         ):
             self.assertNotIn(secret, output)
 

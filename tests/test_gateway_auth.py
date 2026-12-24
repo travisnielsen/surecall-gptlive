@@ -1,3 +1,4 @@
+import logging
 import time
 import unittest
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.exceptions import PyJWKClientConnectionError
 
 from surecall_gateway.auth import ProviderTokenVerifier
-from surecall_gateway.main import app_from_environment, main
+from surecall_gateway.main import _configure_logging, app_from_environment, main
 
 
 class ProviderTokenVerifierTests(unittest.TestCase):
@@ -143,6 +144,25 @@ class ProviderTokenVerifierTests(unittest.TestCase):
             ):
                 main()
                 self.assertEqual(run.call_args.kwargs["port"], port)
+
+    def test_gateway_log_level_is_independent_and_validated(self):
+        logger = logging.getLogger("surecall.gateway")
+        previous_level = logger.level
+        self.addCleanup(logger.setLevel, previous_level)
+        with patch.dict("os.environ", {"LOG_LEVEL": "DEBUG"}, clear=True):
+            _configure_logging()
+            self.assertEqual(logger.level, logging.INFO)
+        with patch.dict("os.environ", {"GATEWAY_LOG_LEVEL": "debug"}, clear=True):
+            _configure_logging()
+            self.assertEqual(logger.level, logging.DEBUG)
+        with patch.dict("os.environ", {"GATEWAY_LOG_LEVEL": "invalid"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "GATEWAY_LOG_LEVEL must be"):
+                _configure_logging()
+
+    def test_gateway_rejects_invalid_caller_logging_opt_in(self):
+        with patch.dict("os.environ", {"GATEWAY_LOG_CALLER_ID": "yes"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "GATEWAY_LOG_CALLER_ID must be"):
+                app_from_environment()
 
 
 if __name__ == "__main__":

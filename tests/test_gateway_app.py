@@ -1,5 +1,6 @@
 import unittest
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
@@ -27,6 +28,18 @@ class FakeCallControl:
 
     async def hang_up(self, connection):
         self.hangups.append(connection)
+
+
+class FakeCallerLookup:
+    def __init__(self, result=None):
+        self.result = result or SimpleNamespace(outcome="matched", greeting_name="Demo Caller")
+        self.calls = []
+
+    async def lookup_caller_greeting(self, phone):
+        self.calls.append(phone)
+        if isinstance(self.result, BaseException):
+            raise self.result
+        return self.result
 
 
 async def relay(websocket, call):
@@ -155,6 +168,221 @@ class GatewayAppTests(unittest.TestCase):
             ).status_code,
             404,
         )
+
+    def test_authenticated_acs_phone_lookup_is_deduplicated_and_cleared_on_close(self):
+        lookup = FakeCallerLookup()
+        acs = FakeCallControl()
+        calls = []
+        snapshots = []
+
+        async def capture_call(websocket, call):
+            calls.append(call)
+            snapshots.append((call.greeting_outcome, call.greeting_name))
+            await websocket.receive_text()
+
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            acs,
+            capture_call,
+            now=lambda: self.now,
+            caller_lookup=lookup,
+        )
+        event = {
+            **self.event,
+            "data": {
+                **self.event["data"],
+                "from": {
+                    "kind": "phoneNumber",
+                    "phoneNumber": {"value": "+12045550100"},
+                    "rawId": "4:+12045550100",
+                },
+            },
+        }
+        with TestClient(app) as client:
+            response = client.post(
+                "/events", json=[event], headers={"authorization": "Bearer event-grid"}
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(lookup.calls, ["+12045550100"])
+            self.assertEqual(len(acs.answers), 1)
+            media_path = urlsplit(acs.answers[0][2]).path
+            with client.websocket_connect(
+                media_path,
+                headers={"authorization": "Bearer acs", "x-ms-call-connection-id": "connection-1"},
+            ) as websocket:
+                websocket.send_text("finish")
+            self.assertEqual(snapshots, [("matched", "Demo Caller")])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].greeting_outcome, None)
+            self.assertIsNone(calls[0].greeting_name)
+            self.assertTrue(calls[0].lookup_complete.is_set())
+            self.assertEqual(
+                client.post(
+                    "/events", json=[event], headers={"authorization": "Bearer event-grid"}
+                ).status_code,
+                200,
+            )
+            self.assertEqual(lookup.calls, ["+12045550100"])
+
+    def test_invalid_or_contradictory_acs_caller_is_never_looked_up(self):
+        lookup = FakeCallerLookup()
+        acs = FakeCallControl()
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example",
+                "/subscriptions/test/acs",
+                "28:orgid:target",
+                log_caller_id=True,
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            acs,
+            relay,
+            now=lambda: self.now,
+            caller_lookup=lookup,
+        )
+        event = {
+            **self.event,
+            "data": {
+                **self.event["data"],
+                "from": {
+                    "kind": "phoneNumber",
+                    "phoneNumber": {"value": "+12045550100"},
+                    "rawId": "4:+12045550101",
+                },
+            },
+        }
+        with self.assertLogs("surecall.gateway", level="DEBUG") as logs, TestClient(app) as client:
+            self.assertEqual(
+                client.post(
+                    "/events", json=[event], headers={"authorization": "Bearer event-grid"}
+                ).status_code,
+                200,
+            )
+            self.assertEqual(lookup.calls, [])
+        output = "\n".join(logs.output)
+        self.assertIn("phone_valid=False phone_e164=True", output)
+        self.assertIn("raw_id_matches=False", output)
+        self.assertIn("outcome=invalid", output)
+        self.assertNotIn("+12045550100", output)
+        self.assertNotIn("+12045550101", output)
+
+    def test_debug_caller_id_requires_explicit_opt_in(self):
+        lookup = FakeCallerLookup()
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example",
+                "/subscriptions/test/acs",
+                "28:orgid:target",
+                log_caller_id=True,
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            FakeCallControl(),
+            relay,
+            now=lambda: self.now,
+            caller_lookup=lookup,
+        )
+        event = {
+            **self.event,
+            "data": {
+                **self.event["data"],
+                "from": {
+                    "kind": "phoneNumber",
+                    "rawId": "4:+12045550100",
+                    "phoneNumber": {"value": "+12045550100"},
+                },
+            },
+        }
+        with self.assertLogs("surecall.gateway", level="DEBUG") as logs, TestClient(app) as client:
+            response = client.post(
+                "/events", json=[event], headers={"authorization": "Bearer event-grid"}
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("phone=+12045550100", "\n".join(logs.output))
+
+    def test_debug_lookup_logs_outcome_without_caller_data(self):
+        lookup = FakeCallerLookup()
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            FakeCallControl(),
+            relay,
+            now=lambda: self.now,
+            caller_lookup=lookup,
+        )
+        event = {
+            **self.event,
+            "data": {
+                **self.event["data"],
+                "from": {
+                    "kind": "phoneNumber",
+                    "rawId": "4:+12045550100",
+                    "phoneNumber": {"value": "+12045550100"},
+                },
+            },
+        }
+        with self.assertLogs("surecall.gateway", level="DEBUG") as logs, TestClient(app) as client:
+            response = client.post(
+                "/events", json=[event], headers={"authorization": "Bearer event-grid"}
+            )
+        self.assertEqual(response.status_code, 200)
+        output = "\n".join(logs.output)
+        self.assertIn("kind=phoneNumber phone_valid=True", output)
+        self.assertIn("outcome=matched", output)
+        self.assertNotIn("+12045550100", output)
+        self.assertNotIn("Demo Caller", output)
+        self.assertNotIn("opaque", output)
+
+    def test_lookup_timeout_is_stored_as_unavailable(self):
+        lookup = FakeCallerLookup(TimeoutError())
+        acs = FakeCallControl()
+        observed = []
+
+        async def capture_state(websocket, call):
+            observed.append(call.greeting_outcome)
+            await websocket.receive_text()
+
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            acs,
+            capture_state,
+            now=lambda: self.now,
+            caller_lookup=lookup,
+        )
+        event = {
+            **self.event,
+            "data": {
+                **self.event["data"],
+                "from": {
+                    "kind": "phoneNumber",
+                    "phoneNumber": {"value": "+12045550100"},
+                },
+            },
+        }
+        with TestClient(app) as client:
+            response = client.post(
+                "/events", json=[event], headers={"authorization": "Bearer event-grid"}
+            )
+            self.assertEqual(response.status_code, 200)
+            media_path = urlsplit(acs.answers[0][2]).path
+            with client.websocket_connect(
+                media_path,
+                headers={"authorization": "Bearer acs", "x-ms-call-connection-id": "connection-1"},
+            ) as websocket:
+                websocket.send_text("finish")
+        self.assertEqual(observed, ["unavailable"])
 
 
 if __name__ == "__main__":

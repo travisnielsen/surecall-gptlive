@@ -29,6 +29,5 @@ if ([string]$account.AcsResourceId -ne [string]$AcsImmutableId) {
 }
 [pscustomobject]@{
     ResourceAccountObjectId = $accountId
-    FoundryBindingId = [string]$accountId
-    AzdBindingId = "28:orgid:$accountId"
+    TargetRawId = "28:orgid:$accountId"
 }

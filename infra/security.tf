@@ -1,9 +1,5 @@
 data "azuread_client_config" "backend" {}
 
-data "azuread_service_principal" "foundry_project" {
-  object_id = azurerm_cognitive_account_project.main.identity[0].principal_id
-}
-
 resource "azurerm_user_assigned_identity" "backend" {
   name                = "${local.prefix}-backend"
   resource_group_name = azurerm_resource_group.main.name
@@ -101,12 +97,6 @@ resource "azuread_application_identifier_uri" "backend" {
 resource "azuread_service_principal" "backend" {
   client_id                    = azuread_application.backend.client_id
   app_role_assignment_required = true
-}
-
-resource "azuread_app_role_assignment" "foundry_mcp" {
-  app_role_id         = random_uuid.mcp_role.result
-  principal_object_id = azurerm_cognitive_account_project.main.identity[0].principal_id
-  resource_object_id  = azuread_service_principal.backend.object_id
 }
 
 resource "azuread_app_role_assignment" "gateway_mcp" {

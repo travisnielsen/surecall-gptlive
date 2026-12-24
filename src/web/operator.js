@@ -55,9 +55,11 @@ async function request(path, method = "GET", data) {
       ? "Conflict or maintenance in progress. Reconcile or retry the same operation."
       : response.status === 503
         ? "Storage unavailable or outcome unknown. Reconcile before retrying."
-        : response.status === 401 || response.status === 403
-          ? "Access denied. Check your sign-in, role and consent."
-          : `Request failed (${response.status}). Check the submitted values.`;
+        : response.status === 404
+          ? "Record not found. Refresh and check your selection."
+          : response.status === 401 || response.status === 403
+            ? "Access denied. Check your sign-in, role and consent."
+            : `Request failed (${response.status}). Check the submitted values.`;
     throw new Error(detail);
   }
   return response.status === 204 ? null : response.json();
@@ -194,9 +196,18 @@ orderForm.addEventListener("submit", run(async () => {
   message("Work order saved.");
 }));
 byId("caller-new").addEventListener("click", resetCaller);
+byId("caller-recover").addEventListener("click", run(async () => {
+  const value = prompt("Enter the original stored phone number, including its country code if shown.");
+  if (value === null) return;
+  const phone = normalizeOriginalPhone(value);
+  if (!phone) throw new Error("Enter the original stored phone number to recover an operation.");
+  originalPhoneInput.value = phone;
+  originalPhoneInput.setCustomValidity("");
+  message("Re-enter the same changes and save, or retry deletion.");
+}));
 byId("caller-delete").addEventListener("click", run(async () => {
   const phone = validPhone(originalPhoneInput, normalizeOriginalPhone);
-  if (!phone) throw new Error("Enter the original phone to delete or retry deletion.");
+  if (!phone) throw new Error("Select a caller to delete, or use the recovery action.");
   if (!confirm("Delete this caller and all linked work orders?")) return;
   await request(`/api/callers/${encodeURIComponent(phone)}`, "DELETE");
   resetCaller();

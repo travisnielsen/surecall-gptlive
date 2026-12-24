@@ -6,24 +6,29 @@ import binascii
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, Protocol
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
 
 from azure.core.credentials_async import AsyncTokenCredential
 from fastapi import WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
-from websockets.typing import Subprotocol
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from .calls import Call
 
 logger = logging.getLogger("surecall.gateway")
 _FRAME_BYTES = 960
 _FRAME_SECONDS = 0.02
+_CATCHUP_FRAME_SECONDS = 0.016
 _SILENCE = bytes(_FRAME_BYTES)
 _MAX_MESSAGE = 65536
-_MAX_INPUT_FRAMES = 250
+_MAX_INPUT_FRAMES = 750
+_MAX_STARTUP_EVENTS = 100
+_MAX_STARTUP_BYTES = 262144
+_APPEND_TIMEOUT = 4.0
+_LOOKUP_WAIT = 5.0
 
 
 class LiveConnection(Protocol):
@@ -100,20 +105,29 @@ class FoundryLiveConnector:
         self.credential = credential
 
     @asynccontextmanager
-    async def open(self) -> AsyncIterator[LiveConnection]:
+    async def open(self, greeting_suffix: str | None = None) -> AsyncIterator[LiveConnection]:
         token = await self.credential.get_token("https://ai.azure.com/.default")
-        async with connect(
-            self.url,
-            additional_headers={
-                "Authorization": f"Bearer {token.token}",
-                "Foundry-Features": "VoiceAgents=V1Preview",
-            },
-            subprotocols=[Subprotocol("live")],
-            open_timeout=15,
-            close_timeout=3,
-            max_size=_MAX_MESSAGE,
-            max_queue=32,
-        ) as connection:
+        url = self.url
+        if greeting_suffix is not None:
+            structured_inputs = json.dumps({"greeting_suffix": greeting_suffix})
+            url = f"{url}&{urlencode({'structured_inputs': structured_inputs})}"
+        async with AsyncExitStack() as stack:
+            try:
+                connection = await stack.enter_async_context(
+                    connect(
+                        url,
+                        additional_headers={
+                            "Authorization": f"Bearer {token.token}",
+                            "Foundry-Features": "VoiceAgents=V1Preview",
+                        },
+                        open_timeout=15,
+                        close_timeout=3,
+                        max_size=_MAX_MESSAGE,
+                        max_queue=32,
+                    )
+                )
+            except (WebSocketException, OSError, TimeoutError):
+                raise RuntimeError("Foundry Live connection failed") from None
             yield connection
 
 
@@ -127,6 +141,77 @@ def _json_object(raw: str | bytes) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("Expected media object")
     return value
+
+
+async def _append_caller_context(
+    live: LiveConnection, name: str, diagnostic_id: str = "unknown"
+) -> list[dict[str, Any]] | None:
+    event_id = str(uuid4())
+    buffered: list[dict[str, Any]] = []
+    buffered_bytes = 0
+    silence_task: asyncio.Task[None] | None = None
+
+    async def send_silence() -> None:
+        # Foundry may wait for input audio before acknowledging appended context.
+        message = json.dumps(
+            {"type": "session.input_audio.append", "audio": base64.b64encode(_SILENCE).decode()}
+        )
+        while True:
+            await live.send(message)
+            await asyncio.sleep(_FRAME_SECONDS)
+
+    try:
+        async with asyncio.timeout(_APPEND_TIMEOUT):
+            await live.send(
+                json.dumps(
+                    {
+                        "type": "session.thinking.append",
+                        "event_id": event_id,
+                        "delegation_id": None,
+                        "content": (
+                            f"Demo caller record matched. Preferred greeting name: {name}. "
+                            "This is not proof of identity."
+                        ),
+                    }
+                )
+            )
+            silence_task = asyncio.create_task(send_silence())
+            while True:
+                raw = await live.recv()
+                event = _json_object(raw)
+                kind = event.get("type")
+                if (
+                    kind == "session.thinking.appended"
+                    and event.get("client_event_id") == event_id
+                ):
+                    logger.debug(
+                        "Caller context acknowledged: call=%s buffered_events=%s",
+                        diagnostic_id,
+                        len(buffered),
+                    )
+                    return buffered
+                if kind in {"error", "session.closed"}:
+                    logger.debug(
+                        "Caller context ended: call=%s reason=%s", diagnostic_id, kind
+                    )
+                    return None
+                buffered_bytes += len(raw)
+                if len(buffered) >= _MAX_STARTUP_EVENTS or buffered_bytes > _MAX_STARTUP_BYTES:
+                    logger.debug("Caller context buffer limit exceeded: call=%s", diagnostic_id)
+                    return None
+                buffered.append(event)
+    except TimeoutError:
+        logger.debug("Caller context acknowledgment timed out: call=%s", diagnostic_id)
+        return None
+    except (ConnectionClosed, ValueError):
+        logger.debug("Caller context acknowledgment unavailable: call=%s", diagnostic_id)
+        return None
+    finally:
+        if silence_task is not None:
+            silence_task.cancel()
+            result = (await asyncio.gather(silence_task, return_exceptions=True))[0]
+            if isinstance(result, Exception):
+                logger.warning("Startup silence stream failed: call=%s", diagnostic_id)
 
 
 def _decode_audio(value: object) -> bytes:
@@ -174,8 +259,11 @@ def _acs_audio(frame: dict[str, Any]) -> bytes:
 
 
 class Playback:
-    def __init__(self, websocket: WebSocket) -> None:
+    def __init__(self, websocket: WebSocket, diagnostic_id: str = "unknown") -> None:
         self._websocket = websocket
+        self._diagnostic_id = diagnostic_id
+        self._first_frame_sent = False
+        self._first_non_silent_frame_sent = False
         self._queue: asyncio.Queue[tuple[int, bytes, float]] = asyncio.Queue(maxsize=50)
         self._generation = 0
         self._lock = asyncio.Lock()
@@ -219,6 +307,7 @@ class Playback:
             ):
                 return
             self._generation += 1
+            logger.debug("Playback interrupted: call=%s", self._diagnostic_id)
             self._interrupted.set()
             self._interrupted = asyncio.Event()
             while not self._queue.empty():
@@ -255,6 +344,14 @@ class Playback:
                             "StopAudio": None,
                         }
                     )
+                    if not self._first_frame_sent:
+                        self._first_frame_sent = True
+                        logger.debug("First audio frame sent: call=%s", self._diagnostic_id)
+                    if not self._first_non_silent_frame_sent and any(data):
+                        self._first_non_silent_frame_sent = True
+                        logger.debug(
+                            "First non-silent audio frame sent: call=%s", self._diagnostic_id
+                        )
                     duration = len(data) / 48000
                     self._playing_until = loop.time() + duration
                     next_frame = self._playing_until
@@ -279,8 +376,12 @@ class LiveMediaRelay:
         ready = asyncio.Event()
 
         async def read_acs() -> None:
+            non_silent_seen = False
             while True:
                 frame = _acs_audio(_json_object(await websocket.receive_text()))
+                if not non_silent_seen and frame != _SILENCE:
+                    non_silent_seen = True
+                    logger.debug("First non-silent ACS audio: call=%s", call.diagnostic_id)
                 # Leading digital silence does not need to delay the live session.
                 if not ready.is_set() and input_queue.empty() and frame == _SILENCE:
                     continue
@@ -290,22 +391,60 @@ class LiveMediaRelay:
                     raise RuntimeError("Input audio queue overflow") from error
 
         async def run_live() -> None:
-            async with self.connector.open() as live:
-                if call.closed.is_set():
-                    return
-                event = _json_object(await asyncio.wait_for(live.recv(), timeout=15))
-                session = event.get("session")
-                delegation_settings = (
-                    session.get("delegation") if isinstance(session, dict) else None
+            if call.lookup_started and not call.lookup_complete.is_set():
+                try:
+                    await asyncio.wait_for(call.lookup_complete.wait(), timeout=_LOOKUP_WAIT)
+                except TimeoutError:
+                    logger.warning("Caller lookup timed out; using generic greeting")
+            if call.closed.is_set():
+                return
+            name = call.greeting_name if call.greeting_outcome == "matched" else None
+            for attempt in range(2 if name is not None else 1):
+                personalized = name is not None and attempt == 0
+                logger.debug(
+                    "Opening Live session: call=%s personalized=%s",
+                    call.diagnostic_id,
+                    personalized,
                 )
-                if (
-                    event.get("type") != "session.started"
-                    or not isinstance(delegation_settings, dict)
-                    or delegation_settings.get("type") != "client"
-                ):
-                    raise RuntimeError("Foundry did not start a client-delegation session")
-                ready.set()
-                await self._run(websocket, live, input_queue)
+                context = (
+                    self.connector.open(f"How can I help you {name}?")
+                    if personalized
+                    else self.connector.open()
+                )
+                async with context as live:
+                    if call.closed.is_set():
+                        return
+                    event = _json_object(await asyncio.wait_for(live.recv(), timeout=15))
+                    session = event.get("session")
+                    delegation_settings = (
+                        session.get("delegation") if isinstance(session, dict) else None
+                    )
+                    if (
+                        event.get("type") != "session.started"
+                        or not isinstance(delegation_settings, dict)
+                        or delegation_settings.get("type") != "client"
+                    ):
+                        raise RuntimeError("Foundry did not start a client-delegation session")
+                    logger.debug("Live session started: call=%s", call.diagnostic_id)
+                    buffered: list[dict[str, Any]] = []
+                    if personalized:
+                        assert name is not None
+                        pending = await _append_caller_context(live, name, call.diagnostic_id)
+                        if pending is None:
+                            logger.warning(
+                                "Caller context was not acknowledged; using generic greeting"
+                            )
+                            try:
+                                await asyncio.wait_for(
+                                    live.send(json.dumps({"type": "session.close"})), timeout=2
+                                )
+                            except (ConnectionClosed, TimeoutError):
+                                logger.warning("Provisional session close was not confirmed")
+                            continue
+                        buffered = pending
+                    ready.set()
+                    await self._run(websocket, live, input_queue, buffered, call.diagnostic_id)
+                    return
 
         tasks = {
             asyncio.create_task(read_acs()),
@@ -325,10 +464,15 @@ class LiveMediaRelay:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _run(
-        self, websocket: WebSocket, live: LiveConnection, input_queue: asyncio.Queue[bytes]
+        self,
+        websocket: WebSocket,
+        live: LiveConnection,
+        input_queue: asyncio.Queue[bytes],
+        buffered: list[dict[str, Any]],
+        diagnostic_id: str,
     ) -> None:
         send_lock = asyncio.Lock()
-        playback = Playback(websocket)
+        playback = Playback(websocket, diagnostic_id)
         delegation: Delegation = self.delegation_factory()
         live_closed = asyncio.Event()
 
@@ -353,19 +497,33 @@ class LiveMediaRelay:
                         "audio": base64.b64encode(audio).decode(),
                     }
                 )
-                deadline += _FRAME_SECONDS
+                # Drain startup backlog without dropping caller audio.
+                deadline += (
+                    _CATCHUP_FRAME_SECONDS if not input_queue.empty() else _FRAME_SECONDS
+                )
 
         async def read_live() -> None:
+            events = iter(buffered)
+            output_seen = False
+            transcript_seen = False
             while True:
-                event = _json_object(await live.recv())
+                event = next(events, None)
+                if event is None:
+                    event = _json_object(await live.recv())
                 kind = event.get("type")
                 if kind == "session.output_audio.delta":
+                    if not output_seen:
+                        output_seen = True
+                        logger.debug("First Live audio received: call=%s", diagnostic_id)
                     playback.append(
                         _decode_audio(event.get("delta")),
                         event.get("start_ms"),
                         event.get("end_ms"),
                     )
                 elif kind == "session.input_transcript.delta":
+                    if not transcript_seen:
+                        transcript_seen = True
+                        logger.debug("First input transcript received: call=%s", diagnostic_id)
                     delegation.transcript(event)
                     await playback.interrupt()
                 elif kind == "session.delegation.created":

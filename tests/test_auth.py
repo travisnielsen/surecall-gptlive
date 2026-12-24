@@ -25,7 +25,7 @@ class EntraAuthorizationTests(unittest.TestCase):
         cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     def setUp(self):
-        self.auth = EntraAuthorizer(TENANT, AUDIENCE, PROJECT_PRINCIPAL, PROJECT_CLIENT)
+        self.auth = EntraAuthorizer(TENANT, AUDIENCE, GATEWAY_PRINCIPAL, GATEWAY_CLIENT)
         patcher = patch.object(
             self.auth.keys,
             "get_signing_key_from_jwt",
@@ -44,8 +44,8 @@ class EntraAuthorizationTests(unittest.TestCase):
             "iat": now,
             "nbf": now - 1,
             "exp": now + 300,
-            "oid": PROJECT_PRINCIPAL if mcp else USER,
-            "azp": PROJECT_CLIENT if mcp else CLIENT,
+            "oid": GATEWAY_PRINCIPAL if mcp else USER,
+            "azp": GATEWAY_CLIENT if mcp else CLIENT,
             "roles": ["Surecall.Mcp" if mcp else "Surecall.Operator"],
         }
         if not mcp:
@@ -53,7 +53,7 @@ class EntraAuthorizationTests(unittest.TestCase):
         claims.update(changes)
         return "Bearer " + jwt.encode(claims, self.key, algorithm="RS256")
 
-    def test_operator_and_project_permissions_are_separate(self):
+    def test_operator_and_gateway_permissions_are_separate(self):
         self.assertEqual(self.auth.authorize(self.token(), mcp=False), 200)
         self.assertEqual(self.auth.authorize(self.token(mcp=True), mcp=True), 200)
         self.assertEqual(self.auth.authorize(self.token(), mcp=True), 403)
@@ -84,33 +84,24 @@ class EntraAuthorizationTests(unittest.TestCase):
         self.assertEqual(self.auth.authorize(self.token(), mcp=False), 503)
 
     def test_gateway_identity_is_an_exact_optional_pair(self):
-        auth = EntraAuthorizer(
-            TENANT, AUDIENCE, PROJECT_PRINCIPAL, PROJECT_CLIENT, GATEWAY_PRINCIPAL, GATEWAY_CLIENT
-        )
-        with patch.object(
-            auth.keys, "get_signing_key_from_jwt", return_value=self.keys.return_value
+        self.assertEqual(self.auth.authorize_gateway(self.token(mcp=True)), 200)
+        for principal, client in (
+            (PROJECT_PRINCIPAL, PROJECT_CLIENT),
+            (GATEWAY_PRINCIPAL, PROJECT_CLIENT),
+            (PROJECT_PRINCIPAL, GATEWAY_CLIENT),
         ):
-            self.assertEqual(auth.authorize(self.token(mcp=True), mcp=True), 200)
-            self.assertEqual(
-                auth.authorize(
-                    self.token(mcp=True, oid=GATEWAY_PRINCIPAL, azp=GATEWAY_CLIENT), mcp=True
-                ),
-                200,
-            )
-            self.assertEqual(
-                auth.authorize(
-                    self.token(mcp=True, oid=GATEWAY_PRINCIPAL, azp=PROJECT_CLIENT), mcp=True
-                ),
-                403,
-            )
-            self.assertEqual(
-                auth.authorize(
-                    self.token(mcp=True, oid=PROJECT_PRINCIPAL, azp=GATEWAY_CLIENT), mcp=True
-                ),
-                403,
-            )
+            token = self.token(mcp=True, oid=principal, azp=client)
+            self.assertEqual(self.auth.authorize(token, mcp=True), 403)
+            self.assertEqual(self.auth.authorize_gateway(token), 403)
         with self.assertRaises(ValueError):
-            EntraAuthorizer(TENANT, AUDIENCE, PROJECT_PRINCIPAL, PROJECT_CLIENT, GATEWAY_PRINCIPAL)
+            EntraAuthorizer(TENANT, AUDIENCE, GATEWAY_PRINCIPAL)
+        auth_without_gateway = EntraAuthorizer(TENANT, AUDIENCE)
+        with patch.object(
+            auth_without_gateway.keys,
+            "get_signing_key_from_jwt",
+            return_value=self.keys.return_value,
+        ):
+            self.assertEqual(auth_without_gateway.authorize_gateway(self.token(mcp=True)), 403)
 
 
 if __name__ == "__main__":

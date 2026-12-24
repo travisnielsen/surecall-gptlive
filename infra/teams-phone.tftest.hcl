@@ -20,11 +20,6 @@ variables {
   gpt_live_model_version                   = "example"
   gpt_live_model_sku                       = "Standard"
   gpt_live_model_capacity                  = 1
-  backend_deployment_name                  = "example"
-  backend_model_name                       = "example"
-  backend_model_version                    = "example"
-  backend_model_sku                        = "Standard"
-  backend_model_capacity                   = 1
   backend_image_digest                     = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   backend_operator_user_object_id          = "44444444-4444-4444-4444-444444444444"
 }

@@ -13,34 +13,6 @@ output "foundry_project_endpoint" {
   value       = local.foundry_project_endpoint
 }
 
-output "foundry_project_identity" {
-  description = "Foundry project managed identity IDs for configuring the local backend."
-  value = {
-    principal_id = azurerm_cognitive_account_project.main.identity[0].principal_id
-    client_id    = data.azuread_service_principal.foundry_project.client_id
-  }
-}
-
-output "foundry_mcp_endpoint" {
-  description = "MCP endpoint configured in the Foundry connection and policy agent."
-  value       = local.foundry_mcp_endpoint
-}
-
-output "foundry_mcp_connection_id" {
-  description = "Terraform-managed Foundry MCP connection resource ID."
-  value       = azapi_resource.foundry_mcp.id
-}
-
-output "foundry_policy_agent_version" {
-  description = "Latest policy-agent version observed by Terraform; verify before use."
-  value       = azapi_data_plane_resource.policy_agent.output.versions.latest.version
-}
-
-output "foundry_voice_agent_version" {
-  description = "Latest voice-agent version observed by Terraform; verify before use."
-  value       = azapi_data_plane_resource.voice_agent.output.versions.latest.version
-}
-
 output "network_id" {
   description = "Demo virtual network resource ID."
   value       = azurerm_virtual_network.main.id

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 from collections.abc import Callable
 from typing import Any
@@ -23,7 +24,9 @@ def _require_trusted_call_context() -> None:
     raise CallContextUnavailable("The request cannot be associated with a verified phone call")
 
 
-def create_server(store: TableStore, tracer: Tracer | None = None) -> FastMCP:
+def create_server(
+    store: TableStore, tracer: Tracer | None = None, *, authorizer: object | None
+) -> FastMCP:
     server = FastMCP(
         "surecall",
         instructions="A handoff request does not mean a call was transferred.",
@@ -84,6 +87,27 @@ def create_server(store: TableStore, tracer: Tracer | None = None) -> FastMCP:
         store.require_routine()
         return result
 
+    def gateway_lookup_authorized() -> bool:
+        request = server.get_context().request_context.request
+        if request is None:
+            return False
+        if authorizer is None:
+            try:
+                loopback = bool(
+                    request.client and ipaddress.ip_address(request.client.host).is_loopback
+                )
+            except (AttributeError, ValueError):
+                return False
+            forwarded = any(
+                header in request.headers
+                for header in ("forwarded", "x-forwarded-for", "x-forwarded-proto", "x-real-ip")
+            )
+            return loopback and not forwarded
+        authorize_gateway = getattr(authorizer, "authorize_gateway", None)
+        if not callable(authorize_gateway):
+            return False
+        return authorize_gateway(request.headers.get("authorization", "")) == 200
+
     @server.tool(structured_output=True)
     def check_connectivity() -> dict[str, str]:
         """Check MCP connectivity without accessing caller, session, or work-order data."""
@@ -103,6 +127,24 @@ def create_server(store: TableStore, tracer: Tracer | None = None) -> FastMCP:
             with tracer.start_as_current_span("check_connectivity") as span:
                 span.set_attribute("surecall.outcome", "confirmed")
         return {"outcome": "confirmed", "message": "SureCall backend connection is working."}
+
+    @server.tool(structured_output=True)
+    def lookup_caller_greeting(caller_phone: str) -> dict[str, str]:
+        """Return only the greeting name for a uniquely matched gateway caller."""
+        log_tool("lookup_caller_greeting")
+        if not gateway_lookup_authorized():
+            logger.warning("MCP caller lookup blocked")
+            return {"outcome": "blocked"}
+        try:
+            result = store.lookup_caller_greeting(caller_phone)
+        except (Unavailable, ValueError):
+            result = {"outcome": "unavailable"}
+        if tracer is not None:
+            with tracer.start_as_current_span(
+                "lookup_caller_greeting", record_exception=False, set_status_on_exception=False
+            ) as span:
+                span.set_attribute("surecall.outcome", result["outcome"])
+        return result
 
     @server.tool(structured_output=True)
     def get_open_work_order(wo_id: str) -> dict[str, Any]:

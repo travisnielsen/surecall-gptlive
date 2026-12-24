@@ -103,7 +103,7 @@ resource "azapi_data_plane_resource" "gateway_voice_agent" {
   count = var.enable_gateway ? 1 : 0
 
   type      = "Microsoft.Foundry/agents@v1"
-  name      = "surecall-gateway-voice"
+  name      = local.gateway_voice_config.name
   parent_id = trimprefix(local.foundry_project_endpoint, "https://")
 
   create_headers = local.voice_preview_headers
@@ -112,28 +112,22 @@ resource "azapi_data_plane_resource" "gateway_voice_agent" {
   delete_headers = local.voice_preview_headers
 
   body = {
-    name = "surecall-gateway-voice"
+    name = local.gateway_voice_config.name
     definition = {
-      kind         = "voice"
-      sub_protocol = "live"
-      model_type   = "self_deployed"
-      model        = azurerm_cognitive_deployment.gpt_live.name
-      instructions = file("${path.module}/../voice/gateway-instructions.md")
-      greeting = {
-        type = "template"
-        text = "Hello, this is a technical demo with an AI assistant. How can I help?"
-      }
-      store      = false
-      delegation = { type = "client" }
+      kind              = local.gateway_voice_config.kind
+      sub_protocol      = local.gateway_voice_config.sub_protocol
+      model_type        = local.gateway_voice_config.model_type
+      model             = azurerm_cognitive_deployment.gpt_live.name
+      instructions      = local.gateway_voice_config.instructions
+      greeting          = local.gateway_voice_config.greeting
+      structured_inputs = local.gateway_voice_config.structured_inputs
+      store             = local.gateway_voice_config.store
+      delegation        = local.gateway_voice_config.delegation
     }
   }
 
   response_export_values = ["versions.latest.version"]
   depends_on             = [terraform_data.gateway_guard]
-
-  lifecycle {
-    prevent_destroy = true
-  }
 }
 
 data "azapi_resource" "gateway_acs" {
@@ -177,6 +171,7 @@ resource "azurerm_container_app" "gateway" {
         for_each = {
           GATEWAY_PUBLIC_URL          = "https://${local.gateway_name}.${azurerm_container_app_environment.backend.default_domain}"
           GATEWAY_MAX_CALLS           = "1"
+          GATEWAY_LOG_LEVEL           = var.gateway_log_level
           ACS_RESOURCE_ID             = azurerm_communication_service.main.id
           ACS_AUTH_AUDIENCE           = data.azapi_resource.gateway_acs[0].output.properties.immutableResourceId
           ACS_TARGET_RAW_ID           = var.gateway_target_raw_id

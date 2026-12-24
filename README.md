@@ -1,10 +1,9 @@
 # SureCall GPT-Live demo
 
 This is a **demo, single-caller POC**, not a service for real callers or
-emergencies. A Foundry GPT-Live voice agent is intended to delegate to a hosted
-MCP server and a Table Storage-backed caller/work-order API. Hosted MCP tools
-are blocked because requests cannot yet be reliably associated with a phone
-call. The service cannot prove what a caller heard or said, guarantee truthful
+emergencies. A gateway connects a Foundry GPT-Live voice assistant to a hosted
+MCP server and a Table Storage-backed caller/work-order API. The service cannot
+prove what a caller heard or said, guarantee truthful
 speech, or transfer the caller. It is not a working voice-order workflow.
 
 Local source includes a FastAPI/streamable-MCP host, persistent Azure Tables
@@ -20,19 +19,16 @@ Container App serves the API, MCP endpoint, and built web interface. The
 gateway uses a separate image and Container App and is part of the standard
 deployment. Its Event Grid route remains separately gated.
 The Terraform candidate uses a VNet-integrated Container App and private Table
-Storage. Terraform manages the Foundry MCP connection and agent definitions;
-it can select the Azure MCP endpoint or an authenticated local backend through
-a dev tunnel without omitting the Azure backend. Foundry has public ingress for the native
-phone path and a private
-endpoint for inbound access from the VNet; Foundry-to-MCP calls remain public
-HTTPS with Entra authorization.
+Storage. Terraform manages the standalone [voice assistant](voice/voice-assistant.yaml);
+the gateway calls the Azure MCP endpoint directly using Entra authorization.
+Foundry has a private endpoint for inbound access from the VNet.
 
 ```sh
 PYTHONPATH=src:. uv run --locked python -m unittest discover -s tests -v
 ```
 
 The tests use demo data and fake storage; they do not prove Azure or
-phone behavior. See [managed delegation and operator setup](voice/backend-integration.md),
+phone behavior. See [backend and operator setup](voice/backend-integration.md),
 the [detailed architecture](docs/architecture.md),
 [deployment and test guide](docs/deployment.md),
 [evaluation scenarios](docs/evaluation.md), and

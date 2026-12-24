@@ -1,7 +1,7 @@
 # Teams Phone setup
 
 This procedure prepares a dedicated Teams resource account and service number,
-connects them to ACS and Foundry, and verifies the configuration. Complete
+connects them to ACS and the gateway, and verifies the configuration. Complete
 section 1, then follow the [deployment guide](deployment.md) through step 6
 before returning to section 2.
 
@@ -11,13 +11,12 @@ use this agent for real callers or emergencies.
 
 ## Prerequisites
 
-- Approvals for provisioning, number assignment, Foundry binding and secure
+- Approvals for provisioning, number assignment, the gateway route and secure
   delivery, ACS consent, and test calls. Use dedicated resources, not shared
   accounts, numbers, bots, or event routes.
 - Two tenants: an Azure tenant for Foundry, ACS, the calling application, and
   the bot; and a Teams tenant for the subscription, service number, and
-  resource account. The Foundry project requires public network access; see the
-  [current telephony limitations](https://learn.microsoft.com/azure/foundry/agents/how-to/voice-agent-telephony-channels).
+  resource account. Verify connectivity from the gateway to Foundry.
 - Licensing:
   - A Microsoft 365 or Office 365 subscription with Teams and Teams Phone
     capability. Teams Phone may be included in the subscription or require an
@@ -218,7 +217,7 @@ mutation requires a separate typed confirmation. Existing matching resources
 are left unchanged; conflicting bindings, licenses, and number assignments
 stop the script. The number must be activated and capable of voice application
 assignment; on a rerun it may already be assigned to this account. The script
-prints the bare resource-account object ID and ACS resource ID for Foundry.
+prints the resource-account object ID, gateway target raw ID and ACS resource ID.
 
 To check the results in the portals, find the account under **Voice > Resource
 accounts** in Teams admin center and under **Users > Active users** in Microsoft
@@ -245,18 +244,9 @@ does not create another account. Later license and number changes require their
 own confirmations. If the account is already associated or another check
 fails, stop and investigate rather than repeating an uncertain mutation.
 
-## 4. Bind Foundry and grant consent
+## 4. Grant consent and review the route
 
-1. In the intended Foundry voice agent, open **Channels > Phone numbers** and
-   add the dedicated Teams number. Select the Terraform-created ACS resource
-   and provide the **Foundry resource-account object ID** GUID printed by the
-   section 3 script. Choose
-   **Automatic configuration** for secure incoming-call delivery, after
-   approval for its Event Grid and webhook changes. Foundry receives the call;
-   the MCP server does not. If automatic setup is unavailable, follow
-   Microsoft's [secure customer-managed webhook guidance](https://learn.microsoft.com/azure/event-grid/secure-webhook-delivery);
-   do not disable authentication.
-2. Check ACS consent, then grant it only after approval:
+1. Check ACS consent, then grant it only after approval:
 
    ```powershell
    ./tools/setup-teams-phone.ps1 @setup -Phase Consent
@@ -272,17 +262,18 @@ fails, stop and investigate rather than repeating an uncertain mutation.
    [REST reference](https://learn.microsoft.com/rest/api/communication/identity/teams-extension-operations/upsert-assignment?view=rest-communication-identity-2025-06-30)
    specifies `resourceAccount`. This discrepancy and live response behavior
    remain unverified; inspect a failed or uncertain assignment before retrying.
-3. Run the read-only verification:
+2. Run the read-only verification:
 
    ```powershell
    ./tools/setup-teams-phone.ps1 @setup -Phase Verify
    ```
 
    It checks the account, license, number, consent, and possible routes. Review
-   all reported routes, including Foundry's newly created one. Separately
-   inspect the Foundry phone binding, generated incoming-call URL, and
-   authenticated Event Grid delivery: the script cannot verify those settings
-   or prove route exclusivity.
+   all reported routes. Separately inspect the gateway's authenticated Event
+   Grid delivery: the script cannot verify it or prove route exclusivity.
+3. Configure and enable the gateway route only after separately reviewing the
+   [gateway preparation guide](deployment.md#gateway-preparation-not-a-cutover).
+   Do not create a Foundry phone binding or overlapping route for the same call.
 
 Only after separate approval, continue with the controlled synthetic test in
 the [deployment guide](deployment.md#8-test-and-inspect).
@@ -290,7 +281,6 @@ the [deployment guide](deployment.md#8-test-and-inspect).
 ## Troubleshooting
 
 If the phone does not ring, check the account and number, ACS association and
-consent, Foundry binding, and authenticated event delivery in that order. Do
+consent, and authenticated gateway event delivery in that order. Do
 not reassign a number, delete a route, or repeat an uncertain mutation without
-inspection. See the [Microsoft Teams Foundry walkthrough](https://learn.microsoft.com/microsoftteams/aa-cq-direct-foundry)
-for current roles and portal screens.
+inspection.

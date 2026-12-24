@@ -17,6 +17,18 @@ from .mcp_client import McpConnectivityClient
 from .media import FoundryLiveConnector, LiveMediaRelay
 
 _ACS_ISSUER = "https://acscallautomation.communication.azure.com"
+_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+def _configure_logging() -> None:
+    level = os.environ.get("GATEWAY_LOG_LEVEL", "INFO").strip().upper()
+    if level not in _LOG_LEVELS:
+        raise ValueError("GATEWAY_LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR, or CRITICAL")
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger("surecall.gateway").setLevel(level)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("azure").setLevel(logging.WARNING)
+    logging.getLogger("websockets.client").setLevel(logging.WARNING)
 
 
 def _https_origin(value: str) -> str:
@@ -35,14 +47,16 @@ def _https_origin(value: str) -> str:
 
 
 def app_from_environment() -> FastAPI:
-    logging.basicConfig(level=logging.INFO)
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("azure").setLevel(logging.WARNING)
+    _configure_logging()
+    log_caller_id = os.environ.get("GATEWAY_LOG_CALLER_ID", "false").strip().lower()
+    if log_caller_id not in {"true", "false"}:
+        raise ValueError("GATEWAY_LOG_CALLER_ID must be true or false")
     settings = GatewaySettings(
         public_url=os.environ["GATEWAY_PUBLIC_URL"],
         acs_resource_id=os.environ["ACS_RESOURCE_ID"],
         target_raw_id=os.environ["ACS_TARGET_RAW_ID"],
         max_calls=int(os.environ.get("GATEWAY_MAX_CALLS", "1")),
+        log_caller_id=log_caller_id == "true",
     )
     tenant_id = str(UUID(os.environ["EVENTGRID_TENANT_ID"]))
     audience = str(UUID(os.environ["EVENTGRID_AUDIENCE"]))
@@ -95,6 +109,7 @@ def app_from_environment() -> FastAPI:
         acs_auth,
         acs,
         LiveMediaRelay(connector, lambda: ConnectivityDelegation(mcp)),
+        caller_lookup=mcp,
         shutdown=shutdown,
     )
 

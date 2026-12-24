@@ -38,6 +38,7 @@ class ScriptedLive:
     def __init__(self):
         self.events = asyncio.Queue()
         self.comments = queue.Queue()
+        self.thinking = queue.Queue()
         self.events.put_nowait(
             {"type": "session.started", "session": {"delegation": {"type": "client"}}}
         )
@@ -62,7 +63,12 @@ class ScriptedLive:
 
     async def send(self, raw):
         event = json.loads(raw)
-        if event["type"] == "session.commentary.append":
+        if event["type"] == "session.thinking.append":
+            self.thinking.put(event)
+            self.events.put_nowait(
+                {"type": "session.thinking.appended", "client_event_id": event["event_id"]}
+            )
+        elif event["type"] == "session.commentary.append":
             self.comments.put(event)
             self.events.put_nowait({"type": "session.closed"})
 
@@ -70,9 +76,11 @@ class ScriptedLive:
 class ScriptedConnector:
     def __init__(self, live):
         self.live = live
+        self.greetings = []
 
     @asynccontextmanager
-    async def open(self):
+    async def open(self, greeting_suffix=None):
+        self.greetings.append(greeting_suffix)
         yield self.live
 
 
@@ -86,11 +94,12 @@ class GatewayEndToEndTests(unittest.TestCase):
             with self.subTest(token=token):
                 self._run_call(token, expected)
 
-    def _run_call(self, token, expected):
+    def test_matched_call_uses_lookup_for_first_greeting_and_client_delegation(self):
+        self._run_call("mcp-token", "The SureCall backend connection is working.", matched=True)
+
+    def _run_call(self, token, expected, *, matched=False):
         now = datetime.now(UTC)
-        authorizer = EntraAuthorizer(
-            TENANT, AUDIENCE, PROJECT_PRINCIPAL, PROJECT_CLIENT, GATEWAY_PRINCIPAL, GATEWAY_CLIENT
-        )
+        authorizer = EntraAuthorizer(TENANT, AUDIENCE, GATEWAY_PRINCIPAL, GATEWAY_CLIENT)
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         patcher = patch.object(
             authorizer.keys,
@@ -116,7 +125,10 @@ class GatewayEndToEndTests(unittest.TestCase):
             key,
             algorithm="RS256",
         )
-        backend = create_backend(TableStore(FakeTable()), authorizer=authorizer)
+        store = TableStore(FakeTable())
+        if matched:
+            store.create_caller("12045550100", "TEST-1", "Demo Caller")
+        backend = create_backend(store, authorizer=authorizer)
 
         def disconnected(request):
             raise httpx.ConnectError("unavailable", request=request)
@@ -133,6 +145,7 @@ class GatewayEndToEndTests(unittest.TestCase):
             transport=transport,
         )
         live = ScriptedLive()
+        connector = ScriptedConnector(live)
         acs = FakeCallControl()
         gateway = create_app(
             GatewaySettings(
@@ -142,10 +155,11 @@ class GatewayEndToEndTests(unittest.TestCase):
             FakeAuthorizer("Bearer acs"),
             acs,
             LiveMediaRelay(
-                ScriptedConnector(live),
+                connector,
                 lambda: ConnectivityDelegation(mcp, settle_seconds=0.01, transcript_timeout=0.2),
             ),
             now=lambda: now,
+            caller_lookup=mcp,
         )
         gateway_lifespan = gateway.router.lifespan_context
 
@@ -162,6 +176,12 @@ class GatewayEndToEndTests(unittest.TestCase):
             "eventTime": now.isoformat(),
             "data": {"incomingCallContext": "opaque", "to": {"rawId": "28:orgid:target"}},
         }
+        if matched:
+            event["data"]["from"] = {
+                "kind": "phoneNumber",
+                "rawId": "4:+12045550100",
+                "phoneNumber": {"value": "+12045550100"},
+            }
         with self.assertLogs("surecall", level="INFO") as logs, TestClient(gateway) as client:
             response = client.post(
                 "/events", json=[event], headers={"authorization": "Bearer event-grid"}
@@ -188,6 +208,11 @@ class GatewayEndToEndTests(unittest.TestCase):
                 result = live.comments.get(timeout=5)
                 self.assertEqual(result["delegation_id"], "request-1")
                 self.assertEqual(result["content"], expected)
+        if matched:
+            self.assertEqual(connector.greetings, ["How can I help you Demo Caller?"])
+            self.assertIn("Demo Caller", live.thinking.get(timeout=1)["content"])
+            self.assertNotIn("Demo Caller", "\n".join(logs.output))
+            self.assertNotIn("+12045550100", "\n".join(logs.output))
         if token == "mcp-token":
             gateway_completion = next(
                 message for message in logs.output if "MCP connectivity check completed" in message

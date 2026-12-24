@@ -7,13 +7,9 @@ location                        = "eastus2"
 acs_data_location               = "United States"
 public_network_access_enabled   = true
 
-# Use "azure" for the Container App or "local" with a dev tunnel URL.
-# Example for local mode: devtunnel_url = "https://example-8000.usw2.devtunnels.ms"
-mcp_mode      = "azure"
-devtunnel_url = null
-
 # DEBUG logs sensitive diagnostic identifiers; return to INFO after investigation.
 backend_log_level = "INFO"
+gateway_log_level = "INFO"
 
 # Select model versions, SKUs, capacity, and region available to your subscription.
 gpt_live_model_name     = "gpt-live-1.2"
@@ -21,16 +17,6 @@ gpt_live_model_version  = "2026-12-18"
 gpt_live_model_sku      = "GlobalStandard"
 # For this GlobalStandard deployment, one capacity unit is 1,000 TPM.
 gpt_live_model_capacity = 6
-backend_deployment_name = "surecall-backend"
-backend_model_name      = "<backend-model-name>"
-backend_model_version   = "<backend-model-version>"
-backend_model_sku       = "GlobalStandard"
-backend_model_capacity  = 10
-
-# GPT-5.4 is deployed alongside the existing backend and selected by default.
-# Set to "existing" to use the backend deployment configured above instead.
-backend_active_model = "gpt-5.4"
-
 # For Teams Phone, provide both tenant IDs as described in the deployment guide.
 # enable_teams_phone_identity              = true
 # teams_phone_teams_tenant_id               = "<teams-tenant-id>"

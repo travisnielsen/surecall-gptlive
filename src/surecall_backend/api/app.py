@@ -79,7 +79,7 @@ def create_app(
 ) -> FastAPI:
     logging.getLogger("azure").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    server = create_server(store, tracer)
+    server = create_server(store, tracer, authorizer=authorizer)
     mcp_app = server.streamable_http_app()
 
     @asynccontextmanager
@@ -310,8 +310,6 @@ def app_from_environment() -> FastAPI:
         authorizer = EntraAuthorizer(
             os.environ["ENTRA_TENANT_ID"],
             os.environ["ENTRA_API_CLIENT_ID"],
-            os.environ["FOUNDRY_MCP_PRINCIPAL_ID"],
-            os.environ["FOUNDRY_MCP_CLIENT_ID"],
             os.environ.get("GATEWAY_MCP_PRINCIPAL_ID"),
             os.environ.get("GATEWAY_MCP_CLIENT_ID"),
         )
@@ -334,7 +332,7 @@ def app_from_environment() -> FastAPI:
         table_name
     )
     return create_app(
-        TableStore(table, azurite=storage_mode == "azurite"),
+        TableStore(table),
         authorizer=authorizer,
         tracer=azure_tracer(insights) if insights is not None else None,
         operator_config=operator_config,
