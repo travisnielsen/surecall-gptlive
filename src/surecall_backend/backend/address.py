@@ -63,7 +63,11 @@ def address_matches(stored: Address, supplied: Address) -> bool:
     """Compare fields only; this does not establish a caller or authorize a session."""
     stored_fields = _canonical(stored)
     supplied_fields = _canonical(supplied)
-    return sum(
-        bool(left and left not in _PLACEHOLDERS and left == right)
-        for left, right in zip(stored_fields, supplied_fields, strict=True)
-    ) >= 2
+    matches = 0
+    for left, right in zip(stored_fields, supplied_fields, strict=True):
+        if not right or right in _PLACEHOLDERS:
+            continue
+        if not left or left in _PLACEHOLDERS or left != right:
+            return False
+        matches += 1
+    return matches >= 2

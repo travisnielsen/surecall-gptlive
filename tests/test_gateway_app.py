@@ -1,12 +1,17 @@
 import unittest
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from starlette.websockets import WebSocketDisconnect
 
 from surecall_gateway.app import GatewaySettings, create_app
+from surecall_gateway.telemetry import GatewayTelemetry
 
 
 class FakeAuthorizer:
@@ -96,6 +101,37 @@ class GatewayAppTests(unittest.TestCase):
         self.assertEqual(self.incoming().status_code, 200)
         self.assertEqual(len(self.acs.answers), 1)
 
+    def test_answer_span_uses_only_generated_call_identifier(self):
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        telemetry = GatewayTelemetry(provider.get_tracer("test.gateway"))
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            FakeCallControl(),
+            relay,
+            now=lambda: self.now,
+            telemetry=telemetry,
+        )
+        try:
+            with TestClient(app) as client:
+                response = client.post(
+                    "/events", json=[self.event], headers={"authorization": "Bearer event-grid"}
+                )
+            self.assertEqual(response.status_code, 200)
+            spans = exporter.get_finished_spans()
+            self.assertEqual(len(spans), 1)
+            self.assertEqual(spans[0].name, "gateway.call.answer")
+            self.assertEqual(spans[0].attributes["surecall.outcome"], "success")
+            self.assertRegex(spans[0].attributes["surecall.call.id"], r"^[0-9a-f]{16}$")
+            self.assertNotIn("opaque", repr(spans[0].attributes))
+        finally:
+            provider.shutdown()
+
     def test_unexpected_and_stale_events_are_not_answered(self):
         for event in (
             {**self.event, "topic": "/other"},
@@ -168,6 +204,157 @@ class GatewayAppTests(unittest.TestCase):
             ).status_code,
             404,
         )
+
+    def test_transfer_callback_prevents_media_cleanup_from_hanging_up(self):
+        acs = FakeCallControl()
+        submitted = Event()
+        operations = []
+
+        async def transferring_relay(websocket, call):
+            async def announce():
+                pass
+
+            async def submit(connection, operation):
+                operations.append(operation)
+                submitted.set()
+
+            await call.control.transfer(announce, submit, timeout=2)
+
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            acs,
+            transferring_relay,
+            now=lambda: self.now,
+        )
+        with TestClient(app) as client:
+            self.assertEqual(
+                client.post(
+                    "/events", json=[self.event], headers={"authorization": "Bearer event-grid"}
+                ).status_code,
+                200,
+            )
+            callback_path = urlsplit(acs.answers[0][1]).path
+            media_path = urlsplit(acs.answers[0][2]).path
+            headers = {"authorization": "Bearer acs"}
+            with client.websocket_connect(
+                media_path, headers={**headers, "x-ms-call-connection-id": "connection-1"}
+            ):
+                self.assertTrue(submitted.wait(1))
+                event = {
+                    "type": "Microsoft.Communication.CallTransferAccepted",
+                    "data": {"callConnectionId": "connection-1", "operationContext": "unrelated"},
+                }
+                self.assertEqual(
+                    client.post(callback_path, json=[event], headers=headers).status_code, 200
+                )
+                event["data"]["operationContext"] = operations[0]
+                self.assertEqual(
+                    client.post(callback_path, json=[event], headers=headers).status_code, 200
+                )
+            self.assertEqual(acs.hangups, [])
+
+    def test_uncertain_transfer_keeps_callback_available_without_hangup(self):
+        acs = FakeCallControl()
+        finished = Event()
+        operations = []
+
+        async def transferring_relay(websocket, call):
+            async def announce():
+                pass
+
+            async def submit(connection, operation):
+                operations.append(operation)
+
+            await call.control.transfer(announce, submit, timeout=0.01)
+            finished.set()
+
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            acs,
+            transferring_relay,
+            now=lambda: self.now,
+        )
+        with TestClient(app) as client:
+            client.post(
+                "/events", json=[self.event], headers={"authorization": "Bearer event-grid"}
+            )
+            callback_path = urlsplit(acs.answers[0][1]).path
+            media_path = urlsplit(acs.answers[0][2]).path
+            headers = {"authorization": "Bearer acs"}
+            with client.websocket_connect(
+                media_path, headers={**headers, "x-ms-call-connection-id": "connection-1"}
+            ):
+                self.assertTrue(finished.wait(1))
+            self.assertEqual(acs.hangups, [])
+            event = [
+                {
+                    "type": "Microsoft.Communication.CallTransferAccepted",
+                    "data": {"callConnectionId": "connection-1", "operationContext": operations[0]},
+                }
+            ]
+            self.assertEqual(
+                client.post(callback_path, json=event, headers=headers).status_code, 200
+            )
+            self.assertEqual(acs.hangups, [])
+
+    def test_late_failed_transfer_after_media_closes_hangs_up_once(self):
+        acs = FakeCallControl()
+        operations = []
+        finished = Event()
+
+        async def transferring_relay(websocket, call):
+            async def submit(connection, operation):
+                operations.append(operation)
+
+            async def announce():
+                pass
+
+            await call.control.transfer(announce, submit, timeout=0.01)
+            finished.set()
+
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            acs,
+            transferring_relay,
+            now=lambda: self.now,
+        )
+        with TestClient(app) as client:
+            client.post(
+                "/events", json=[self.event], headers={"authorization": "Bearer event-grid"}
+            )
+            callback_path = urlsplit(acs.answers[0][1]).path
+            media_path = urlsplit(acs.answers[0][2]).path
+            headers = {"authorization": "Bearer acs"}
+            with client.websocket_connect(
+                media_path, headers={**headers, "x-ms-call-connection-id": "connection-1"}
+            ):
+                self.assertTrue(finished.wait(1))
+            self.assertEqual(acs.hangups, [])
+            event = [
+                {
+                    "type": "Microsoft.Communication.CallTransferFailed",
+                    "data": {"callConnectionId": "connection-1", "operationContext": operations[0]},
+                }
+            ]
+            self.assertEqual(
+                client.post(callback_path, json=event, headers=headers).status_code, 200
+            )
+            self.assertEqual(acs.hangups, ["connection-1"])
+            self.assertEqual(
+                client.post(callback_path, json=event, headers=headers).status_code, 404
+            )
 
     def test_authenticated_acs_phone_lookup_is_deduplicated_and_cleared_on_close(self):
         lookup = FakeCallerLookup()
@@ -340,6 +527,52 @@ class GatewayAppTests(unittest.TestCase):
         self.assertNotIn("+12045550100", output)
         self.assertNotIn("Demo Caller", output)
         self.assertNotIn("opaque", output)
+
+    def test_matched_provider_caller_is_bound_to_call_and_cleared_on_close(self):
+        acs = FakeCallControl()
+        observed = []
+        calls = []
+
+        async def capture_state(websocket, call):
+            observed.append((call.greeting_name, call.trusted_caller_phone))
+            calls.append(call)
+            await websocket.receive_text()
+
+        app = create_app(
+            GatewaySettings(
+                "https://gateway.example", "/subscriptions/test/acs", "28:orgid:target"
+            ),
+            FakeAuthorizer("Bearer event-grid"),
+            FakeAuthorizer("Bearer acs"),
+            acs,
+            capture_state,
+            now=lambda: self.now,
+            caller_lookup=FakeCallerLookup(),
+        )
+        event = {
+            **self.event,
+            "data": {
+                **self.event["data"],
+                "from": {
+                    "kind": "phoneNumber",
+                    "rawId": "4:+12045550100",
+                    "phoneNumber": {"value": "+12045550100"},
+                },
+            },
+        }
+        with TestClient(app) as client:
+            response = client.post(
+                "/events", json=[event], headers={"authorization": "Bearer event-grid"}
+            )
+            self.assertEqual(response.status_code, 200)
+            media_path = urlsplit(acs.answers[0][2]).path
+            with client.websocket_connect(
+                media_path,
+                headers={"authorization": "Bearer acs", "x-ms-call-connection-id": "connection-1"},
+            ) as websocket:
+                websocket.send_text("finish")
+        self.assertEqual(observed, [("Demo Caller", "+12045550100")])
+        self.assertIsNone(calls[0].trusted_caller_phone)
 
     def test_lookup_timeout_is_stored_as_unavailable(self):
         lookup = FakeCallerLookup(TimeoutError())

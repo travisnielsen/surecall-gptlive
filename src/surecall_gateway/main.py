@@ -1,20 +1,30 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+from contextlib import AsyncExitStack
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
+from azure.ai.projects.aio import AIProjectClient
 from azure.identity.aio import AzureCliCredential, ManagedIdentityCredential
 from fastapi import FastAPI
 
 from .acs import AcsCallControl
 from .app import GatewaySettings, create_app
 from .auth import ProviderTokenVerifier
+from .call_context import CallContextBackend
+from .calls import Call, is_valid_caller_phone
 from .delegation import ConnectivityDelegation
 from .mcp_client import McpConnectivityClient
-from .media import FoundryLiveConnector, LiveMediaRelay
+from .media import FoundryLiveConnector, GuardedSend, LiveMediaRelay, Playback
+from .order_matcher import project_order_matcher
+from .semantic import project_interpreter
+from .telemetry import create_gateway_telemetry
+from .workflow_actions import create_workflow_runtime
+from .workflow_runtime import WorkflowRuntime
 
 _ACS_ISSUER = "https://acscallautomation.communication.azure.com"
 _LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
@@ -58,6 +68,57 @@ def app_from_environment() -> FastAPI:
         max_calls=int(os.environ.get("GATEWAY_MAX_CALLS", "1")),
         log_caller_id=log_caller_id == "true",
     )
+    semantic_name = os.environ.get("FOUNDRY_POLICY_AGENT_NAME")
+    semantic_version = os.environ.get("FOUNDRY_POLICY_AGENT_VERSION")
+    if (semantic_name is None) != (semantic_version is None):
+        raise ValueError("FOUNDRY_POLICY_AGENT_NAME and VERSION must be configured together")
+    if semantic_name is not None and (
+        not semantic_name.strip()
+        or semantic_name != semantic_name.strip()
+        or semantic_version is None
+        or not semantic_version.isdecimal()
+        or int(semantic_version) < 1
+    ):
+        raise ValueError("Invalid semantic agent name or version")
+    matcher_name = os.environ.get("FOUNDRY_ORDER_MATCHER_NAME")
+    matcher_version = os.environ.get("FOUNDRY_ORDER_MATCHER_VERSION")
+    if (matcher_name is None) != (matcher_version is None):
+        raise ValueError("FOUNDRY_ORDER_MATCHER_NAME and VERSION must be configured together")
+    if matcher_name is not None and (
+        semantic_name is None
+        or not matcher_name.strip()
+        or matcher_name != matcher_name.strip()
+        or matcher_version is None
+        or not matcher_version.isdecimal()
+        or int(matcher_version) < 1
+    ):
+        raise ValueError("Invalid order matcher name or version")
+    workflow_value = os.environ.get("GATEWAY_ENABLE_WORKFLOW", "false").strip().lower()
+    if workflow_value not in {"true", "false"}:
+        raise ValueError("GATEWAY_ENABLE_WORKFLOW must be true or false")
+    workflow_enabled = workflow_value == "true"
+    transfer_number = os.environ.get("GATEWAY_TRANSFER_NUMBER")
+    workflow_voice_name = os.environ.get("GATEWAY_WORKFLOW_VOICE_AGENT_NAME")
+    workflow_voice_version = os.environ.get("GATEWAY_WORKFLOW_VOICE_AGENT_VERSION")
+    workflow_validation = os.environ.get("GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED")
+    mcp_auth_mode = os.environ.get("MCP_AUTH_MODE", "entra")
+    if workflow_enabled and (
+        semantic_name is None
+        or matcher_name is None
+        or workflow_validation != "true"
+        or not is_valid_caller_phone(transfer_number)
+        or mcp_auth_mode != "entra"
+        or not workflow_voice_name
+        or workflow_voice_name != workflow_voice_name.strip()
+        or workflow_voice_name == os.environ["FOUNDRY_VOICE_AGENT_NAME"]
+        or workflow_voice_version is None
+        or not workflow_voice_version.isdecimal()
+        or int(workflow_voice_version) < 1
+    ):
+        raise ValueError(
+            "Workflow requires acknowledged validation, versioned semantic, matcher and "
+            "separate voice agents, Entra backend access, and a valid transfer destination"
+        )
     tenant_id = str(UUID(os.environ["EVENTGRID_TENANT_ID"]))
     audience = str(UUID(os.environ["EVENTGRID_AUDIENCE"]))
     eventgrid_client = str(UUID(os.environ["EVENTGRID_CLIENT_ID"]))
@@ -81,7 +142,6 @@ def app_from_environment() -> FastAPI:
         jwks_url=f"{_ACS_ISSUER}/calling/keys",
     )
     acs = AcsCallControl(_https_origin(os.environ["ACS_ENDPOINT"]), credential)
-    mcp_auth_mode = os.environ.get("MCP_AUTH_MODE", "entra")
     mcp_scope = (
         f"api://{UUID(os.environ['ENTRA_API_CLIENT_ID'])}/.default"
         if mcp_auth_mode == "entra"
@@ -90,28 +150,88 @@ def app_from_environment() -> FastAPI:
     mcp = McpConnectivityClient(
         os.environ["MCP_ENDPOINT"], mcp_scope, credential, auth_mode=mcp_auth_mode
     )
+    project_endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
     connector = FoundryLiveConnector(
-        os.environ["FOUNDRY_PROJECT_ENDPOINT"],
+        project_endpoint,
+        workflow_voice_name if workflow_enabled and workflow_voice_name else
         os.environ["FOUNDRY_VOICE_AGENT_NAME"],
+        workflow_voice_version if workflow_enabled and workflow_voice_version else
         os.environ["FOUNDRY_VOICE_AGENT_VERSION"],
         credential,
     )
+    telemetry = create_gateway_telemetry(os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING"))
+    semantic_resources = AsyncExitStack()
+    workflow_backend = CallContextBackend(mcp, telemetry=telemetry) if workflow_enabled else None
+
+    async def startup() -> None:
+        app.state.semantic_interpreter = None
+        app.state.order_matcher = None
+        if semantic_name is not None and semantic_version is not None:
+            project = await semantic_resources.enter_async_context(
+                AIProjectClient(endpoint=project_endpoint, credential=credential)
+            )
+            app.state.semantic_interpreter = await semantic_resources.enter_async_context(
+                project_interpreter(
+                    project,
+                    agent_name=semantic_name,
+                    agent_version=semantic_version,
+                    telemetry=telemetry,
+                )
+            )
+            if matcher_name is not None and matcher_version is not None:
+                app.state.order_matcher = await semantic_resources.enter_async_context(
+                    project_order_matcher(
+                        project,
+                        agent_name=matcher_name,
+                        agent_version=matcher_version,
+                        telemetry=telemetry,
+                    )
+                )
 
     async def shutdown() -> None:
         try:
-            await acs.close()
+            app.state.semantic_interpreter = None
+            app.state.order_matcher = None
+            await semantic_resources.aclose()
         finally:
-            await credential.close()
+            try:
+                await acs.close()
+            finally:
+                try:
+                    await credential.close()
+                finally:
+                    await asyncio.to_thread(telemetry.shutdown)
 
-    return create_app(
+    def workflow_factory(call: Call, send: GuardedSend, playback: Playback) -> WorkflowRuntime:
+        interpreter = app.state.semantic_interpreter
+        matcher = app.state.order_matcher
+        if (
+            workflow_backend is None
+            or interpreter is None
+            or matcher is None
+            or transfer_number is None
+        ):
+            raise RuntimeError("workflow dependencies are unavailable")
+        return create_workflow_runtime(
+            call, interpreter, matcher, workflow_backend, acs, transfer_number, send, playback
+        )
+
+    app = create_app(
         settings,
         eventgrid_auth,
         acs_auth,
         acs,
-        LiveMediaRelay(connector, lambda: ConnectivityDelegation(mcp)),
+        LiveMediaRelay(
+            connector,
+            lambda: ConnectivityDelegation(mcp),
+            workflow_observer_factory=workflow_factory if workflow_enabled else None,
+        ),
         caller_lookup=mcp,
+        startup=startup,
         shutdown=shutdown,
+        telemetry=telemetry,
     )
+    return app
 
 
 def main() -> None:

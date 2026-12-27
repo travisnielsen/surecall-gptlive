@@ -87,6 +87,59 @@ variable "gpt_live_model_capacity" {
   default     = 6
 }
 
+variable "enable_gateway_workflow" {
+  description = "Enable the experimental call workflow after separate compatibility and telephony validation."
+  type        = bool
+  default     = false
+}
+
+variable "gateway_workflow_validation_acknowledged" {
+  description = "Operator confirms that the separately approved workflow compatibility gates have passed."
+  type        = bool
+  default     = false
+}
+
+variable "gateway_transfer_number" {
+  description = "Explicit demo transfer destination in E.164 format; required for the workflow."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.gateway_transfer_number == null ? true : can(regex("^\\+[1-9][0-9]{6,14}$", var.gateway_transfer_number))
+    error_message = "gateway_transfer_number must be an E.164 phone number."
+  }
+}
+
+variable "semantic_model_deployment_name" {
+  description = "Deployment name for the semantic interpretation model."
+  type        = string
+  default     = "surecall-semantic"
+}
+
+variable "semantic_model_name" {
+  description = "Text model name verified for semantic interpretation in the target region."
+  type        = string
+  default     = null
+}
+
+variable "semantic_model_version" {
+  description = "Verified text model version for the target region."
+  type        = string
+  default     = null
+}
+
+variable "semantic_model_sku" {
+  description = "Verified SKU for the semantic interpretation model."
+  type        = string
+  default     = null
+}
+
+variable "semantic_model_capacity" {
+  description = "Approved capacity for the semantic interpretation model."
+  type        = number
+  default     = null
+}
+
 variable "backend_image_digest" {
   description = "Digest of the backend image built in the Terraform-managed registry."
   type        = string

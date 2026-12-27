@@ -17,6 +17,14 @@ gpt_live_model_version  = "2026-12-18"
 gpt_live_model_sku      = "GlobalStandard"
 # For this GlobalStandard deployment, one capacity unit is 1,000 TPM.
 gpt_live_model_capacity = 6
+
+# The semantic observer and order matcher share this text-model deployment.
+# Verify availability and capacity for the target region and subscription.
+semantic_model_name     = "gpt-5-mini"
+semantic_model_version  = "2025-08-07"
+semantic_model_sku      = "GlobalStandard"
+semantic_model_capacity = 5
+
 # For Teams Phone, provide both tenant IDs as described in the deployment guide.
 # enable_teams_phone_identity              = true
 # teams_phone_teams_tenant_id               = "<teams-tenant-id>"

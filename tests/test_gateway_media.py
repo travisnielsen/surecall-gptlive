@@ -3,21 +3,44 @@ import base64
 import json
 import unittest
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
+import httpx
 from websockets.exceptions import InvalidURI
 
+from surecall_backend.api.app import create_app
+from surecall_backend.backend.table_store import TableStore
+from surecall_gateway.call_context import CallContext, CallContextBackend, OpenOrder
+from surecall_gateway.call_control import CallControlState
 from surecall_gateway.calls import Call
+from surecall_gateway.mcp_client import McpConnectivityClient
 from surecall_gateway.media import (
     FoundryLiveConnector,
+    LiveEventSender,
     LiveMediaRelay,
     Playback,
+    PlaybackInterrupted,
     _acs_audio,
     _append_caller_context,
     _check_metadata,
 )
+from surecall_gateway.order_matcher import OrderMatch, OrderMatcher
+from surecall_gateway.semantic import ObservationResult, SemanticObservation
+from surecall_gateway.spoken_evidence import (
+    HANDOFF_QUESTION,
+    SAFETY_QUESTION,
+    TEXT_UPDATES_QUESTION,
+    TRANSFER_ANNOUNCEMENT,
+    issue_review_prompt,
+)
+from surecall_gateway.workflow_actions import create_workflow_runtime
+from tests.test_gateway_call_context import Credential
+from tests.test_gateway_semantic import observation
+from tests.test_hosted_backend import FakeAuthorizer, FakeTable
 
 
 class FakeWebSocket:
@@ -68,6 +91,42 @@ class RecordingConnector:
 
 
 class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_multiple_observer_factories(self):
+        with self.assertRaises(ValueError):
+            LiveMediaRelay(
+                FakeConnector(FakeLive()),
+                transcript_observer_factory=lambda _: None,
+                workflow_observer_factory=lambda _call, _send, _playback: None,
+            )
+
+    async def test_guarded_sender_rechecks_after_waiting_for_send_lock(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        sent = []
+
+        class BlockingLive:
+            async def send(self, raw):
+                event = json.loads(raw)
+                if event["type"] == "first":
+                    started.set()
+                    await release.wait()
+                sent.append(event)
+
+            async def recv(self):
+                raise AssertionError("not used")
+
+        sender = LiveEventSender(BlockingLive())
+        first = asyncio.create_task(sender.send({"type": "first"}))
+        await started.wait()
+        allowed = [True]
+        second = asyncio.create_task(sender.send_if({"type": "stale"}, lambda: allowed[0]))
+        await asyncio.sleep(0)
+        allowed[0] = False
+        release.set()
+        await first
+        self.assertFalse(await second)
+        self.assertEqual(sent, [{"type": "first"}])
+
     async def prepare_call(self, websocket, name=None):
         await websocket.incoming.put(
             json.dumps(
@@ -170,6 +229,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
                 "delta": "wait",
                 "start_ms": 10,
                 "end_ms": 20,
+                "boundary_trusted": True,
             }
         )
         for _ in range(10):
@@ -180,6 +240,406 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             self.fail("Interruption did not stop queued playback")
         call.closed.set()
         await asyncio.wait_for(task, timeout=1)
+
+    async def test_transcript_observation_is_independent_of_delegation_and_closes(self):
+        class Observer:
+            def __init__(self):
+                self.events = asyncio.Queue()
+                self.output_events = asyncio.Queue()
+                self.closed = False
+
+            def feed(self, event):
+                self.events.put_nowait(event)
+
+            def feed_output(self, event):
+                self.output_events.put_nowait(event)
+
+            async def run(self):
+                await asyncio.Event().wait()
+
+            async def close(self):
+                self.closed = True
+
+        ws = FakeWebSocket()
+        live = FakeLive()
+        observer = Observer()
+        call = await self.prepare_call(ws)
+        relay = LiveMediaRelay(FakeConnector(live), transcript_observer_factory=lambda _: observer)
+        await live.incoming.put(
+            {"type": "session.started", "session": {"delegation": {"type": "client"}}}
+        )
+        task = asyncio.create_task(relay(ws, call))
+        try:
+            await asyncio.wait_for(live.outgoing.get(), 1)
+            event = {
+                "type": "session.input_transcript.delta",
+                "delta": "Smoke",
+                "start_ms": 10,
+                "end_ms": 20,
+                "boundary_trusted": True,
+            }
+            await live.incoming.put(event)
+            self.assertEqual(await asyncio.wait_for(observer.events.get(), 1), event)
+            for output in (
+                {"type": "session.thinking.appended", "client_event_id": "id", "end_ms": 1},
+                {
+                    "type": "session.output_transcript.delta",
+                    "delta": "Question?",
+                    "start_ms": 2,
+                    "end_ms": 3,
+                },
+            ):
+                await live.incoming.put(output)
+                self.assertEqual(await asyncio.wait_for(observer.output_events.get(), 1), output)
+            self.assertFalse(task.done())
+        finally:
+            call.closed.set()
+            await asyncio.wait_for(task, 1)
+        self.assertTrue(observer.closed)
+
+    async def test_composed_workflow_handoff_with_client_delegation_and_inferred_turn(self):
+        class Interpreter:
+            async def interpret(self, source):
+                return ObservationResult(
+                    source,
+                    SemanticObservation.model_validate(
+                        observation(intent=None, issue_description=None, close_decision="continue")
+                    ),
+                )
+
+        ws = FakeWebSocket()
+        live = FakeLive()
+        call = await self.prepare_call(ws)
+        call.connection_id = "provider-call"
+        call.control = CallControlState(call)
+        transferred = asyncio.Event()
+
+        async def submit(connection, target, operation):
+            await call.control.transfer_event(connection, operation, accepted=True)
+            transferred.set()
+
+        provider = SimpleNamespace(
+            hang_up=AsyncMock(), submit_transfer=AsyncMock(side_effect=submit)
+        )
+        runtime = None
+
+        def factory(active_call, send, playback):
+            nonlocal runtime
+            runtime = create_workflow_runtime(
+                active_call,
+                Interpreter(),
+                object(),
+                object(),
+                provider,
+                "+12045550100",
+                send,
+                playback,
+            )
+            return runtime
+
+        async def directive():
+            async with asyncio.timeout(3):
+                while True:
+                    event = await live.outgoing.get()
+                    if event["type"] == "session.thinking.append":
+                        return event
+
+        async def generated(event, text, start):
+            await live.incoming.put(
+                {
+                    "type": "session.thinking.appended",
+                    "client_event_id": event["event_id"],
+                    "end_ms": start,
+                }
+            )
+            await live.incoming.put(
+                {
+                    "type": "session.output_transcript.delta",
+                    "delta": text,
+                    "start_ms": start + 10,
+                    "end_ms": start + 20,
+                }
+            )
+
+        await live.incoming.put(
+            {"type": "session.started", "session": {"delegation": {"type": "client"}}}
+        )
+        relay = LiveMediaRelay(
+            FakeConnector(live),
+            delegation_factory=lambda: self.fail("workflow must not use connectivity delegation"),
+            workflow_observer_factory=factory,
+        )
+        task = asyncio.create_task(relay(ws, call))
+        try:
+            offer = await directive()
+            self.assertIn(HANDOFF_QUESTION, offer["content"])
+            await live.incoming.put(
+                {
+                    "type": "session.delegation.created",
+                    "offset_ms": 1000,
+                    "delegation": {"id": "workflow-request", "target": "client"},
+                }
+            )
+            delegation = await directive()
+            self.assertEqual(delegation["delegation_id"], "workflow-request")
+            self.assertIn("handoff", delegation["content"])
+            self.assertNotIn("backend connection", delegation["content"])
+            await generated(offer, HANDOFF_QUESTION, 1000)
+            async with asyncio.timeout(2):
+                while (
+                    runtime is None or runtime.workflow.snapshot.handoff_question_sequence is None
+                ):
+                    await asyncio.sleep(0)
+            await live.incoming.put(
+                {
+                    "type": "session.input_transcript.delta",
+                    "delta": "Yes please",
+                    "start_ms": 1300,
+                    "end_ms": 1310,
+                }
+            )
+            announcement = await directive()
+            self.assertIn(TRANSFER_ANNOUNCEMENT, announcement["content"])
+            self.assertFalse(transferred.is_set())
+            await generated(announcement, TRANSFER_ANNOUNCEMENT, 2000)
+            await live.incoming.put(
+                {
+                    "type": "session.output_audio.delta",
+                    "delta": base64.b64encode(bytes(960)).decode(),
+                    "start_ms": 2010,
+                    "end_ms": 2020,
+                }
+            )
+            await asyncio.wait_for(transferred.wait(), 2)
+            provider.submit_transfer.assert_awaited_once()
+            provider.hang_up.assert_not_awaited()
+        finally:
+            call.closed.set()
+            await asyncio.wait_for(task, 2)
+
+    async def test_composed_workflow_verifies_address_before_relaying_status(self):
+        class Interpreter:
+            async def interpret(self, source):
+                return ObservationResult(
+                    source,
+                    SemanticObservation.model_validate(
+                        observation(
+                            intent="status",
+                            issue_description=None,
+                            street_number=[
+                                {"state": "provided", "value": "100", "evidence": "100"}
+                            ],
+                            city=[{"state": "provided", "value": "Chicago", "evidence": "Chicago"}],
+                        )
+                    ),
+                )
+
+        ws = FakeWebSocket()
+        live = FakeLive()
+        call = await self.prepare_call(ws)
+        call.greeting_outcome = "matched"
+        call.trusted_caller_phone = "+12045550100"
+        call.connection_id = "provider-call"
+        call.control = CallControlState(call)
+        expiry = datetime.now(UTC) + timedelta(minutes=10)
+        context = CallContext(str(uuid4()), expiry, 1)
+        backend = AsyncMock(spec=CallContextBackend)
+        backend.open.return_value = context
+        backend.verify_address.return_value = (
+            True,
+            CallContext(context.context_id, expiry, 2),
+        )
+        backend.open_orders.return_value = (OpenOrder("OP-1", "Broken light", "OPEN"),)
+        provider = SimpleNamespace(hang_up=AsyncMock(), submit_transfer=AsyncMock())
+        relay = LiveMediaRelay(
+            FakeConnector(live),
+            workflow_observer_factory=lambda active_call, send, playback: create_workflow_runtime(
+                active_call,
+                Interpreter(),
+                object(),
+                backend,
+                provider,
+                "+12045550100",
+                send,
+                playback,
+            ),
+        )
+        await live.incoming.put(
+            {"type": "session.started", "session": {"delegation": {"type": "client"}}}
+        )
+        task = asyncio.create_task(relay(ws, call))
+        try:
+            async with asyncio.timeout(3):
+                while True:
+                    initial = await live.outgoing.get()
+                    if initial["type"] == "session.thinking.append":
+                        break
+            backend.open_orders.assert_not_awaited()
+            await live.incoming.put(
+                {
+                    "type": "session.input_transcript.delta",
+                    "delta": "Status for 100 Chicago",
+                    "start_ms": 100,
+                    "end_ms": 110,
+                    "boundary_trusted": True,
+                }
+            )
+            async with asyncio.timeout(3):
+                while True:
+                    event = await live.outgoing.get()
+                    if "OP-1" in event.get("content", ""):
+                        break
+            backend.verify_address.assert_awaited_once()
+            backend.open_orders.assert_awaited_once()
+            self.assertIn('"status": "OPEN"', event["content"])
+        finally:
+            call.closed.set()
+            await asyncio.wait_for(task, 2)
+        backend.close.assert_awaited_once()
+
+    async def test_composed_relay_creates_issue_with_inferred_turns(self):
+        responses = {
+            "100 Chicago broken light": observation(
+                intent="new_issue",
+                issue_description="Broken light",
+                street_number=[{"state": "provided", "value": "100", "evidence": "100"}],
+                city=[{"state": "provided", "value": "Chicago", "evidence": "Chicago"}],
+            ),
+            "Nobody is hurt": observation(
+                intent=None,
+                issue_description=None,
+                safety="no_danger",
+                safety_evidence="Nobody is hurt",
+            ),
+            "No changes": observation(
+                intent=None, issue_description=None, review_decision="approve"
+            ),
+            "No texts": observation(intent=None, issue_description=None, sms_decision="decline"),
+        }
+
+        class Interpreter:
+            async def interpret(self, source):
+                return ObservationResult(
+                    source, SemanticObservation.model_validate(responses[source.utterance])
+                )
+
+        store = TableStore(FakeTable())
+        store.create_caller(
+            "12045550100",
+            "TEST-1",
+            "Demo Caller",
+            streetNumber="100",
+            streetName="Wacker Drive",
+            municipality="Chicago",
+        )
+        backend_app = create_app(store, authorizer=FakeAuthorizer())
+        client = McpConnectivityClient(
+            "https://backend.example/mcp",
+            "api://backend/.default",
+            Credential(),
+            transport=httpx.ASGITransport(app=backend_app),
+        )
+        ws = FakeWebSocket()
+        live = FakeLive()
+        call = await self.prepare_call(ws)
+        call.greeting_outcome = "matched"
+        call.trusted_caller_phone = "+12045550100"
+        call.connection_id = "provider-call"
+        call.control = CallControlState(call)
+        provider = SimpleNamespace(hang_up=AsyncMock(), submit_transfer=AsyncMock())
+        matcher = AsyncMock(spec=OrderMatcher)
+        matcher.match.return_value = OrderMatch(outcome="no_match", matched_order_ids=[])
+        runtime = None
+
+        def factory(active_call, send, playback):
+            nonlocal runtime
+            runtime = create_workflow_runtime(
+                active_call,
+                Interpreter(),
+                matcher,
+                CallContextBackend(client),
+                provider,
+                "+12045550100",
+                send,
+                playback,
+            )
+            return runtime
+
+        async def directive():
+            async with asyncio.timeout(4):
+                while True:
+                    event = await live.outgoing.get()
+                    if event["type"] == "session.thinking.append":
+                        return event
+
+        async def caller(text, start):
+            await live.incoming.put(
+                {
+                    "type": "session.input_transcript.delta",
+                    "delta": text,
+                    "start_ms": start,
+                    "end_ms": start + 10,
+                }
+            )
+
+        async def answer_prompt(event, text, start):
+            await live.incoming.put(
+                {
+                    "type": "session.thinking.appended",
+                    "client_event_id": event["event_id"],
+                    "end_ms": start,
+                }
+            )
+            await live.incoming.put(
+                {
+                    "type": "session.output_transcript.delta",
+                    "delta": text,
+                    "start_ms": start + 100,
+                    "end_ms": start + 200,
+                }
+            )
+
+        await live.incoming.put(
+            {"type": "session.started", "session": {"delegation": {"type": "client"}}}
+        )
+        relay = LiveMediaRelay(FakeConnector(live), workflow_observer_factory=factory)
+        task = asyncio.create_task(relay(ws, call))
+        try:
+            await directive()
+            await caller("100 Chicago broken light", 100)
+            safety = await directive()
+            self.assertIn(SAFETY_QUESTION, safety["content"])
+            await answer_prompt(safety, SAFETY_QUESTION, 1000)
+            async with asyncio.timeout(2):
+                while (
+                    runtime is None
+                    or runtime.workflow.snapshot.intake.safety_question_sequence is None
+                ):
+                    await asyncio.sleep(0)
+            self.assertEqual(store.list_orders(), [])
+            await caller("Nobody is hurt", 1300)
+            review = await directive()
+            self.assertIn("Broken light", review["content"])
+            await answer_prompt(review, issue_review_prompt("Broken light"), 2000)
+            async with asyncio.timeout(2):
+                while runtime.workflow.snapshot.intake.review_sequence is None:
+                    await asyncio.sleep(0)
+            self.assertEqual(store.list_orders(), [])
+            await caller("No changes", 2300)
+            offer = await directive()
+            self.assertIn(TEXT_UPDATES_QUESTION, offer["content"])
+            await answer_prompt(offer, TEXT_UPDATES_QUESTION, 3000)
+            async with asyncio.timeout(2):
+                while runtime.workflow.snapshot.intake.text_offer_sequence is None:
+                    await asyncio.sleep(0)
+            self.assertEqual(store.list_orders(), [])
+            await caller("No texts", 3300)
+            confirmation = await directive()
+            self.assertIn("work order was created", confirmation["content"])
+            self.assertEqual(len(store.list_orders()), 1)
+        finally:
+            call.closed.set()
+            await asyncio.wait_for(task, 3)
 
     async def test_playback_rejects_bad_timeline_and_overflow(self):
         playback = Playback(FakeWebSocket())
@@ -204,6 +664,44 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             sent_second = await asyncio.wait_for(websocket.outgoing.get(), timeout=1)
             self.assertEqual(base64.b64decode(sent_first["AudioData"]["Data"]), first)
             self.assertEqual(base64.b64decode(sent_second["AudioData"]["Data"]), second)
+        finally:
+            player.cancel()
+            await asyncio.gather(player, return_exceptions=True)
+
+    async def test_wait_through_waits_for_timed_audio_to_be_sent(self):
+        websocket = FakeWebSocket()
+        playback = Playback(websocket)
+        player = asyncio.create_task(playback.run())
+        waiter = asyncio.create_task(playback.wait_through(40, generation=playback.generation))
+        try:
+            playback.append(bytes(1920), 0, 40)
+            await asyncio.wait_for(websocket.outgoing.get(), 1)
+            self.assertFalse(waiter.done())
+            await asyncio.wait_for(websocket.outgoing.get(), 1)
+            self.assertFalse(waiter.done())
+            await asyncio.wait_for(waiter, 1)
+        finally:
+            waiter.cancel()
+            player.cancel()
+            await asyncio.gather(waiter, player, return_exceptions=True)
+
+    async def test_wait_through_fails_on_interruption_even_before_audio_arrives(self):
+        playback = Playback(FakeWebSocket())
+        waiter = asyncio.create_task(playback.wait_through(100, generation=playback.generation))
+        await asyncio.sleep(0)
+        await playback.interrupt()
+        with self.assertRaises(PlaybackInterrupted):
+            await asyncio.wait_for(waiter, 1)
+
+    async def test_wait_through_does_not_infer_completion_from_untimed_audio(self):
+        playback = Playback(FakeWebSocket())
+        player = asyncio.create_task(playback.run())
+        try:
+            playback.append(bytes(960), None, None)
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(
+                    playback.wait_through(20, generation=playback.generation), 0.05
+                )
         finally:
             player.cancel()
             await asyncio.gather(player, return_exceptions=True)

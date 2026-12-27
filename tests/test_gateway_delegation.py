@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from types import SimpleNamespace
 
 import httpx
 from azure.core.credentials import AccessToken
@@ -7,13 +8,15 @@ from mcp.server.fastmcp import FastMCP
 
 from surecall_backend.api.app import create_app
 from surecall_backend.backend.table_store import TableStore
-from surecall_gateway.delegation import ConnectivityDelegation
+from surecall_gateway.delegation import ConnectivityDelegation, WorkflowDelegation
 from surecall_gateway.mcp_client import (
     CallerLookupOutcome,
     CallerLookupResult,
     ConnectivityOutcome,
     McpConnectivityClient,
 )
+from surecall_gateway.observation_state import ObservationDisposition
+from surecall_gateway.workflow import WorkflowPhase
 from tests.test_hosted_backend import FakeAuthorizer, FakeTable
 
 
@@ -47,6 +50,7 @@ def transcript(text, start=0, end=500):
         "delta": text,
         "start_ms": start,
         "end_ms": end,
+        "boundary_trusted": True,
     }
 
 
@@ -59,6 +63,39 @@ def delegation(identifier, offset=1000):
 
 
 class DelegationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_workflow_delegation_rechecks_state_and_deduplicates(self):
+        def snapshot(phase):
+            return SimpleNamespace(
+                phase=phase, off_topic_streak=0, disposition=ObservationDisposition.CONTINUE
+            )
+
+        workflow = SimpleNamespace(snapshot=snapshot(WorkflowPhase.RESOLVE_INTENT))
+        sent = []
+        attempts = 0
+
+        async def guarded_send(event, allowed):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                workflow.snapshot = snapshot(WorkflowPhase.STATUS)
+            if not allowed():
+                return False
+            sent.append(event)
+            return True
+
+        handler = WorkflowDelegation(workflow, guarded_send)
+        event = delegation("one")
+        await handler.created(event, None)
+        await handler.created(event, None)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["delegation_id"], "one")
+        self.assertIn("status", sent[0]["content"])
+        self.assertNotIn("resolve_intent", sent[0]["content"])
+        with self.assertRaises(ValueError):
+            await handler.created(delegation("bad", offset=-1), None)
+        await handler.close()
+
     async def test_local_unauthenticated_mcp(self):
         store = TableStore(FakeTable())
         store.create_caller("12045550100", "TEST-1", "Demo Caller")
@@ -77,15 +114,11 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 CallerLookupResult(CallerLookupOutcome.MATCHED, "Demo Caller"),
             )
             self.assertEqual(
-                (
-                    await client.lookup_caller_greeting("+12045550199")
-                ).outcome,
+                (await client.lookup_caller_greeting("+12045550199")).outcome,
                 CallerLookupOutcome.NOT_FOUND,
             )
             self.assertEqual(
-                (
-                    await client.lookup_caller_greeting("12045550100")
-                ).outcome,
+                (await client.lookup_caller_greeting("12045550100")).outcome,
                 CallerLookupOutcome.INVALID,
             )
 
@@ -113,9 +146,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(await client.check(), ConnectivityOutcome.CONFIRMED)
             self.assertEqual(
-                (
-                    await client.lookup_caller_greeting("+12045550100")
-                ).outcome,
+                (await client.lookup_caller_greeting("+12045550100")).outcome,
                 CallerLookupOutcome.DENIED,
             )
             gateway = McpConnectivityClient(
@@ -147,9 +178,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(disconnected),
         )
         self.assertEqual(
-            (
-                await unavailable.lookup_caller_greeting("+12045550100")
-            ).outcome,
+            (await unavailable.lookup_caller_greeting("+12045550100")).outcome,
             CallerLookupOutcome.UNAVAILABLE,
         )
 
@@ -173,9 +202,7 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=app),
             )
             self.assertEqual(
-                (
-                    await client.lookup_caller_greeting("+12045550100")
-                ).outcome,
+                (await client.lookup_caller_greeting("+12045550100")).outcome,
                 CallerLookupOutcome.INVALID,
             )
 

@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from azure.core import MatchConditions
 from azure.core.credentials import AzureNamedKeyCredential
@@ -26,7 +27,8 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from surecall_backend.api.app import app_from_environment, create_app
 from surecall_backend.api.local import main as start_local_mcp
-from surecall_backend.backend.table_store import Conflict, TableStore, Unavailable
+from surecall_backend.backend.address import Address
+from surecall_backend.backend.table_store import Conflict, NotFound, TableStore, Unavailable
 from surecall_backend.diagnostics import configure_logging
 
 
@@ -140,6 +142,8 @@ class FakeAuthorizer:
         return 200
 
     def authorize_gateway(self, header):
+        if header not in {"Bearer operator-token", "Bearer mcp-token", "Bearer gateway-token"}:
+            return 401
         return 200 if header == "Bearer gateway-token" else 403
 
 
@@ -234,9 +238,7 @@ class HostedStoreTests(unittest.TestCase):
         self.assertEqual(
             self.store.lookup_caller_greeting("+12045550199"), {"outcome": "not_found"}
         )
-        self.assertEqual(
-            self.store.lookup_caller_greeting("12045550100"), {"outcome": "invalid"}
-        )
+        self.assertEqual(self.store.lookup_caller_greeting("12045550100"), {"outcome": "invalid"})
         caller = self.table.get_entity("surecall", "caller_12045550100")
         caller["maintenance"] = "update"
         self.table.update_entity(caller, etag=caller.metadata["etag"])
@@ -549,6 +551,1036 @@ class HostedStoreTests(unittest.TestCase):
             )
         update_request = send.call_args.args[1]
         self.assertEqual(update_request.headers["If-Match"], 'W/"test"')
+
+
+class CallContextStoreTests(unittest.TestCase):
+    FIRST_CONNECTION = "acs-test-connection-a"
+    SECOND_CONNECTION = "acs-test-connection-b"
+
+    def setUp(self):
+        self.table = FakeTable()
+        self.store = TableStore(self.table)
+        self.store.create_caller(
+            "12045550100",
+            "TEST-1",
+            "Demo Caller",
+            streetNumber="100",
+            streetName="Wacker Drive",
+            municipality="Chicago",
+        )
+        self.store.create_caller("12045550101", "TEST-2", "Second Caller")
+
+    def prepare_safe_issue(self, connection=None):
+        connection = connection or self.FIRST_CONNECTION
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), connection)
+        context_id = opened["call_context_id"]
+        verified = self.store.verify_call_address(
+            context_id, connection, 1, Address("100", "", "Chicago")
+        )
+        issue = self.store.set_bound_issue(
+            context_id, connection, verified["revision"], "Broken light"
+        )
+        question = self.store.record_bound_question(
+            context_id, connection, issue["revision"], 1, 100
+        )
+        safe = self.store.record_bound_safety_clearance(
+            context_id, connection, question["revision"], 1, 200
+        )
+        return context_id, safe["revision"]
+
+    def prepare_bound_order(self, connection=None):
+        connection = connection or self.FIRST_CONNECTION
+        context_id, revision = self.prepare_safe_issue(connection)
+        snapshot = self.store.snapshot_bound_duplicates(context_id, connection, revision, 1)
+        duplicate = self.store.record_bound_duplicate_result(
+            context_id, connection, snapshot["revision"], 1, snapshot["snapshot"], "clear"
+        )
+        review = self.store.record_bound_review(
+            context_id, connection, duplicate["revision"], 1, 300, 400
+        )
+        choice = self.store.record_bound_text_choice(
+            context_id, connection, review["revision"], 1, 500, 600, False
+        )
+        return context_id, choice["revision"]
+
+    def test_bound_order_requires_current_gates_and_persists_declined_text_choice(self):
+        connection = self.FIRST_CONNECTION
+        context_id, revision = self.prepare_safe_issue()
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, connection, revision, 1)
+        snapshot = self.store.snapshot_bound_duplicates(context_id, connection, revision, 1)
+        self.assertEqual(snapshot["orders"], [])
+        duplicate = self.store.record_bound_duplicate_result(
+            context_id, connection, snapshot["revision"], 1, snapshot["snapshot"], "clear"
+        )
+        with self.assertRaises(Conflict):
+            self.store.record_bound_review(
+                context_id, connection, duplicate["revision"], 1, 200, 400
+            )
+        review = self.store.record_bound_review(
+            context_id, connection, duplicate["revision"], 1, 300, 400
+        )
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, connection, review["revision"], 1)
+        with self.assertRaises(Conflict):
+            self.store.record_bound_text_choice(
+                context_id, connection, review["revision"], 1, 399, 600, False
+            )
+        choice = self.store.record_bound_text_choice(
+            context_id, connection, review["revision"], 1, 500, 600, False
+        )
+        created = self.store.create_bound_order(context_id, connection, choice["revision"], 1)
+        self.assertEqual(created["outcome"], "confirmed")
+        order = self.table.get_entity("surecall", f"order_{created['woId']}")
+        self.assertIs(order["textUpdates"], False)
+        self.assertEqual(
+            self.store.create_bound_order(context_id, connection, choice["revision"], 1), created
+        )
+        self.store.latch_call_hazard(context_id, connection)
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, connection, choice["revision"], 1)
+
+    def test_duplicate_uncertainty_or_order_change_blocks_create(self):
+        context_id, revision = self.prepare_safe_issue()
+        connection = self.FIRST_CONNECTION
+        snapshot = self.store.snapshot_bound_duplicates(context_id, connection, revision, 1)
+        uncertain = self.store.record_bound_duplicate_result(
+            context_id, connection, snapshot["revision"], 1, snapshot["snapshot"], "unknown"
+        )
+        with self.assertRaises(Conflict):
+            self.store.record_bound_review(
+                context_id, connection, uncertain["revision"], 1, 300, 400
+            )
+        snapshot = self.store.snapshot_bound_duplicates(
+            context_id, connection, uncertain["revision"], 1
+        )
+        self.store.create_operator_order("12045550100", "OP-NEW", "Other issue", "OPEN")
+        with self.assertRaises(Conflict):
+            self.store.record_bound_duplicate_result(
+                context_id, connection, snapshot["revision"], 1, snapshot["snapshot"], "clear"
+            )
+
+    def test_concurrent_new_order_invalidates_prior_duplicate_clearance(self):
+        context_id, revision = self.prepare_bound_order()
+        self.store.create_operator_order("12045550100", "OP-NEW", "Other issue", "OPEN")
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+
+    def test_revoked_address_blocks_status_and_order_until_reverified(self):
+        context_id, revision = self.prepare_bound_order()
+        connection = self.FIRST_CONNECTION
+        revoked = self.store.revoke_call_address(context_id, connection, revision)
+        with self.assertRaises(Conflict):
+            self.store.verified_open_orders(context_id, connection, revoked["revision"])
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, connection, revoked["revision"], 1)
+        verified = self.store.verify_call_address(
+            context_id, connection, revoked["revision"], Address("100", "", "Chicago")
+        )
+        self.assertEqual(verified["outcome"], "verified")
+        self.assertEqual(
+            self.store.create_bound_order(context_id, connection, verified["revision"], 1)[
+                "outcome"
+            ],
+            "confirmed",
+        )
+
+    def test_two_calls_cannot_commit_from_same_duplicate_snapshot(self):
+        first_id, first_revision = self.prepare_bound_order(self.FIRST_CONNECTION)
+        second_id, second_revision = self.prepare_bound_order(self.SECOND_CONNECTION)
+        self.store.create_bound_order(first_id, self.FIRST_CONNECTION, first_revision, 1)
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(second_id, self.SECOND_CONNECTION, second_revision, 1)
+
+    def test_hazard_racing_create_prevents_persistence(self):
+        context_id, revision = self.prepare_bound_order()
+        original_transaction = self.store._transaction
+
+        def hazard_before_commit(operations):
+            TableStore(self.table).latch_call_hazard(context_id, self.FIRST_CONNECTION)
+            original_transaction(operations)
+
+        with patch.object(self.store, "_transaction", side_effect=hazard_before_commit):
+            with self.assertRaises(Conflict):
+                self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+        self.assertNotIn(("surecall", f"order_DEMO-{context_id}-1"), self.table.rows)
+
+    def test_reasked_safety_question_invalidates_review_and_text_preference(self):
+        context_id, revision = self.prepare_bound_order()
+        connection = self.FIRST_CONNECTION
+        with self.assertRaises(Conflict):
+            self.store.record_bound_question(context_id, connection, revision, 1, 200)
+        with self.assertRaises(Conflict):
+            self.store.record_bound_question(context_id, connection, revision, 1, 550)
+        with self.assertRaises(Conflict):
+            self.store.record_bound_review(context_id, connection, revision, 1, 550, 650)
+        question = self.store.record_bound_question(context_id, connection, revision, 1, 700)
+        answer = self.store.record_bound_safety_clearance(
+            context_id, connection, question["revision"], 1, 800
+        )
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, connection, answer["revision"], 1)
+        state = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertNotIn("approval_sequence", state)
+        self.assertNotIn("text_updates", state)
+
+    def test_create_rechecks_event_order_at_the_transaction_boundary(self):
+        context_id, revision = self.prepare_bound_order()
+        state = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        state["text_decision_sequence"] = 450
+        self.table.update_entity(state, etag=state.metadata["etag"])
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+
+    def test_uncertain_create_reconciles_without_duplicate_creation(self):
+        context_id, revision = self.prepare_bound_order()
+        submit = self.table.submit_transaction
+        attempted = False
+
+        def commit_then_timeout(operations):
+            nonlocal attempted
+            submit(operations)
+            if not attempted and any(op[0] == "create" for op in operations):
+                attempted = True
+                raise ServiceResponseError("response lost")
+
+        with patch.object(self.table, "submit_transaction", side_effect=commit_then_timeout):
+            with self.assertRaises(Unavailable):
+                self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+        result = self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+        self.assertEqual(result["outcome"], "confirmed")
+        created = [
+            key
+            for partition, key in self.table.rows
+            if partition == "surecall" and key.startswith(f"order_DEMO-{context_id}-")
+        ]
+        self.assertEqual(len(created), 1)
+
+    def test_issue_safety_is_revision_and_question_bound_and_cleared_on_close(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        connection = self.FIRST_CONNECTION
+        issue = self.store.set_bound_issue(context_id, connection, 1, "Broken elevator light")
+        with self.assertRaises(Conflict):
+            self.store.record_bound_safety_clearance(
+                context_id, connection, issue["revision"], 1, 200
+            )
+        question = self.store.record_bound_question(
+            context_id, connection, issue["revision"], 1, 100
+        )
+        for answer in (99, 100):
+            with self.assertRaises(Conflict):
+                self.store.record_bound_safety_clearance(
+                    context_id, connection, question["revision"], 1, answer
+                )
+        with self.assertRaises(Conflict):
+            self.store.record_bound_safety_clearance(
+                context_id, connection, question["revision"], 2, 200
+            )
+        safe = self.store.record_bound_safety_clearance(
+            context_id, connection, question["revision"], 1, 200
+        )
+        with self.assertRaises(Conflict):
+            self.store.record_bound_safety_clearance(
+                context_id, connection, question["revision"], 1, 201
+            )
+        corrected = self.store.set_bound_issue(
+            context_id, connection, safe["revision"], "Broken door"
+        )
+        self.assertEqual(corrected["issue_revision"], 2)
+        state = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertEqual(state["safety"], "unknown")
+        self.assertNotIn("safety_question_sequence", state)
+        self.assertNotIn("safety_answer_sequence", state)
+        with self.assertRaises(Conflict):
+            self.store.record_bound_safety_clearance(
+                context_id, connection, corrected["revision"], 1, 300
+            )
+        self.store.close_call_context(context_id, connection)
+        closed = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertNotIn("issue_description", closed)
+
+    def test_hazard_and_stale_question_block_bound_safety_updates(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        connection = self.FIRST_CONNECTION
+        issue = self.store.set_bound_issue(context_id, connection, 1, "Broken light")
+        question = self.store.record_bound_question(
+            context_id, connection, issue["revision"], 1, 100
+        )
+        with self.assertRaises(Conflict):
+            self.store.record_bound_question(context_id, connection, question["revision"], 1, 100)
+        hazard_revision = self.store.latch_call_hazard(context_id, connection)
+        with self.assertRaises(Conflict):
+            self.store.record_bound_safety_clearance(
+                context_id, connection, hazard_revision, 1, 200
+            )
+        with self.assertRaises(Conflict):
+            self.store.set_bound_issue(context_id, connection, hazard_revision, "New description")
+
+    def test_hazard_racing_safety_clearance_wins_the_conditional_write(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        connection = self.FIRST_CONNECTION
+        issue = self.store.set_bound_issue(context_id, connection, 1, "Broken light")
+        question = self.store.record_bound_question(
+            context_id, connection, issue["revision"], 1, 100
+        )
+        update = self.table.update_entity
+
+        def hazard_first(entity, **kwargs):
+            if entity.get("safety") == "safe":
+                self.store.latch_call_hazard(context_id, connection)
+            return update(entity, **kwargs)
+
+        with patch.object(self.table, "update_entity", side_effect=hazard_first):
+            with self.assertRaises(Conflict):
+                self.store.record_bound_safety_clearance(
+                    context_id, connection, question["revision"], 1, 200
+                )
+        state = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertTrue(state["hazard"])
+        self.assertNotEqual(state["safety"], "safe")
+
+    def test_contexts_are_isolated_and_gateway_retries_are_idempotent(self):
+        first_key, second_key = str(uuid4()), str(uuid4())
+        first = self.store.open_call_context("+12045550100", first_key, self.FIRST_CONNECTION)
+        first_retry = self.store.open_call_context("+12045550100", first_key, self.FIRST_CONNECTION)
+        second = self.store.open_call_context("+12045550101", second_key, self.SECOND_CONNECTION)
+
+        self.assertEqual(first_retry, first)
+        self.assertNotEqual(first["call_context_id"], second["call_context_id"])
+        self.assertNotIn("caller_phone", first)
+        self.assertEqual(
+            self.store.validate_call_context(first["call_context_id"], self.FIRST_CONNECTION),
+            {"revision": 1, "issue_revision": 0, "safety_revision": 0},
+        )
+        self.assertEqual(
+            self.store.validate_call_context(second["call_context_id"], self.SECOND_CONNECTION),
+            {"revision": 1, "issue_revision": 0, "safety_revision": 0},
+        )
+        with self.assertRaises(Conflict):
+            self.store.validate_call_context(first["call_context_id"], self.SECOND_CONNECTION)
+        with self.assertRaises(Conflict):
+            self.store.open_call_context("+12045550100", first_key, self.SECOND_CONNECTION)
+        with self.assertRaises(Conflict):
+            self.store.open_call_context("+12045550101", first_key, self.FIRST_CONNECTION)
+
+        context = self.table.get_entity(
+            "surecall", self.store._call_context_key(first["call_context_id"])
+        )
+        idempotency = self.table.get_entity("surecall", self.store._call_idempotency_key(first_key))
+        self.assertNotIn(self.FIRST_CONNECTION, str(context))
+        self.assertNotIn(self.FIRST_CONNECTION, str(idempotency))
+        self.assertNotIn("caller_phone", idempotency)
+        self.assertEqual(len(context["provider_connection_binding"]), 64)
+
+    def test_ambiguous_missing_and_invalid_caller_records_do_not_open_contexts(self):
+        with self.assertRaises(ValueError):
+            self.store.open_call_context("12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        with self.assertRaises(ValueError):
+            self.store.open_call_context("+12045550100", str(uuid4()), "bad\nconnection")
+        with self.assertRaises(NotFound):
+            self.store.open_call_context("+12045550199", str(uuid4()), self.FIRST_CONNECTION)
+
+        self.table.create_entity(
+            {
+                "PartitionKey": "surecall",
+                "RowKey": "caller_duplicate",
+                "callerPhone": "12045550100",
+                "unit": "TEST-OTHER",
+                "caller": "Duplicate",
+            }
+        )
+        with self.assertRaises(Conflict):
+            self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+
+    def test_expiry_close_and_revision_fencing(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        key = self.store._call_context_key(context_id)
+        entity = self.table.get_entity("surecall", key)
+        entity["expires"] = "2000-01-01T00:00:00+00:00"
+        self.table.update_entity(entity, etag=entity.metadata["etag"])
+        with self.assertRaises(Conflict):
+            self.store.validate_call_context(context_id, self.FIRST_CONNECTION)
+        with self.assertRaises(Conflict):
+            self.store.close_call_context(context_id, self.SECOND_CONNECTION)
+
+        closed = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
+        self.assertEqual(closed, {"outcome": "closed", "revision": 2})
+        closed_entity = self.table.get_entity("surecall", key)
+        self.assertNotIn("caller_phone", closed_entity)
+        self.assertNotIn("unit", closed_entity)
+        self.assertEqual(self.store.close_call_context(context_id, self.FIRST_CONNECTION), closed)
+        with self.assertRaises(Conflict):
+            self.store.validate_call_context(context_id, self.FIRST_CONNECTION)
+
+    def test_concurrent_close_retry_recognizes_an_etag_winner(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        original_replace = self.store._replace
+
+        def close_competing_request(stale_entity):
+            competing = TableStore(self.table)
+            competing.close_call_context(context_id, self.FIRST_CONNECTION)
+            original_replace(stale_entity)
+
+        with patch.object(self.store, "_replace", side_effect=close_competing_request):
+            result = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
+        self.assertEqual(result, {"outcome": "closed", "revision": 2})
+        self.assertEqual(self.store.close_call_context(context_id, self.FIRST_CONNECTION), result)
+
+    def test_close_retries_when_concurrent_address_verification_wins(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        original_replace = self.store._replace
+        changed = False
+
+        def verify_before_close(stale_entity):
+            nonlocal changed
+            if not changed:
+                changed = True
+                TableStore(self.table).verify_call_address(
+                    context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
+                )
+            original_replace(stale_entity)
+
+        with patch.object(self.store, "_replace", side_effect=verify_before_close):
+            result = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
+        self.assertEqual(result, {"outcome": "closed", "revision": 3})
+        entity = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertNotIn("caller_phone", entity)
+
+    def test_caller_rekey_invalidates_bound_context(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        self.store.update_caller("12045550100", "12045550102", "TEST-3", "Moved Caller")
+        with self.assertRaises((Conflict, NotFound)):
+            self.store.validate_call_context(opened["call_context_id"], self.FIRST_CONNECTION)
+
+    def test_existing_unversioned_customer_is_bound_atomically(self):
+        caller = self.table.get_entity("surecall", "caller_12045550100")
+        caller.pop("record_version")
+        self.table.update_entity(caller, etag=caller.metadata["etag"])
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        current = self.table.get_entity("surecall", "caller_12045550100")
+        context = self.table.get_entity(
+            "surecall", self.store._call_context_key(opened["call_context_id"])
+        )
+        self.assertTrue(current["record_version"])
+        self.assertEqual(context["customer_version"], current["record_version"])
+        self.store.validate_call_context(opened["call_context_id"], self.FIRST_CONNECTION)
+
+    def test_address_verification_is_revision_bound_and_rejects_conflicting_third_field(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        result = self.store.verify_call_address(
+            context_id, self.FIRST_CONNECTION, 1, Address("100", "Wacker Dr", "")
+        )
+        self.assertEqual(result, {"outcome": "verified", "revision": 2})
+        with self.assertRaises(Conflict):
+            self.store.verify_call_address(
+                context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
+            )
+        with self.assertRaises(Conflict):
+            self.store.verify_call_address(
+                context_id, self.SECOND_CONNECTION, 2, Address("100", "", "Chicago")
+            )
+        result = self.store.verify_call_address(
+            context_id, self.FIRST_CONNECTION, 2, Address("100", "Wacker Dr", "Boston")
+        )
+        self.assertEqual(result, {"outcome": "not_verified", "revision": 3})
+        context = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertFalse(context["address_verified"])
+        self.assertNotIn("address_customer_version", context)
+
+    def test_customer_change_invalidates_call_even_when_address_is_restored(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        self.store.verify_call_address(
+            context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
+        )
+        self.store.update_caller(
+            "12045550100",
+            "12045550100",
+            "TEST-1",
+            "Demo Caller",
+            streetNumber="100",
+            streetName="Wacker Drive",
+            municipality="Chicago",
+        )
+        with self.assertRaises(Conflict):
+            self.store.validate_call_context(context_id, self.FIRST_CONNECTION)
+
+    def test_concurrent_customer_change_prevents_address_verification_commit(self):
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        original_transaction = self.store._transaction
+
+        def change_customer_before_commit(operations):
+            competing = TableStore(self.table)
+            competing.update_caller(
+                "12045550100",
+                "12045550100",
+                "TEST-1",
+                "Demo Caller",
+                streetNumber="101",
+                streetName="Wacker Drive",
+                municipality="Chicago",
+            )
+            original_transaction(operations)
+
+        with patch.object(self.store, "_transaction", side_effect=change_customer_before_commit):
+            with self.assertRaises(Conflict):
+                self.store.verify_call_address(
+                    context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
+                )
+        context = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertNotIn("address_verified", context)
+
+    def test_two_calls_can_verify_the_same_unchanged_customer(self):
+        first = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        second = self.store.open_call_context("+12045550100", str(uuid4()), self.SECOND_CONNECTION)
+        for context, connection in (
+            (first, self.FIRST_CONNECTION),
+            (second, self.SECOND_CONNECTION),
+        ):
+            result = self.store.verify_call_address(
+                context["call_context_id"], connection, 1, Address("100", "", "Chicago")
+            )
+            self.assertEqual(result["outcome"], "verified")
+
+    def test_status_is_call_bound_address_gated_and_does_not_require_safety_answer(self):
+        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
+        self.store.create_operator_order("12045550100", "OP-2", "Old issue", "CERRADO")
+        self.store.create_operator_order("12045550101", "OP-3", "Other customer", "OPEN")
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        with self.assertRaises(Conflict):
+            self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 1)
+        self.store.verify_call_address(
+            context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
+        )
+        self.assertEqual(
+            self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 2),
+            [{"woId": "OP-1", "description": "Elevator light", "status": "OPEN"}],
+        )
+        with self.assertRaises(Conflict):
+            self.store.verified_open_orders(context_id, self.SECOND_CONNECTION, 2)
+        revision = self.store.latch_call_hazard(context_id, self.FIRST_CONNECTION)
+        self.assertEqual(revision, 3)
+        self.assertEqual(self.store.latch_call_hazard(context_id, self.FIRST_CONNECTION), 3)
+        with self.assertRaises(Conflict):
+            self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 3)
+        with self.assertRaises(Conflict):
+            self.store.verify_call_address(
+                context_id, self.FIRST_CONNECTION, 3, Address("100", "", "Chicago")
+            )
+
+    def test_hazard_racing_status_read_prevents_status_result(self):
+        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        self.store.verify_call_address(
+            context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
+        )
+        original_transaction = self.store._transaction
+
+        def latch_before_commit(operations):
+            competing = TableStore(self.table)
+            competing.latch_call_hazard(context_id, self.FIRST_CONNECTION)
+            original_transaction(operations)
+
+        with patch.object(self.store, "_transaction", side_effect=latch_before_commit):
+            with self.assertRaises(Conflict):
+                self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 2)
+
+    def test_order_change_racing_status_read_prevents_stale_result(self):
+        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
+        opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
+        context_id = opened["call_context_id"]
+        self.store.verify_call_address(
+            context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
+        )
+        original_transaction = self.store._transaction
+
+        def change_before_commit(operations):
+            TableStore(self.table).update_operator_order("OP-1", "Elevator light", "CERRADO")
+            original_transaction(operations)
+
+        with patch.object(self.store, "_transaction", side_effect=change_before_commit):
+            with self.assertRaises(Conflict):
+                self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 2)
+
+    def test_context_and_idempotency_record_share_atomic_create_boundary(self):
+        key = str(uuid4())
+        with patch.object(self.table, "submit_transaction", side_effect=ResourceModifiedError()):
+            with self.assertRaises(Conflict):
+                self.store.open_call_context("+12045550100", key, self.FIRST_CONNECTION)
+        self.assertNotIn(("surecall", self.store._call_idempotency_key(key)), self.table.rows)
+        self.assertFalse(
+            any(
+                row_key.startswith("call_")
+                for partition, row_key in self.table.rows
+                if partition == "surecall"
+            )
+        )
+
+
+class CallContextHttpTests(unittest.TestCase):
+    PROVIDER_CONNECTION = "acs-test-provider-connection"
+
+    def setUp(self):
+        self.table = FakeTable()
+        self.store = TableStore(self.table)
+        self.store.create_caller(
+            "12045550100",
+            "TEST-1",
+            "Demo Caller",
+            streetNumber="100",
+            streetName="Wacker Drive",
+            municipality="Chicago",
+        )
+
+    def test_gateway_intake_endpoints_enforce_ordered_gates_and_binding(self):
+        app = create_app(self.store, authorizer=FakeAuthorizer())
+        gateway_headers = {"authorization": "Bearer gateway-token"}
+        with TestClient(app) as client:
+            opened = client.post(
+                "/api/call-context/open",
+                headers=gateway_headers,
+                json={
+                    "callerPhone": "+12045550100",
+                    "idempotencyKey": str(uuid4()),
+                    "providerConnectionId": self.PROVIDER_CONNECTION,
+                },
+            ).json()
+            body = {
+                "callContextId": opened["callContextId"],
+                "providerConnectionId": self.PROVIDER_CONNECTION,
+                "revision": opened["revision"],
+            }
+
+            def post(path, **fields):
+                response = client.post(
+                    "/api/call-context/" + path,
+                    headers=gateway_headers,
+                    json={**body, **fields},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                if "revision" in result:
+                    body["revision"] = result["revision"]
+                return result
+
+            issue_body = {**body, "description": "Broken elevator light"}
+            self.assertEqual(
+                client.post("/api/call-context/issue", json=issue_body).status_code, 401
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/issue",
+                    headers={"authorization": "Bearer mcp-token"},
+                    json=issue_body,
+                ).status_code,
+                403,
+            )
+            issue = post("issue", description="Broken elevator light")
+            issue_revision = issue["issue_revision"]
+            common = {"issueRevision": issue_revision}
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/safety-clearance",
+                    headers=gateway_headers,
+                    json={**body, **common, "sequence": 20},
+                ).status_code,
+                409,
+            )
+            post("safety-question", **common, sequence=10)
+            post("safety-clearance", **common, sequence=20)
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/duplicate-snapshot",
+                    headers=gateway_headers,
+                    json={**body, **common},
+                ).status_code,
+                409,
+            )
+            post("verify-address", streetNumber="100", city="Chicago")
+            duplicate = post("duplicate-snapshot", **common)
+            self.assertEqual(duplicate["orders"], [])
+            post("duplicate-result", **common, snapshot=duplicate["snapshot"], result="clear")
+            post("review", **common, reviewSequence=30, approvalSequence=40)
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/text-choice",
+                    headers=gateway_headers,
+                    json={
+                        **body, **common, "offerSequence": 50, "decisionSequence": 60,
+                        "accept": "true",
+                    },
+                ).status_code,
+                422,
+            )
+            post(
+                "text-choice", **common, offerSequence=50, decisionSequence=60, accept=False
+            )
+            create_body = {**body, **common}
+            created = post("create-order", **common)
+            self.assertEqual(created["outcome"], "confirmed")
+            retried = client.post(
+                "/api/call-context/create-order", headers=gateway_headers, json=create_body
+            )
+            self.assertEqual(retried.status_code, 200)
+            self.assertEqual(retried.json(), created)
+            self.assertEqual(len(self.store.list_orders()), 1)
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/create-order",
+                    headers=gateway_headers,
+                    json={**create_body, "providerConnectionId": "other-connection"},
+                ).status_code,
+                409,
+            )
+
+    def test_hazard_blocks_intake_endpoints(self):
+        app = create_app(self.store, authorizer=FakeAuthorizer())
+        headers = {"authorization": "Bearer gateway-token"}
+        with TestClient(app) as client:
+            opened = client.post(
+                "/api/call-context/open",
+                headers=headers,
+                json={
+                    "callerPhone": "+12045550100",
+                    "idempotencyKey": str(uuid4()),
+                    "providerConnectionId": self.PROVIDER_CONNECTION,
+                },
+            ).json()
+            bound = {
+                "callContextId": opened["callContextId"],
+                "providerConnectionId": self.PROVIDER_CONNECTION,
+            }
+            latched = client.post("/api/call-context/latch-hazard", headers=headers, json=bound)
+            response = client.post(
+                "/api/call-context/issue",
+                headers=headers,
+                json={**bound, "revision": latched.json()["revision"], "description": "Light"},
+            )
+            self.assertEqual(response.status_code, 409)
+
+    def test_status_endpoint_requires_gateway_binding_and_verified_address(self):
+        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
+        app = create_app(self.store, authorizer=FakeAuthorizer())
+        gateway_headers = {"authorization": "Bearer gateway-token"}
+        with TestClient(app) as client:
+            opened = client.post(
+                "/api/call-context/open",
+                headers=gateway_headers,
+                json={
+                    "callerPhone": "+12045550100",
+                    "idempotencyKey": str(uuid4()),
+                    "providerConnectionId": self.PROVIDER_CONNECTION,
+                },
+            ).json()
+            body = {
+                "callContextId": opened["callContextId"],
+                "providerConnectionId": self.PROVIDER_CONNECTION,
+                "revision": 1,
+            }
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open-orders", headers=gateway_headers, json=body
+                ).status_code,
+                409,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open-orders",
+                    headers={"authorization": "Bearer mcp-token"},
+                    json=body,
+                ).status_code,
+                403,
+            )
+            verified = client.post(
+                "/api/call-context/verify-address",
+                headers=gateway_headers,
+                json={**body, "streetNumber": "100", "city": "Chicago"},
+            )
+            self.assertEqual(verified.status_code, 200)
+            body["revision"] = verified.json()["revision"]
+            status = client.post(
+                "/api/call-context/open-orders", headers=gateway_headers, json=body
+            )
+            self.assertEqual(status.status_code, 200)
+            self.assertEqual(
+                status.json(), [{"woId": "OP-1", "description": "Elevator light", "status": "OPEN"}]
+            )
+            revoked = client.post(
+                "/api/call-context/revoke-address", headers=gateway_headers, json=body
+            )
+            self.assertEqual(revoked.json(), {"outcome": "revoked", "revision": 3})
+            body["revision"] = 3
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open-orders", headers=gateway_headers, json=body
+                ).status_code,
+                409,
+            )
+            reverified = client.post(
+                "/api/call-context/verify-address",
+                headers=gateway_headers,
+                json={**body, "streetNumber": "100", "city": "Chicago"},
+            )
+            self.assertEqual(reverified.json()["revision"], 4)
+            latch_body = {
+                "callContextId": body["callContextId"],
+                "providerConnectionId": self.PROVIDER_CONNECTION,
+            }
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/latch-hazard",
+                    headers={"authorization": "Bearer mcp-token"},
+                    json=latch_body,
+                ).status_code,
+                403,
+            )
+            latched = client.post(
+                "/api/call-context/latch-hazard", headers=gateway_headers, json=latch_body
+            )
+            self.assertEqual(latched.json(), {"outcome": "latched", "revision": 5})
+            body["revision"] = 5
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open-orders", headers=gateway_headers, json=body
+                ).status_code,
+                409,
+            )
+            body["providerConnectionId"] = "other-connection"
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open-orders", headers=gateway_headers, json=body
+                ).status_code,
+                409,
+            )
+
+    def test_address_endpoint_requires_bound_gateway_context(self):
+        app = create_app(self.store, authorizer=FakeAuthorizer())
+        gateway_headers = {"authorization": "Bearer gateway-token"}
+        with TestClient(app) as client:
+            opened = client.post(
+                "/api/call-context/open",
+                headers=gateway_headers,
+                json={
+                    "callerPhone": "+12045550100",
+                    "idempotencyKey": str(uuid4()),
+                    "providerConnectionId": self.PROVIDER_CONNECTION,
+                },
+            ).json()
+            body = {
+                "callContextId": opened["callContextId"],
+                "providerConnectionId": self.PROVIDER_CONNECTION,
+                "revision": 1,
+                "streetNumber": "100",
+                "city": "Chicago",
+            }
+            self.assertEqual(
+                client.post("/api/call-context/verify-address", json=body).status_code, 401
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/verify-address",
+                    headers={"authorization": "Bearer mcp-token"},
+                    json=body,
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/verify-address",
+                    headers={"authorization": "Bearer operator-token"},
+                    json=body,
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/verify-address",
+                    headers=gateway_headers,
+                    json={**body, "providerConnectionId": "other-call"},
+                ).status_code,
+                409,
+            )
+            verified = client.post(
+                "/api/call-context/verify-address", headers=gateway_headers, json=body
+            )
+            self.assertEqual(verified.json(), {"outcome": "verified", "revision": 2})
+            protected = client.post(
+                "/mcp",
+                headers={
+                    **gateway_headers,
+                    "x-surecall-call-context": opened["callContextId"],
+                    "x-surecall-provider-connection-id": self.PROVIDER_CONNECTION,
+                    "accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "set_issue",
+                        "arguments": {
+                            "caller_phone": "12045550100",
+                            "unit": "TEST-1",
+                            "summary": "Door fault",
+                        },
+                    },
+                },
+            )
+            self.assertEqual(
+                protected.json()["result"]["structuredContent"],
+                {"outcome": "blocked", "reason": "address_verification_required"},
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/verify-address", headers=gateway_headers, json=body
+                ).status_code,
+                409,
+            )
+
+    def test_gateway_only_lifecycle_and_protected_mcp_gate(self):
+        app = create_app(self.store, authorizer=FakeAuthorizer())
+        key = str(uuid4())
+        body = {
+            "callerPhone": "+12045550100",
+            "idempotencyKey": key,
+            "providerConnectionId": self.PROVIDER_CONNECTION,
+        }
+        headers = {"authorization": "Bearer gateway-token"}
+        with TestClient(app) as client:
+            self.assertEqual(client.post("/api/call-context/open", json=body).status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open",
+                    headers={"authorization": "Bearer operator-token"},
+                    json=body,
+                ).status_code,
+                403,
+            )
+            opened = client.post("/api/call-context/open", headers=headers, json=body)
+            self.assertEqual(opened.status_code, 200)
+            context_id = opened.json()["callContextId"]
+            self.assertEqual(
+                client.post("/api/call-context/open", headers=headers, json=body).json(),
+                opened.json(),
+            )
+            replayed_on_other_connection = {
+                **body,
+                "providerConnectionId": "acs-other-call",
+            }
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open",
+                    headers=headers,
+                    json=replayed_on_other_connection,
+                ).status_code,
+                409,
+            )
+            missing_provider_id = {
+                "callerPhone": "+12045550100",
+                "idempotencyKey": str(uuid4()),
+            }
+            self.assertEqual(
+                client.post(
+                    "/api/call-context/open", headers=headers, json=missing_provider_id
+                ).status_code,
+                422,
+            )
+
+            before = copy.deepcopy(self.table.rows)
+            result = client.post(
+                "/mcp",
+                headers={
+                    **headers,
+                    "x-surecall-call-context": context_id,
+                    "x-surecall-provider-connection-id": self.PROVIDER_CONNECTION,
+                    "accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "set_issue",
+                        "arguments": {
+                            "caller_phone": "12045550100",
+                            "unit": "TEST-1",
+                            "summary": "Door fault",
+                        },
+                    },
+                },
+            )
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(
+                result.json()["result"]["structuredContent"],
+                {"outcome": "blocked", "reason": "address_verification_required"},
+            )
+            mismatched = client.post(
+                "/mcp",
+                headers={
+                    **headers,
+                    "x-surecall-call-context": context_id,
+                    "x-surecall-provider-connection-id": "acs-other-call",
+                    "accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "set_issue",
+                        "arguments": {
+                            "caller_phone": "12045550100",
+                            "unit": "TEST-1",
+                            "summary": "Cross-call attempt",
+                        },
+                    },
+                },
+            )
+            self.assertEqual(
+                mismatched.json()["result"]["structuredContent"],
+                {"outcome": "blocked", "reason": "call_context_unavailable"},
+            )
+            self.assertEqual(self.table.rows, before)
+
+            wrong_close = client.post(
+                "/api/call-context/close",
+                headers=headers,
+                json={"callContextId": context_id, "providerConnectionId": "acs-other-call"},
+            )
+            self.assertEqual(wrong_close.status_code, 409)
+            closed = client.post(
+                "/api/call-context/close",
+                headers=headers,
+                json={
+                    "callContextId": context_id,
+                    "providerConnectionId": self.PROVIDER_CONNECTION,
+                },
+            )
+            self.assertEqual(closed.status_code, 200)
+            self.assertEqual(closed.json()["revision"], 2)
+
+    def test_context_lifecycle_is_not_available_without_gateway_auth(self):
+        app = create_app(self.store, authorizer=None)
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            response = client.post(
+                "/api/call-context/open",
+                json={
+                    "callerPhone": "+12045550100",
+                    "idempotencyKey": str(uuid4()),
+                    "providerConnectionId": self.PROVIDER_CONNECTION,
+                },
+            )
+        self.assertEqual(response.status_code, 403)
 
 
 class HostedHttpTests(unittest.TestCase):
@@ -864,9 +1896,10 @@ class HostedHttpTests(unittest.TestCase):
             for name, arguments in (
                 ("get_caller_history", {"caller_phone": "12045550100"}),
                 ("get_open_work_order", {"wo_id": order["woId"]}),
-                ("set_issue", {
-                    "caller_phone": "12045550100", "unit": "TEST-1", "summary": "Door fault"
-                }),
+                (
+                    "set_issue",
+                    {"caller_phone": "12045550100", "unit": "TEST-1", "summary": "Door fault"},
+                ),
                 ("record_safety", {"issue_revision": 1, "safe": True}),
                 ("create_work_order", {"issue_revision": 1, "safety_revision": 1}),
                 ("report_hazard", {}),
@@ -1045,9 +2078,7 @@ class HostedHttpTests(unittest.TestCase):
                     },
                     json=request,
                 )
-            self.assertEqual(
-                blocked.json()["result"]["structuredContent"], {"outcome": "blocked"}
-            )
+            self.assertEqual(blocked.json()["result"]["structuredContent"], {"outcome": "blocked"})
             self.assertNotIn("+12045550100", "\n".join(logs.output))
             self.assertNotIn("Demo Caller", "\n".join(logs.output))
             self.assertEqual(
@@ -1239,9 +2270,7 @@ class HostedHttpTests(unittest.TestCase):
             {"name": "context.conversationId", "type": "str", "value": conversation_id},
             tool["metadata"],
         )
-        self.assertIn(
-            {"name": "callerPhone", "type": "str"}, tool["metadata"]
-        )
+        self.assertIn({"name": "callerPhone", "type": "str"}, tool["metadata"])
         output = " ".join(captured.output)
         for secret in (
             "mcp-token",

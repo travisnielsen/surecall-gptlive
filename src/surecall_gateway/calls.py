@@ -2,11 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import TypeGuard
+
+from .call_control import CallControlState
+
+_E164 = re.compile(r"^\+[1-9][0-9]{6,14}$")
+
+
+def is_valid_caller_phone(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _E164.fullmatch(value) is not None
 
 
 class Admission(Enum):
@@ -22,13 +32,16 @@ class Call:
     context_hash: bytes
     started_at: float
     connection_id: str | None = None
+    control: CallControlState | None = field(default=None, repr=False)
     media_attached: bool = False
     lookup_started: bool = False
     lookup_complete: asyncio.Event = field(default_factory=asyncio.Event)
     greeting_outcome: str | None = None
     greeting_name: str | None = None
+    trusted_caller_phone: str | None = field(default=None, repr=False)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     media_ready: asyncio.Event = field(default_factory=asyncio.Event)
+    media_closed: asyncio.Event = field(default_factory=asyncio.Event)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     diagnostic_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
@@ -89,6 +102,7 @@ class CallRegistry:
             if any(other.connection_id == connection_id for other in self._active.values()):
                 return False
             call.connection_id = connection_id
+            call.control = CallControlState(call)
             call.ready.set()
             return True
 
@@ -134,7 +148,12 @@ class CallRegistry:
             return True
 
     async def complete_lookup(
-        self, call: Call, outcome: str, greeting_name: str | None = None
+        self,
+        call: Call,
+        outcome: str,
+        greeting_name: str | None = None,
+        *,
+        trusted_caller_phone: str | None = None,
     ) -> bool:
         if outcome not in {"matched", "not_found", "ambiguous", "invalid", "unavailable"}:
             raise ValueError("invalid caller lookup outcome")
@@ -150,6 +169,10 @@ class CallRegistry:
                 raise ValueError("invalid caller greeting name")
         elif greeting_name is not None:
             raise ValueError("greeting name is only allowed for a matched caller")
+        if trusted_caller_phone is not None and (
+            outcome != "matched" or not is_valid_caller_phone(trusted_caller_phone)
+        ):
+            raise ValueError("trusted caller phone requires a matched caller and valid phone")
         async with self._lock:
             if (
                 self._active.get(call.handle) is not call
@@ -160,6 +183,7 @@ class CallRegistry:
                 return False
             call.greeting_outcome = outcome
             call.greeting_name = greeting_name
+            call.trusted_caller_phone = trusted_caller_phone
             call.lookup_complete.set()
             return True
 
@@ -176,6 +200,7 @@ class CallRegistry:
             call.lookup_started = False
             call.greeting_outcome = None
             call.greeting_name = None
+            call.trusted_caller_phone = None
             call.ready.set()
             call.media_ready.set()
             call.lookup_complete.set()

@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -36,6 +36,25 @@ class LiveConnection(Protocol):
     async def recv(self) -> str | bytes: ...
 
 
+GuardedSend = Callable[[dict[str, Any], Callable[[], bool]], Awaitable[bool]]
+
+
+class LiveEventSender:
+    def __init__(self, live: LiveConnection) -> None:
+        self._live = live
+        self._lock = asyncio.Lock()
+
+    async def send(self, event: dict[str, Any]) -> None:
+        await self.send_if(event, lambda: True)
+
+    async def send_if(self, event: dict[str, Any], allowed: Callable[[], bool]) -> bool:
+        async with self._lock:
+            if not allowed():
+                return False
+            await self._live.send(json.dumps(event))
+            return True
+
+
 class Delegation(Protocol):
     def transcript(self, event: dict[str, Any]) -> None: ...
     def finished(self, event: dict[str, Any]) -> None: ...
@@ -43,6 +62,22 @@ class Delegation(Protocol):
         self, event: dict[str, Any], send: Callable[[dict[str, Any]], Awaitable[None]]
     ) -> None: ...
     async def close(self) -> None: ...
+
+
+class TranscriptObserver(Protocol):
+    def feed(self, event: dict[str, Any]) -> None: ...
+    async def run(self) -> None: ...
+    async def close(self) -> None: ...
+
+
+@runtime_checkable
+class OutputTranscriptObserver(Protocol):
+    def feed_output(self, event: dict[str, Any]) -> None: ...
+
+
+@runtime_checkable
+class WorkflowDelegationProvider(Protocol):
+    delegation: Delegation
 
 
 class NoDelegation:
@@ -180,10 +215,7 @@ async def _append_caller_context(
                 raw = await live.recv()
                 event = _json_object(raw)
                 kind = event.get("type")
-                if (
-                    kind == "session.thinking.appended"
-                    and event.get("client_event_id") == event_id
-                ):
+                if kind == "session.thinking.appended" and event.get("client_event_id") == event_id:
                     logger.debug(
                         "Caller context acknowledged: call=%s buffered_events=%s",
                         diagnostic_id,
@@ -191,9 +223,7 @@ async def _append_caller_context(
                     )
                     return buffered
                 if kind in {"error", "session.closed"}:
-                    logger.debug(
-                        "Caller context ended: call=%s reason=%s", diagnostic_id, kind
-                    )
+                    logger.debug("Caller context ended: call=%s reason=%s", diagnostic_id, kind)
                     return None
                 buffered_bytes += len(raw)
                 if len(buffered) >= _MAX_STARTUP_EVENTS or buffered_bytes > _MAX_STARTUP_BYTES:
@@ -258,19 +288,51 @@ def _acs_audio(frame: dict[str, Any]) -> bytes:
     return data
 
 
+class PlaybackInterrupted(RuntimeError):
+    """Caller input interrupted a playback generation."""
+
+
 class Playback:
     def __init__(self, websocket: WebSocket, diagnostic_id: str = "unknown") -> None:
         self._websocket = websocket
         self._diagnostic_id = diagnostic_id
         self._first_frame_sent = False
         self._first_non_silent_frame_sent = False
-        self._queue: asyncio.Queue[tuple[int, bytes, float]] = asyncio.Queue(maxsize=50)
+        self._queue: asyncio.Queue[tuple[int, bytes, float, int | None]] = asyncio.Queue(maxsize=50)
         self._generation = 0
         self._lock = asyncio.Lock()
         self._playing_until = 0.0
         self._last_end_ms: int | None = None
         self._interrupted = asyncio.Event()
+        self._progress = asyncio.Event()
+        self._sent_end_ms: int | None = None
         self._pending = False
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    async def wait_through(self, end_ms: int, *, generation: int) -> None:
+        """Wait for timed audio through a boundary to be sent and its duration to elapse."""
+        if type(end_ms) is not int or end_ms < 0 or type(generation) is not int or generation < 0:
+            raise ValueError("invalid playback boundary")
+        loop = asyncio.get_running_loop()
+        while True:
+            if generation != self._generation:
+                raise PlaybackInterrupted("playback was interrupted")
+            delay: float | None = None
+            if self._sent_end_ms is not None and self._sent_end_ms >= end_ms:
+                delay = self._playing_until - loop.time()
+                if delay <= 0:
+                    return
+            self._progress.clear()
+            try:
+                if delay is None:
+                    await self._progress.wait()
+                else:
+                    await asyncio.wait_for(self._progress.wait(), timeout=delay)
+            except TimeoutError:
+                continue
 
     def append(self, data: bytes, start_ms: object, end_ms: object) -> None:
         if start_ms is None and end_ms is None:
@@ -295,21 +357,25 @@ class Playback:
         if self._queue.qsize() + len(chunks) > self._queue.maxsize:
             raise RuntimeError("Output audio queue overflow")
         for index, chunk in enumerate(chunks):
-            self._queue.put_nowait((self._generation, chunk, gap if index == 0 else 0.0))
+            boundary = end_ms if index == len(chunks) - 1 and type(end_ms) is int else None
+            self._queue.put_nowait((self._generation, chunk, gap if index == 0 else 0.0, boundary))
         self._last_end_ms = end_ms if type(end_ms) is int else None
 
     async def interrupt(self) -> None:
         async with self._lock:
-            if (
+            idle = (
                 self._queue.empty()
                 and not self._pending
                 and asyncio.get_running_loop().time() >= self._playing_until
-            ):
-                return
+            )
             self._generation += 1
-            logger.debug("Playback interrupted: call=%s", self._diagnostic_id)
             self._interrupted.set()
             self._interrupted = asyncio.Event()
+            self._sent_end_ms = None
+            self._progress.set()
+            if idle:
+                return
+            logger.debug("Playback interrupted: call=%s", self._diagnostic_id)
             while not self._queue.empty():
                 self._queue.get_nowait()
             await self._websocket.send_json(
@@ -321,7 +387,7 @@ class Playback:
         loop = asyncio.get_running_loop()
         next_frame = loop.time()
         while True:
-            generation, data, gap = await self._queue.get()
+            generation, data, gap, boundary = await self._queue.get()
             self._pending = True
             try:
                 if generation != self._generation:
@@ -355,6 +421,9 @@ class Playback:
                     duration = len(data) / 48000
                     self._playing_until = loop.time() + duration
                     next_frame = self._playing_until
+                    if boundary is not None:
+                        self._sent_end_ms = boundary
+                    self._progress.set()
             finally:
                 self._pending = False
 
@@ -364,9 +433,17 @@ class LiveMediaRelay:
         self,
         connector: FoundryLiveConnector,
         delegation_factory: Callable[[], Delegation] = NoDelegation,
+        transcript_observer_factory: Callable[[Call], TranscriptObserver] | None = None,
+        workflow_observer_factory: Callable[
+            [Call, GuardedSend, Playback], TranscriptObserver
+        ] | None = None,
     ) -> None:
+        if transcript_observer_factory is not None and workflow_observer_factory is not None:
+            raise ValueError("only one transcript observer factory may be configured")
         self.connector = connector
         self.delegation_factory = delegation_factory
+        self.transcript_observer_factory = transcript_observer_factory
+        self.workflow_observer_factory = workflow_observer_factory
 
     async def __call__(self, websocket: WebSocket, call: Call) -> None:
         _check_metadata(_json_object(await asyncio.wait_for(websocket.receive_text(), timeout=10)))
@@ -443,7 +520,7 @@ class LiveMediaRelay:
                             continue
                         buffered = pending
                     ready.set()
-                    await self._run(websocket, live, input_queue, buffered, call.diagnostic_id)
+                    await self._run(websocket, live, input_queue, buffered, call)
                     return
 
         tasks = {
@@ -469,16 +546,23 @@ class LiveMediaRelay:
         live: LiveConnection,
         input_queue: asyncio.Queue[bytes],
         buffered: list[dict[str, Any]],
-        diagnostic_id: str,
+        call: Call,
     ) -> None:
-        send_lock = asyncio.Lock()
+        diagnostic_id = call.diagnostic_id
+        sender = LiveEventSender(live)
+        send = sender.send
         playback = Playback(websocket, diagnostic_id)
-        delegation: Delegation = self.delegation_factory()
+        observer: TranscriptObserver | None = None
+        if self.workflow_observer_factory is not None:
+            observer = self.workflow_observer_factory(call, sender.send_if, playback)
+        elif self.transcript_observer_factory is not None:
+            observer = self.transcript_observer_factory(call)
+        delegation = (
+            observer.delegation
+            if isinstance(observer, WorkflowDelegationProvider)
+            else self.delegation_factory()
+        )
         live_closed = asyncio.Event()
-
-        async def send(event: dict[str, Any]) -> None:
-            async with send_lock:
-                await live.send(json.dumps(event))
 
         async def send_input() -> None:
             loop = asyncio.get_running_loop()
@@ -498,9 +582,7 @@ class LiveMediaRelay:
                     }
                 )
                 # Drain startup backlog without dropping caller audio.
-                deadline += (
-                    _CATCHUP_FRAME_SECONDS if not input_queue.empty() else _FRAME_SECONDS
-                )
+                deadline += _CATCHUP_FRAME_SECONDS if not input_queue.empty() else _FRAME_SECONDS
 
         async def read_live() -> None:
             events = iter(buffered)
@@ -525,7 +607,12 @@ class LiveMediaRelay:
                         transcript_seen = True
                         logger.debug("First input transcript received: call=%s", diagnostic_id)
                     delegation.transcript(event)
+                    if observer is not None:
+                        observer.feed(event)
                     await playback.interrupt()
+                elif kind in {"session.thinking.appended", "session.output_transcript.delta"}:
+                    if isinstance(observer, OutputTranscriptObserver):
+                        observer.feed_output(event)
                 elif kind == "session.delegation.created":
                     await delegation.created(event, send)
                 elif kind == "session.delegation.done":
@@ -541,6 +628,8 @@ class LiveMediaRelay:
             asyncio.create_task(read_live()),
             asyncio.create_task(playback.run()),
         }
+        if observer is not None:
+            tasks.add(asyncio.create_task(observer.run()))
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
@@ -552,7 +641,11 @@ class LiveMediaRelay:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await delegation.close()
+            try:
+                await delegation.close()
+            finally:
+                if observer is not None:
+                    await observer.close()
             if not live_closed.is_set():
                 try:
                     await asyncio.wait_for(send({"type": "session.close"}), timeout=2)

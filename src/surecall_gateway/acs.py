@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from azure.communication.callautomation import (
     AudioFormat,
+    CommunicationIdentifier,
     MediaStreamingAudioChannelType,
     MediaStreamingContentType,
     MediaStreamingOptions,
@@ -36,6 +37,20 @@ class AcsCallControl:
 
     async def hang_up(self, connection_id: str) -> None:
         await self._client.get_call_connection(connection_id).hang_up(is_for_everyone=True)
+
+    async def submit_transfer(
+        self, connection_id: str, target: CommunicationIdentifier, operation_context: str
+    ) -> None:
+        if (
+            not connection_id.strip()
+            or len(connection_id) > 512
+            or not operation_context.strip()
+            or len(operation_context) > 256
+        ):
+            raise ValueError("Invalid call connection or transfer operation context")
+        await self._client.get_call_connection(connection_id).transfer_call_to_participant(
+            target, operation_context=operation_context
+        )
 
     async def close(self) -> None:
         await self._client.close()

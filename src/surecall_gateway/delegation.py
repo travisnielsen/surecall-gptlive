@@ -8,9 +8,12 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from .mcp_client import ConnectivityOutcome
+from .observation_state import ObservationDisposition
+from .workflow import CallWorkflow
 
 logger = logging.getLogger("surecall.gateway")
 SendEvent = Callable[[dict[str, Any]], Awaitable[None]]
+GuardedSend = Callable[[dict[str, Any], Callable[[], bool]], Awaitable[bool]]
 _CONNECTIVITY_PHRASES = {
     "check backend connection",
     "check the backend connection",
@@ -27,6 +30,63 @@ _MESSAGES = {
 
 class ConnectivityClient(Protocol):
     async def check(self) -> ConnectivityOutcome: ...
+
+
+class WorkflowDelegation:
+    """Correlate client delegations with the independently managed call flow."""
+
+    def __init__(self, workflow: CallWorkflow, send: GuardedSend) -> None:
+        self._workflow = workflow
+        self._send = send
+        self._ids: set[str] = set()
+
+    def transcript(self, event: dict[str, Any]) -> None:
+        pass
+
+    def finished(self, event: dict[str, Any]) -> None:
+        pass
+
+    async def created(self, event: dict[str, Any], send: SendEvent) -> None:
+        delegation, offset = event.get("delegation"), event.get("offset_ms")
+        if (
+            not isinstance(delegation, dict)
+            or delegation.get("target") != "client"
+            or not isinstance(delegation.get("id"), str)
+            or not delegation["id"].strip()
+            or len(delegation["id"]) > 256
+            or type(offset) is not int
+            or offset < 0
+        ):
+            raise ValueError("Invalid client delegation")
+        identifier = delegation["id"]
+        if identifier in self._ids:
+            return
+        if len(self._ids) >= 128:
+            raise RuntimeError("Client delegation limit exceeded")
+        self._ids.add(identifier)
+        for _ in range(3):
+            snapshot = self._workflow.snapshot
+            if snapshot.disposition is ObservationDisposition.CLOSED:
+                return
+            message = {
+                "type": "session.thinking.append",
+                "delegation_id": identifier,
+                "content": (
+                    "The application manages this call and will provide current instructions "
+                    "and verified results. Its current phase is "
+                    f"{snapshot.phase.value}; the best-effort consecutive off-topic count is "
+                    f"{snapshot.off_topic_streak}. Follow the latest application instructions; "
+                    "do not invent results or claim that an action succeeded."
+                ),
+            }
+            if await self._send(
+                message, lambda snapshot=snapshot: self._workflow.snapshot == snapshot
+            ):
+                return
+        logger.warning("Client delegation context was superseded by newer call state")
+
+    async def close(self) -> None:
+        self._ids.clear()
 
 
 class ConnectivityDelegation:

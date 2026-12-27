@@ -5,11 +5,11 @@ Phone, and an optional local MCP server. Run commands from the repository root.
 The Azure setup is a candidate and has not been validated end to end.
 
 **Demo only:** Use isolated resources, a dedicated test number, and synthetic
-data. The gateway can use a narrow caller lookup for a demo greeting; other
-caller-history, work-order, and safety tools return `call_context_unavailable`;
-transfer and hangup are not working. Prompts cannot guarantee safety
-detection, truthful speech, or that a transfer announcement is heard. Do not
-use this for real callers or emergencies.
+data. By default the gateway provides only a narrow caller lookup and
+connectivity check. Its experimental, separately gated work-order and call
+control workflow has not been validated end to end. Prompts cannot guarantee
+safety detection, truthful speech, or that a transfer announcement is heard.
+Do not use this for real callers or emergencies.
 
 ## 1. Prepare
 
@@ -21,7 +21,8 @@ use this for real callers or emergencies.
   [Teams prerequisites](teams-phone.md#prerequisites). Before deploying,
   complete [Teams licensing and service-number preparation](teams-phone.md#1-prepare-licensing-and-a-service-number).
 - Confirm GPT-Live model version, deployment SKU, capacity,
-  regional availability, and quota.
+  regional availability, and quota. Confirm the same for the text model shared
+  by the semantic observer and order matcher.
 - Confirm permissions to create Azure resources, custom role definitions and
   role assignments, Entra app registrations, Foundry connections, and ACR
   Tasks builds and image reads. The
@@ -55,6 +56,9 @@ It selects `gpt-live-1.2` version `2026-12-18` while retaining `gpt-live-1`
 as the deployment name used by the voice agent.
 The default GPT-Live capacity is `6`, corresponding to 6,000 tokens per minute
 for the verified deployment; units and limits can differ by model and SKU.
+Configure the `semantic_model_*` values as well: the gateway deployment
+creates the semantic observer, order matcher, and workflow voice agent together.
+Deploying them does not enable the experimental call workflow.
 
 Set `backend_operator_user_object_id` to the Microsoft Entra **user object ID**
 of the person who will operate the demo. This user must exist in the Azure
@@ -464,6 +468,7 @@ workflow is demonstrated.
 - Stop any local server and tunnel after the test. Review costs and arrange
   resource cleanup separately; do not destroy shared resources.
 
+The experimental workflow and its required compatibility checks are described
+in the [Terraform guide](../infra/README.md#infrastructure-and-dependencies).
 This guide does not establish production readiness or guarantee platform
-behavior. Resolve trustworthy per-call association and the remaining workflow
-guards before enabling protected voice operations.
+behavior.

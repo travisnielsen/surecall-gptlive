@@ -65,14 +65,21 @@ class CallRegistryTests(unittest.IsolatedAsyncioTestCase):
         assert call is not None
         self.assertTrue(await registry.begin_lookup(call))
         self.assertFalse(await registry.begin_lookup(call))
-        self.assertTrue(await registry.complete_lookup(call, "matched", "Demo Caller"))
+        self.assertTrue(
+            await registry.complete_lookup(
+                call, "matched", "Demo Caller", trusted_caller_phone="+12045550100"
+            )
+        )
         self.assertEqual(call.greeting_name, "Demo Caller")
+        self.assertEqual(call.trusted_caller_phone, "+12045550100")
+        self.assertNotIn("+12045550100", repr(call))
         self.assertTrue(call.lookup_complete.is_set())
         self.assertFalse(await registry.complete_lookup(call, "matched", "Late Caller"))
         self.assertEqual(call.greeting_name, "Demo Caller")
         self.assertTrue(await registry.close(call))
         self.assertIsNone(call.greeting_name)
         self.assertIsNone(call.greeting_outcome)
+        self.assertIsNone(call.trusted_caller_phone)
         self.assertFalse(await registry.complete_lookup(call, "matched", "Stale Caller"))
 
     async def test_lookup_rejects_bad_outcomes_and_unvalidated_names(self):
@@ -89,6 +96,33 @@ class CallRegistryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(outcome=outcome, name=name), self.assertRaises(ValueError):
                 await registry.complete_lookup(call, outcome, name)
         self.assertFalse(call.lookup_complete.is_set())
+
+    async def test_trusted_phone_requires_a_matched_valid_provider_caller(self):
+        registry = CallRegistry(max_calls=1)
+        _, call = await registry.admit("event", "context")
+        assert call is not None
+        self.assertTrue(await registry.begin_lookup(call))
+        for outcome, name, phone in (
+            ("matched", "Demo Caller", "not-a-phone"),
+            ("not_found", None, "+12045550100"),
+        ):
+            with self.subTest(outcome=outcome), self.assertRaises(ValueError):
+                await registry.complete_lookup(call, outcome, name, trusted_caller_phone=phone)
+        self.assertIsNone(call.trusted_caller_phone)
+
+    async def test_trusted_phones_are_isolated_between_calls(self):
+        registry = CallRegistry(max_calls=2)
+        _, first = await registry.admit("event-1", "context-1")
+        _, second = await registry.admit("event-2", "context-2")
+        assert first is not None and second is not None
+        for call, phone in ((first, "+12045550100"), (second, "+12045550200")):
+            await registry.begin_lookup(call)
+            await registry.complete_lookup(
+                call, "matched", "Demo Caller", trusted_caller_phone=phone
+            )
+        await registry.close(first)
+        self.assertIsNone(first.trusted_caller_phone)
+        self.assertEqual(second.trusted_caller_phone, "+12045550200")
 
 
 if __name__ == "__main__":

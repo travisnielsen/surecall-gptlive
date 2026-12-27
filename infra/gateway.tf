@@ -56,6 +56,25 @@ resource "terraform_data" "gateway_guard" {
   }
 }
 
+resource "terraform_data" "gateway_workflow_guard" {
+  count = var.enable_gateway_workflow ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = local.semantic_agent_enabled
+      error_message = "Enable the gateway and configure its semantic model before enabling the workflow."
+    }
+    precondition {
+      condition     = var.gateway_workflow_validation_acknowledged
+      error_message = "Separately validate the exact deployed workflow contracts before enabling the workflow."
+    }
+    precondition {
+      condition     = var.gateway_transfer_number != null
+      error_message = "Configure an explicit E.164 transfer destination before enabling the workflow."
+    }
+  }
+}
+
 resource "terraform_data" "gateway_subscription_guard" {
   count = var.enable_gateway_event_subscription ? 1 : 0
 
@@ -130,6 +149,36 @@ resource "azapi_data_plane_resource" "gateway_voice_agent" {
   depends_on             = [terraform_data.gateway_guard]
 }
 
+resource "azapi_data_plane_resource" "gateway_workflow_voice_agent" {
+  count = var.enable_gateway ? 1 : 0
+
+  type      = "Microsoft.Foundry/agents@v1"
+  name      = local.workflow_voice_config.name
+  parent_id = trimprefix(local.foundry_project_endpoint, "https://")
+
+  create_headers = local.voice_preview_headers
+  read_headers   = local.voice_preview_headers
+  update_headers = local.voice_preview_headers
+  delete_headers = local.voice_preview_headers
+
+  body = {
+    name = local.workflow_voice_config.name
+    definition = {
+      kind              = local.workflow_voice_config.kind
+      sub_protocol      = local.workflow_voice_config.sub_protocol
+      model_type        = local.workflow_voice_config.model_type
+      model             = azurerm_cognitive_deployment.gpt_live.name
+      instructions      = local.workflow_voice_config.instructions
+      greeting          = local.workflow_voice_config.greeting
+      structured_inputs = local.workflow_voice_config.structured_inputs
+      store             = local.workflow_voice_config.store
+      delegation        = local.workflow_voice_config.delegation
+    }
+  }
+
+  response_export_values = ["versions.latest.version"]
+}
+
 data "azapi_resource" "gateway_acs" {
   count = var.enable_gateway ? 1 : 0
 
@@ -158,6 +207,14 @@ resource "azurerm_container_app" "gateway" {
     identity = azurerm_user_assigned_identity.gateway[0].id
   }
 
+  dynamic "secret" {
+    for_each = local.semantic_agent_enabled ? [1] : []
+    content {
+      name  = "appinsights"
+      value = azurerm_application_insights.backend.connection_string
+    }
+  }
+
   template {
     min_replicas = 1
     max_replicas = 1
@@ -168,7 +225,7 @@ resource "azurerm_container_app" "gateway" {
       memory = "1Gi"
 
       dynamic "env" {
-        for_each = {
+        for_each = merge({
           GATEWAY_PUBLIC_URL          = "https://${local.gateway_name}.${azurerm_container_app_environment.backend.default_domain}"
           GATEWAY_MAX_CALLS           = "1"
           GATEWAY_LOG_LEVEL           = var.gateway_log_level
@@ -185,10 +242,31 @@ resource "azurerm_container_app" "gateway" {
           FOUNDRY_PROJECT_ENDPOINT    = local.foundry_project_endpoint
           FOUNDRY_VOICE_AGENT_NAME    = azapi_data_plane_resource.gateway_voice_agent[0].name
           FOUNDRY_VOICE_AGENT_VERSION = tostring(azapi_data_plane_resource.gateway_voice_agent[0].output.versions.latest.version)
-        }
+          }, local.semantic_agent_enabled ? {
+          FOUNDRY_POLICY_AGENT_NAME    = azapi_data_plane_resource.gateway_semantic_agent[0].name
+          FOUNDRY_POLICY_AGENT_VERSION = tostring(azapi_data_plane_resource.gateway_semantic_agent[0].output.versions.latest.version)
+          FOUNDRY_POLICY_MODEL         = azurerm_cognitive_deployment.semantic[0].name
+          } : {}, local.semantic_agent_enabled ? {
+          FOUNDRY_ORDER_MATCHER_NAME    = azapi_data_plane_resource.gateway_order_matcher[0].name
+          FOUNDRY_ORDER_MATCHER_VERSION = tostring(azapi_data_plane_resource.gateway_order_matcher[0].output.versions.latest.version)
+          } : {}, local.workflow_enabled ? {
+          GATEWAY_ENABLE_WORKFLOW                  = "true"
+          GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED = "true"
+          GATEWAY_TRANSFER_NUMBER                  = var.gateway_transfer_number
+          GATEWAY_WORKFLOW_VOICE_AGENT_NAME        = azapi_data_plane_resource.gateway_workflow_voice_agent[0].name
+          GATEWAY_WORKFLOW_VOICE_AGENT_VERSION     = tostring(azapi_data_plane_resource.gateway_workflow_voice_agent[0].output.versions.latest.version)
+        } : {})
         content {
           name  = env.key
           value = env.value
+        }
+      }
+
+      dynamic "env" {
+        for_each = local.semantic_agent_enabled ? [1] : []
+        content {
+          name        = "APPLICATIONINSIGHTS_CONNECTION_STRING"
+          secret_name = "appinsights"
         }
       }
 
@@ -218,6 +296,7 @@ resource "azurerm_container_app" "gateway" {
 
   depends_on = [
     terraform_data.gateway_guard,
+    terraform_data.gateway_workflow_guard,
     azuread_app_role_assignment.gateway_mcp,
     azuread_app_role_assignment.gateway_eventgrid,
     azurerm_role_assignment.gateway_registry_pull,
@@ -287,6 +366,24 @@ output "gateway" {
     agent_version = tostring(
       azapi_data_plane_resource.gateway_voice_agent[0].output.versions.latest.version
     )
+  } : null
+}
+
+output "gateway_workflow_agents" {
+  description = "Deployed workflow agent names and versions; null when the gateway is disabled."
+  value = local.semantic_agent_enabled ? {
+    semantic = {
+      name    = azapi_data_plane_resource.gateway_semantic_agent[0].name
+      version = tostring(azapi_data_plane_resource.gateway_semantic_agent[0].output.versions.latest.version)
+    }
+    order_matcher = {
+      name    = azapi_data_plane_resource.gateway_order_matcher[0].name
+      version = tostring(azapi_data_plane_resource.gateway_order_matcher[0].output.versions.latest.version)
+    }
+    voice = {
+      name    = azapi_data_plane_resource.gateway_workflow_voice_agent[0].name
+      version = tostring(azapi_data_plane_resource.gateway_workflow_voice_agent[0].output.versions.latest.version)
+    }
   } : null
 }
 

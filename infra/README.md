@@ -5,9 +5,9 @@ deployments, and Foundry agents for the SureCall GPT-Live demo. This guide
 describes their dependencies and the sequence for building images, deploying
 the gateway, and enabling call routing. Run commands from the repository root.
 
-**Demo only:** The gateway currently supports a connectivity check, not real
-work orders, emergency handoff, or guaranteed safety detection. Do not use it
-for real callers or emergencies.
+**Demo only:** The default gateway supports a connectivity check, not a live
+work-order flow. The experimental workflow is not validated for live use and
+cannot guarantee safety detection. Do not use it for real callers or emergencies.
 
 ## Deployment phases
 
@@ -74,7 +74,84 @@ changes can still affect either app or other resources.
 
 ## Infrastructure and dependencies
 
-Terraform manages one client-delegation voice assistant.
+Terraform deploys the existing client-delegation voice assistant, the separate
+workflow voice agent, semantic observer, order matcher, and their shared text
+model whenever the gateway is enabled. Configure `semantic_model_name`,
+`semantic_model_version`, `semantic_model_sku`, and `semantic_model_capacity`
+after verifying model availability, quota, and cost in the target region.
+Provisioning these resources can incur charges. Review the entire plan before
+applying; mock Terraform tests do not establish service compatibility.
+
+The `gateway_workflow_agents` Terraform output contains the deployed agent
+names and versions. Use those versions when configuring a local gateway.
+Terraform also supplies the existing
+Application Insights connection string to the gateway through a Container App
+secret. The gateway emits an answer span with an opaque call identifier and
+shuts down its exporter with the app. When the workflow is explicitly enabled,
+its observer emits inference spans and its backend requests propagate W3C
+trace context to backend request spans without copying caller data into those
+spans. Local tests verify this request path, not portal ingestion or
+gateway-to-Foundry trace correlation. This configuration alone does not enable
+the issue-intake workflow.
+
+Deploying the agents does not enable the experimental workflow. The separate
+workflow voice agent preserves the existing greeting suffix and leaves the
+default voice agent unchanged. Enabling `enable_gateway_workflow` requires a
+valid `gateway_transfer_number` and
+`gateway_workflow_validation_acknowledged = true`. That acknowledgement is an
+operator assertion, not evidence that validation happened. The revised
+contextual observer, order matcher, workflow voice agent, and their exact
+versions must first pass separately authorized compatibility and synthetic
+telephony tests in an isolated environment. No such end-to-end validation has
+been performed. Do not activate this flag on routed calls.
+
+The gateway waits for generated prompt text and, where timed audio is
+available, for audio through the corresponding timeline boundary to be sent
+and its estimated duration to elapse. This does not establish that the
+timelines align in the service, that ACS played the audio, or that a caller
+heard it. On timeout, terminal actions may proceed without confirmed audio;
+an interrupted goodbye defers hangup. A transfer callback does not establish
+that a person answered.
+
+The synthetic Foundry contract test is skipped by default. After the test agent
+is provisioned, separately approve billable inference before running:
+
+```sh
+SURECALL_RUN_FOUNDRY_PROBE=1 \
+SURECALL_TEST_FOUNDRY_ENDPOINT="<project-endpoint>" \
+SURECALL_TEST_AGENT_NAME="<test-agent-name>" \
+SURECALL_TEST_AGENT_VERSION="<test-agent-version>" \
+uv run --no-sync python -m unittest tests.test_foundry_agent_live_contract -v
+```
+
+The test uses Azure CLI authentication and synthetic inputs. It spaces batches
+to limit quota pressure, but may still encounter rate limits. A passing result
+does not guarantee classification accuracy or safe call behavior.
+
+The runtime observation schema now separately represents supplied, denied, and
+uncertain address facts. It differs from the earlier version-6 synthetic probe
+schema. One approved eight-case synthetic run against test-agent version 7
+passed; it does not establish semantic or safety reliability. Future agent
+updates require review and approval of the specific Terraform plan. To repeat
+the billable synthetic regression with separate approval, set
+`SURECALL_RUN_FOUNDRY_RUNTIME_PROBE=1` and the same endpoint, agent name, and
+pinned version variables above, then run `uv run --no-sync python -m unittest
+tests.test_foundry_runtime_live_contract -v`.
+
+The local candidate can also pass a bounded expected-question category alongside
+the caller utterance. This provides context for short answers, but does not
+prove that a question was spoken or heard. Its revised agent instructions and
+contextual-answer probes have not been tested against Foundry; version 7 does
+not include those instructions. Updating the test agent and running the new
+billable probes require separate approval. The additional context cases also
+require `SURECALL_RUN_FOUNDRY_CONTEXT_PROBE=1`, so the existing runtime probe
+does not silently incur their extra requests.
+
+With agent settings present, the gateway initializes the Project client and
+interpreter at startup and closes them at shutdown. Semantic-agent settings
+alone do not enable the workflow; the separately gated workflow connects the
+interpreter to the relay. The safety evidence check establishes only that
+quoted text appeared in the input, not that the interpretation is correct.
 
 ### Terraform file map
 

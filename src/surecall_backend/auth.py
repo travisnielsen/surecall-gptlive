@@ -10,6 +10,8 @@ from jwt.exceptions import InvalidTokenError, PyJWKClientConnectionError, PyJWKC
 class Authorizer(Protocol):
     def authorize(self, header: str, *, mcp: bool) -> int: ...
 
+    def authorize_gateway(self, header: str) -> int: ...
+
 
 class EntraAuthorizer:
     def __init__(

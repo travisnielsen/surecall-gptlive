@@ -18,6 +18,10 @@ variables {
   gpt_live_deployment_name          = "live-deployment"
   gpt_live_model_version            = "example"
   gpt_live_model_sku                = "Standard"
+  semantic_model_name               = "synthetic-model"
+  semantic_model_version            = "synthetic-version"
+  semantic_model_sku                = "GlobalStandard"
+  semantic_model_capacity           = 1
   backend_image_digest              = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   backend_operator_user_object_id   = "44444444-4444-4444-4444-444444444444"
   gateway_image_digest              = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -35,6 +39,186 @@ run "acs_system_topic_disabled_by_default" {
       output.acs_eventgrid_system_topic_id == null
     )
     error_message = "The ACS system topic and gateway subscription must not be created by default."
+  }
+}
+
+run "gateway_deploys_all_agents_without_enabling_workflow" {
+  command = plan
+
+  assert {
+    condition = (
+      length(azurerm_cognitive_deployment.semantic) == 1 &&
+      length(azapi_data_plane_resource.gateway_semantic_agent) == 1 &&
+      length(azapi_data_plane_resource.gateway_order_matcher) == 1 &&
+      length(azapi_data_plane_resource.gateway_workflow_voice_agent) == 1 &&
+      contains(
+        [for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name],
+        "FOUNDRY_POLICY_AGENT_NAME"
+      ) &&
+      contains(
+        [for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name],
+        "FOUNDRY_ORDER_MATCHER_NAME"
+      ) &&
+      contains(
+        [for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name],
+        "APPLICATIONINSIGHTS_CONNECTION_STRING"
+      ) &&
+      !contains(
+        [for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name],
+        "GATEWAY_ENABLE_WORKFLOW"
+      )
+    )
+    error_message = "The gateway must deploy all agents and their shared model without activating the workflow."
+  }
+}
+
+run "workflow_requires_all_gates" {
+  command = plan
+
+  variables {
+    enable_gateway_workflow = true
+  }
+
+  expect_failures = [terraform_data.gateway_workflow_guard]
+}
+
+run "workflow_voice_can_be_prepared_without_activation" {
+  command = plan
+
+  assert {
+    condition = (
+      length(azapi_data_plane_resource.gateway_workflow_voice_agent) == 1 &&
+      azapi_data_plane_resource.gateway_workflow_voice_agent[0].body.definition.greeting ==
+      azapi_data_plane_resource.gateway_voice_agent[0].body.definition.greeting &&
+      azapi_data_plane_resource.gateway_workflow_voice_agent[0].body.definition.structured_inputs ==
+      azapi_data_plane_resource.gateway_voice_agent[0].body.definition.structured_inputs &&
+      !contains(
+        [for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name],
+        "GATEWAY_ENABLE_WORKFLOW"
+      )
+    )
+    error_message = "Preparing the separate voice agent must preserve the greeting and not activate the workflow."
+  }
+}
+
+run "workflow_passes_pinned_agent_and_destination" {
+  command = plan
+
+  variables {
+    enable_gateway_workflow                  = true
+    gateway_workflow_validation_acknowledged = true
+    gateway_transfer_number                  = "+12045550100"
+    semantic_model_name                      = "synthetic-model"
+    semantic_model_version                   = "synthetic-version"
+    semantic_model_sku                       = "GlobalStandard"
+    semantic_model_capacity                  = 1
+  }
+
+  override_resource {
+    target          = azapi_data_plane_resource.gateway_semantic_agent[0]
+    override_during = plan
+    values          = { output = { versions = { latest = { version = "2" } } } }
+  }
+
+  override_resource {
+    target          = azapi_data_plane_resource.gateway_order_matcher[0]
+    override_during = plan
+    values          = { output = { versions = { latest = { version = "3" } } } }
+  }
+
+  override_resource {
+    target          = azapi_data_plane_resource.gateway_workflow_voice_agent[0]
+    override_during = plan
+    values          = { output = { versions = { latest = { version = "4" } } } }
+  }
+
+  assert {
+    condition = (
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["GATEWAY_ENABLE_WORKFLOW"] == "true" &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["GATEWAY_WORKFLOW_VOICE_AGENT_VERSION"] == "4" &&
+      output.gateway_workflow_agents.semantic.version == "2" &&
+      output.gateway_workflow_agents.order_matcher.version == "3" &&
+      output.gateway_workflow_agents.voice.version == "4" &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["GATEWAY_TRANSFER_NUMBER"] == "+12045550100"
+    )
+    error_message = "The explicitly enabled workflow must receive its pinned voice agent and transfer destination."
+  }
+}
+
+run "order_matcher_is_pinned_and_reuses_semantic_model" {
+  command = plan
+
+  override_resource {
+    target          = azapi_data_plane_resource.gateway_semantic_agent[0]
+    override_during = plan
+    values          = { output = { versions = { latest = { version = "2" } } } }
+  }
+
+  override_resource {
+    target          = azapi_data_plane_resource.gateway_order_matcher[0]
+    override_during = plan
+    values          = { output = { versions = { latest = { version = "3" } } } }
+  }
+
+  assert {
+    condition = (
+      azapi_data_plane_resource.gateway_order_matcher[0].body.definition.model == azurerm_cognitive_deployment.semantic[0].name &&
+      azapi_data_plane_resource.gateway_order_matcher[0].body.definition.text.format.strict &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["FOUNDRY_ORDER_MATCHER_VERSION"] == "3"
+    )
+    error_message = "The matcher must reuse the semantic model and pass its pinned version."
+  }
+}
+
+run "semantic_agent_requires_model_configuration" {
+  command = plan
+
+  variables {
+    semantic_model_name = null
+  }
+
+  expect_failures = [terraform_data.semantic_agent_guard]
+}
+
+run "gateway_agents_are_absent_when_gateway_disabled" {
+  command = plan
+
+  variables {
+    enable_gateway = false
+  }
+
+  assert {
+    condition = (
+      length(azurerm_cognitive_deployment.semantic) == 0 &&
+      length(azapi_data_plane_resource.gateway_semantic_agent) == 0 &&
+      length(azapi_data_plane_resource.gateway_order_matcher) == 0 &&
+      length(azapi_data_plane_resource.gateway_workflow_voice_agent) == 0
+    )
+    error_message = "The gateway agents and shared model must not be deployed without the gateway."
+  }
+}
+
+run "semantic_agent_uses_configured_model_and_version" {
+  command = plan
+
+  override_resource {
+    target          = azapi_data_plane_resource.gateway_semantic_agent[0]
+    override_during = plan
+    values          = { output = { versions = { latest = { version = "2" } } } }
+  }
+
+  assert {
+    condition = (
+      azurerm_cognitive_deployment.semantic[0].model[0].name == "synthetic-model" &&
+      azurerm_cognitive_deployment.semantic[0].model[0].version == "synthetic-version" &&
+      azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.kind == "prompt" &&
+      azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.model == azurerm_cognitive_deployment.semantic[0].name &&
+      azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.text.format.type == "json_schema" &&
+      azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.text.format.strict &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["FOUNDRY_POLICY_AGENT_VERSION"] == "2" &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.secret_name }["APPLICATIONINSIGHTS_CONNECTION_STRING"] == "appinsights"
+    )
+    error_message = "The semantic agent must use the explicitly configured model and pass its pinned version to the gateway."
   }
 }
 

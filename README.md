@@ -3,8 +3,9 @@
 This is a **demo, single-caller POC**, not a service for real callers or
 emergencies. A gateway connects a Foundry GPT-Live voice assistant to a hosted
 MCP server and a Table Storage-backed caller/work-order API. The service cannot
-prove what a caller heard or said, guarantee truthful
-speech, or transfer the caller. It is not a working voice-order workflow.
+prove what a caller heard or said or guarantee truthful speech. The default
+deployment does not provide voice work orders or transfers. An experimental,
+default-off workflow is implemented locally but is not validated for live use.
 
 Local source includes a FastAPI/streamable-MCP host, persistent Azure Tables
 adapter, single-caller policy, sanitized Azure Monitor spans, candidate

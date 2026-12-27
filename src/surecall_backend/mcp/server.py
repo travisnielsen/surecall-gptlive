@@ -20,8 +20,8 @@ class CallContextUnavailable(Conflict):
     pass
 
 
-def _require_trusted_call_context() -> None:
-    raise CallContextUnavailable("The request cannot be associated with a verified phone call")
+class AddressVerificationRequired(Conflict):
+    pass
 
 
 def create_server(
@@ -56,8 +56,11 @@ def create_server(
             ) as span:
                 result = evaluate(operation)
                 span.set_attribute("surecall.outcome", result["outcome"])
-                if result.get("reason") == "call_context_unavailable":
-                    span.set_attribute("surecall.reason", "call_context_unavailable")
+                if result.get("reason") in {
+                    "call_context_unavailable",
+                    "address_verification_required",
+                }:
+                    span.set_attribute("surecall.reason", result["reason"])
                 if name == "report_hazard":
                     span.set_attribute("surecall.transfer", "not_attempted")
                 return result
@@ -74,6 +77,9 @@ def create_server(
         except CallContextUnavailable:
             logger.warning("MCP operation blocked: trusted call context unavailable")
             return {"outcome": "blocked", "reason": "call_context_unavailable"}
+        except AddressVerificationRequired:
+            logger.warning("MCP operation blocked: protected call gates are not enabled")
+            return {"outcome": "blocked", "reason": "address_verification_required"}
         except NotFound:
             return {"outcome": "not_found"}
         except Conflict:
@@ -107,6 +113,22 @@ def create_server(
         if not callable(authorize_gateway):
             return False
         return authorize_gateway(request.headers.get("authorization", "")) == 200
+
+    def _require_trusted_call_context() -> None:
+        request = server.get_context().request_context.request
+        if request is None or authorizer is None or not gateway_lookup_authorized():
+            raise CallContextUnavailable("No authenticated gateway context")
+        context_id = request.headers.get("x-surecall-call-context")
+        provider_connection_id = request.headers.get("x-surecall-provider-connection-id")
+        if not context_id or not provider_connection_id:
+            raise CallContextUnavailable("No call context was supplied")
+        try:
+            store.validate_call_context(context_id, provider_connection_id)
+        except (Conflict, NotFound, ValueError, Unavailable) as error:
+            raise CallContextUnavailable("The call context is not active") from error
+
+        # Legacy shared-session tools are not authorized by the call-bound address gate.
+        raise AddressVerificationRequired("protected call gates are not enabled")
 
     @server.tool(structured_output=True)
     def check_connectivity() -> dict[str, str]:

@@ -48,6 +48,7 @@ class ScriptedLive:
                 "delta": "check backend connection",
                 "start_ms": 100,
                 "end_ms": 900,
+                "boundary_trusted": True,
             }
         )
         self.events.put_nowait(

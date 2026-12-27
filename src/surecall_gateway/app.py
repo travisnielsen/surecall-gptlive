@@ -3,9 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -15,7 +14,9 @@ from azure.core.exceptions import AzureError
 from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse
 
-from .calls import Admission, Call, CallRegistry
+from .call_control import ControlState
+from .calls import Admission, Call, CallRegistry, is_valid_caller_phone
+from .telemetry import GatewayTelemetry
 
 logger = logging.getLogger("surecall.gateway")
 _MAX_BODY = 65536
@@ -108,7 +109,7 @@ def _acs_caller_phone(data: dict[str, Any]) -> str | None:
         return None
     phone = caller.get("phoneNumber")
     value = phone.get("value") if isinstance(phone, dict) else None
-    if not isinstance(value, str) or not re.fullmatch(r"\+[1-9][0-9]{6,14}", value):
+    if not is_valid_caller_phone(value):
         return None
     if "rawId" in caller:
         raw_id = caller["rawId"]
@@ -126,19 +127,37 @@ def create_app(
     relay: MediaRelay,
     *,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    startup: Callable[[], Awaitable[None]] | None = None,
     shutdown: Callable[[], Awaitable[None]] | None = None,
     caller_lookup: CallerLookup | None = None,
+    telemetry: GatewayTelemetry | None = None,
 ) -> FastAPI:
     registry = CallRegistry(max_calls=settings.max_calls)
     guards: set[asyncio.Task[None]] = set()
 
     async def finish(call: Call, *, hang_up: bool) -> None:
-        if not await registry.close(call) or not hang_up or not call.connection_id:
+        if not hang_up or not call.connection_id:
+            await registry.close(call)
+            return
+        control = call.control
+        if control is None:
+            logger.error("Call control unavailable; refusing untracked hangup")
             return
         try:
-            await asyncio.wait_for(acs.hang_up(call.connection_id), timeout=10)
+            await control.hang_up(acs.hang_up, timeout=10)
+        except ValueError:
+            if control.state is ControlState.TRANSFER_ACCEPTED:
+                await registry.close(call)
+            elif control.state in {ControlState.HANGUP_SUBMITTED, ControlState.HANGUP_UNKNOWN}:
+                await registry.close(call)
+            elif control.state is not ControlState.HANGUP_IN_FLIGHT:
+                logger.warning("Call cleanup deferred while transfer outcome is unresolved")
+            return
         except (AzureError, TimeoutError):
             logger.error("Call hangup failed")
+        finally:
+            if control.state in {ControlState.HANGUP_SUBMITTED, ControlState.HANGUP_UNKNOWN}:
+                await registry.close(call)
 
     async def guard(call: Call) -> None:
         try:
@@ -152,6 +171,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
+            if startup is not None:
+                await startup()
             yield
         finally:
             try:
@@ -216,15 +237,15 @@ def create_app(
                 source = data.get("from")
                 kind = source.get("kind") if isinstance(source, dict) else None
                 source_kind = (
-                    kind if kind in ("phoneNumber", "communicationUser", "microsoftTeamsUser")
-                    else "other" if kind is not None else "missing"
+                    kind
+                    if kind in ("phoneNumber", "communicationUser", "microsoftTeamsUser")
+                    else "other"
+                    if kind is not None
+                    else "missing"
                 )
                 phone_field = source.get("phoneNumber") if isinstance(source, dict) else None
                 phone_value = phone_field.get("value") if isinstance(phone_field, dict) else None
-                phone_e164 = (
-                    isinstance(phone_value, str)
-                    and re.fullmatch(r"\+[1-9][0-9]{6,14}", phone_value) is not None
-                )
+                phone_e164 = is_valid_caller_phone(phone_value)
                 raw_id = source.get("rawId") if isinstance(source, dict) else None
                 raw_matches = (
                     isinstance(raw_id, str)
@@ -258,7 +279,9 @@ def create_app(
                         outcome = getattr(outcome, "value", outcome)
                         name = getattr(result, "greeting_name", None)
                         if outcome == "matched":
-                            await registry.complete_lookup(call, "matched", name)
+                            await registry.complete_lookup(
+                                call, "matched", name, trusted_caller_phone=phone
+                            )
                         elif outcome in {"not_found", "ambiguous", "invalid"}:
                             await registry.complete_lookup(call, outcome)
                         else:
@@ -280,14 +303,20 @@ def create_app(
             base_url = settings.public_url.rstrip("/")
             media_url = "wss://" + urlsplit(base_url).netloc + f"/media/{call.handle}"
             try:
-                connection_id = await asyncio.wait_for(
-                    acs.answer(
-                        data["incomingCallContext"],
-                        f"{base_url}/callbacks/{call.handle}",
-                        media_url,
-                    ),
-                    timeout=settings.answer_timeout,
+                span = (
+                    telemetry.span("gateway.call.answer", call_id=call.diagnostic_id)
+                    if telemetry is not None
+                    else nullcontext()
                 )
+                with span:
+                    connection_id = await asyncio.wait_for(
+                        acs.answer(
+                            data["incomingCallContext"],
+                            f"{base_url}/callbacks/{call.handle}",
+                            media_url,
+                        ),
+                        timeout=settings.answer_timeout,
+                    )
             except (AzureError, TimeoutError, RuntimeError) as error:
                 await registry.close(call)
                 logger.error("Incoming call answer failed")
@@ -322,6 +351,27 @@ def create_app(
                 "Microsoft.Communication.AnswerFailed",
             }:
                 await finish(call, hang_up=False)
+            elif event_type in {
+                "Microsoft.Communication.CallTransferAccepted",
+                "Microsoft.Communication.CallTransferFailed",
+            }:
+                operation = data.get("operationContext") if isinstance(data, dict) else None
+                if not isinstance(operation, str) or not operation or len(operation) > 256:
+                    raise HTTPException(400, "Invalid transfer event")
+                if call.control is None:
+                    raise HTTPException(409, "Call control unavailable")
+                matched = await call.control.transfer_event(
+                    connection_id,
+                    operation,
+                    accepted=event_type == "Microsoft.Communication.CallTransferAccepted",
+                )
+                if matched and event_type == "Microsoft.Communication.CallTransferAccepted":
+                    await finish(call, hang_up=False)
+                elif matched and call.media_closed.is_set():
+                    logger.error("Transfer failed after media closed; spoken guidance unavailable")
+                    await finish(call, hang_up=True)
+                elif not matched:
+                    logger.warning("Unmatched transfer callback ignored")
         return JSONResponse({"accepted": True})
 
     @app.websocket("/media/{handle}")
@@ -351,6 +401,7 @@ def create_app(
         try:
             await relay(websocket, call)
         finally:
+            call.media_closed.set()
             await finish(call, hang_up=True)
 
     return app

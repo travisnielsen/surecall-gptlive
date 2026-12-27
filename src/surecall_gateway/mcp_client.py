@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import urlsplit
@@ -15,8 +14,9 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
 
+from .calls import is_valid_caller_phone
+
 logger = logging.getLogger("surecall.gateway")
-_E164 = re.compile(r"^\+[1-9][0-9]{6,14}$")
 
 
 class ConnectivityOutcome(Enum):
@@ -125,7 +125,7 @@ class McpConnectivityClient:
         return outcome
 
     async def lookup_caller_greeting(self, caller_phone: str) -> CallerLookupResult:
-        if not isinstance(caller_phone, str) or not _E164.fullmatch(caller_phone):
+        if not is_valid_caller_phone(caller_phone):
             return CallerLookupResult(CallerLookupOutcome.INVALID)
         try:
             async with asyncio.timeout(10):

@@ -5,6 +5,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -15,11 +16,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from opentelemetry.trace import Tracer, get_current_span
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.types import UUID4
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
 from ..auth import Authorizer, EntraAuthorizer
+from ..backend.address import Address
 from ..backend.table_store import Conflict, DemoError, NotFound, TableStore, Unavailable
 from ..diagnostics import configure_logging, debug_event, logger, request_metadata
 from ..mcp.server import create_server
@@ -46,6 +49,60 @@ class SessionInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     minutes: int = Field(default=15, ge=1, le=60)
+
+
+class CallContextInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    callerPhone: str
+    idempotencyKey: UUID4
+    providerConnectionId: str = Field(min_length=1, max_length=512)
+
+
+class CallContextCloseInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    callContextId: UUID4
+    providerConnectionId: str = Field(min_length=1, max_length=512)
+
+
+class CallAddressInput(CallContextCloseInput):
+    revision: int = Field(strict=True, ge=1)
+    streetNumber: str = Field(default="", max_length=20)
+    streetName: str = Field(default="", max_length=80)
+    city: str = Field(default="", max_length=80)
+
+
+class CallStatusInput(CallContextCloseInput):
+    revision: int = Field(strict=True, ge=1)
+
+
+class BoundIssueInput(CallStatusInput):
+    description: str = Field(min_length=1, max_length=512)
+
+
+class BoundIssueRevisionInput(CallStatusInput):
+    issueRevision: int = Field(strict=True, ge=1)
+
+
+class BoundSequenceInput(BoundIssueRevisionInput):
+    sequence: int = Field(strict=True, ge=0)
+
+
+class BoundDuplicateInput(BoundIssueRevisionInput):
+    snapshot: UUID4
+    result: Literal["clear", "duplicate", "unknown"]
+
+
+class BoundReviewInput(BoundIssueRevisionInput):
+    reviewSequence: int = Field(strict=True, ge=0)
+    approvalSequence: int = Field(strict=True, ge=0)
+
+
+class BoundTextChoiceInput(BoundIssueRevisionInput):
+    offerSequence: int = Field(strict=True, ge=0)
+    decisionSequence: int = Field(strict=True, ge=0)
+    accept: bool = Field(strict=True)
 
 
 class OrderInput(BaseModel):
@@ -93,6 +150,7 @@ def create_app(
         async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
             if request.url.path in {"/health", "/ready"}:
                 return await call_next(request)
+            is_call_context = request.url.path.startswith("/api/call-context/")
             if (
                 authorizer is not None
                 and operator_config is not None
@@ -100,6 +158,10 @@ def create_app(
             ):
                 return await call_next(request)
             if authorizer is None:
+                if is_call_context:
+                    return JSONResponse(
+                        {"detail": "Authenticated gateway access required"}, status_code=403
+                    )
                 try:
                     loopback = bool(
                         request.client and ipaddress.ip_address(request.client.host).is_loopback
@@ -113,11 +175,13 @@ def create_app(
                 if not loopback or forwarded:
                     return JSONResponse({"detail": "Local access only"}, status_code=403)
             else:
-                status = await run_in_threadpool(
-                    authorizer.authorize,
-                    request.headers.get("authorization", ""),
-                    mcp=request.url.path.rstrip("/") == "/mcp",
-                )
+                header = request.headers.get("authorization", "")
+                if is_call_context:
+                    status = await run_in_threadpool(authorizer.authorize_gateway, header)
+                else:
+                    status = await run_in_threadpool(
+                        authorizer.authorize, header, mcp=request.url.path.rstrip("/") == "/mcp"
+                    )
                 if status != 200:
                     if request.url.path.rstrip("/") == "/mcp":
                         debug_event("mcp_auth_rejected", status=status)
@@ -133,6 +197,17 @@ def create_app(
                     method=request.method,
                     **request_metadata(request.headers),
                 )
+            if is_call_context and tracer:
+                context = TraceContextTextMapPropagator().extract(dict(request.headers))
+                with tracer.start_as_current_span(
+                    "call_context_request",
+                    context=context,
+                    record_exception=False,
+                    set_status_on_exception=False,
+                ) as span:
+                    response = await call_next(request)
+                    span.set_attribute("http.response.status_code", response.status_code)
+                    return response
             if is_mcp and tracer:
                 with tracer.start_as_current_span(
                     "mcp_request", record_exception=False, set_status_on_exception=False
@@ -216,11 +291,133 @@ def create_app(
     def arm(payload: SessionInput) -> dict[str, object]:
         return store.arm(payload.minutes)
 
+    @app.post("/api/call-context/open")
+    def open_call_context(payload: CallContextInput) -> dict[str, object]:
+        result = store.open_call_context(
+            payload.callerPhone,
+            str(payload.idempotencyKey),
+            payload.providerConnectionId,
+        )
+        return {
+            "callContextId": result["call_context_id"],
+            "expires": result["expires"],
+            "revision": result["revision"],
+        }
+
+    @app.post("/api/call-context/close")
+    def close_call_context(payload: CallContextCloseInput) -> dict[str, object]:
+        return store.close_call_context(str(payload.callContextId), payload.providerConnectionId)
+
+    @app.post("/api/call-context/latch-hazard")
+    def latch_call_hazard(payload: CallContextCloseInput) -> dict[str, object]:
+        revision = store.latch_call_hazard(str(payload.callContextId), payload.providerConnectionId)
+        return {"outcome": "latched", "revision": revision}
+
+    @app.post("/api/call-context/verify-address")
+    def verify_call_address(payload: CallAddressInput) -> dict[str, object]:
+        return store.verify_call_address(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            Address(payload.streetNumber, payload.streetName, payload.city),
+        )
+
+    @app.post("/api/call-context/revoke-address")
+    def revoke_call_address(payload: CallStatusInput) -> dict[str, object]:
+        return store.revoke_call_address(
+            str(payload.callContextId), payload.providerConnectionId, payload.revision
+        )
+
+    @app.post("/api/call-context/open-orders")
+    def verified_open_orders(payload: CallStatusInput) -> list[dict[str, object]]:
+        return store.verified_open_orders(
+            str(payload.callContextId), payload.providerConnectionId, payload.revision
+        )
+
+    @app.post("/api/call-context/issue")
+    def set_bound_issue(payload: BoundIssueInput) -> dict[str, int]:
+        return store.set_bound_issue(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.description,
+        )
+
+    @app.post("/api/call-context/safety-question")
+    def record_bound_question(payload: BoundSequenceInput) -> dict[str, int]:
+        return store.record_bound_question(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.issueRevision,
+            payload.sequence,
+        )
+
+    @app.post("/api/call-context/safety-clearance")
+    def record_bound_safety_clearance(payload: BoundSequenceInput) -> dict[str, int]:
+        return store.record_bound_safety_clearance(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.issueRevision,
+            payload.sequence,
+        )
+
+    @app.post("/api/call-context/duplicate-snapshot")
+    def snapshot_bound_duplicates(payload: BoundIssueRevisionInput) -> dict[str, object]:
+        return store.snapshot_bound_duplicates(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.issueRevision,
+        )
+
+    @app.post("/api/call-context/duplicate-result")
+    def record_bound_duplicate_result(payload: BoundDuplicateInput) -> dict[str, int]:
+        return store.record_bound_duplicate_result(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.issueRevision,
+            str(payload.snapshot),
+            payload.result,
+        )
+
+    @app.post("/api/call-context/review")
+    def record_bound_review(payload: BoundReviewInput) -> dict[str, int]:
+        return store.record_bound_review(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.issueRevision,
+            payload.reviewSequence,
+            payload.approvalSequence,
+        )
+
+    @app.post("/api/call-context/text-choice")
+    def record_bound_text_choice(payload: BoundTextChoiceInput) -> dict[str, int]:
+        return store.record_bound_text_choice(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.issueRevision,
+            payload.offerSequence,
+            payload.decisionSequence,
+            payload.accept,
+        )
+
+    @app.post("/api/call-context/create-order")
+    def create_bound_order(payload: BoundIssueRevisionInput) -> dict[str, object]:
+        return store.create_bound_order(
+            str(payload.callContextId),
+            payload.providerConnectionId,
+            payload.revision,
+            payload.issueRevision,
+        )
+
     @app.post("/api/callers", status_code=201)
     def create_caller(payload: CallerInput) -> dict[str, object]:
-        address = payload.model_dump(
-            exclude={"callerPhone", "unit", "caller"}, exclude_none=True
-        )
+        address = payload.model_dump(exclude={"callerPhone", "unit", "caller"}, exclude_none=True)
         return store.create_caller(payload.callerPhone, payload.unit, payload.caller, **address)
 
     @app.get("/api/callers")
@@ -233,9 +430,7 @@ def create_app(
 
     @app.put("/api/callers/{phone}")
     def update_caller(phone: str, payload: CallerInput) -> dict[str, str]:
-        address = payload.model_dump(
-            exclude={"callerPhone", "unit", "caller"}, exclude_none=True
-        )
+        address = payload.model_dump(exclude={"callerPhone", "unit", "caller"}, exclude_none=True)
         return store.update_caller(
             phone, payload.callerPhone, payload.unit, payload.caller, **address
         )
@@ -265,9 +460,7 @@ def create_app(
         return result
 
     @app.put("/api/work-orders/{order_id}")
-    def update_operator_order(
-        order_id: str, payload: OperatorOrderUpdate
-    ) -> dict[str, object]:
+    def update_operator_order(order_id: str, payload: OperatorOrderUpdate) -> dict[str, object]:
         return store.update_operator_order(order_id, payload.description, payload.status)
 
     @app.delete("/api/work-orders/{order_id}", status_code=204)

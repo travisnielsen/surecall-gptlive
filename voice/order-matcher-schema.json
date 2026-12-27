@@ -1,0 +1,27 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "outcome": {
+      "enum": [
+        "match",
+        "no_match",
+        "ambiguous"
+      ],
+      "title": "Outcome",
+      "type": "string"
+    },
+    "matched_order_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Matched Order Ids",
+      "type": "array"
+    }
+  },
+  "required": [
+    "outcome",
+    "matched_order_ids"
+  ],
+  "title": "OrderMatch",
+  "type": "object"
+}

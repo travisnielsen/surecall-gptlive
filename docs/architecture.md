@@ -66,8 +66,8 @@ detection are in memory, so they do not guarantee exactly-once behavior
 across restarts.
 
 Client-delegation events identify the delegation but do not contain the task
-text. The gateway matches bounded recent transcript fragments against a narrow
-set of connectivity-check phrases. It calls the real MCP
+text. In the default connectivity demo, the gateway matches bounded recent
+transcript fragments against a narrow set of connectivity-check phrases. It calls the real MCP
 `check_connectivity` tool and returns a correlated outcome as commentary;
 ambiguous or unsupported requests do not invoke business tools. A diagnostic
 UUID links gateway completion and backend tool-execution logs; it is not a call
@@ -103,15 +103,43 @@ The data-free connectivity check does not access caller, session, or
 work-order data. The separate greeting lookup returns only a validated name
 for one match, and requires the gateway application identity; that identity
 does not independently prove telephony provenance to the backend. Other hosted
-MCP caller-history, work-order, safety and hazard tools fail closed. The gateway does not dispatch those operations and
-cannot transfer or summon help. The operator REST API remains separately
-authorized and can use shared backend and Table Storage logic; operator
-creation is independent of the model-reported safety gate.
+MCP caller-history, work-order, safety and hazard tools fail closed. The
+default gateway does not dispatch protected operations or transfer calls.
+The operator REST API remains separately authorized and can use shared
+backend and Table Storage logic; operator creation is independent of the
+model-reported safety gate.
 
-GPT-Live can speak independently of backend work. The current system cannot
-guarantee truthful spoken results, a safety check before voice creation, or
-detection of hazards volunteered at any point. Protected voice operations and
-deterministic safety behavior require future design and validation.
+An experimental, default-off workflow composes the relay with call-local
+semantic observations, authenticated backend contexts and ACS call control.
+The backend checks call binding, address and current issue gates before
+protected operations. The gateway sends only bounded directives and confirmed
+results to GPT-Live. For client delegations, it sends correlated quiet workflow
+context; observation and authorized actions continue independently, and
+confirmed results are supplied through the existing directives. A delegation
+event is neither completed speech nor authorization for an action. The separate observer, order matcher and workflow voice
+agent require service compatibility tests before activation; their source and
+mock tests are not proof of deployed behavior.
+
+GPT-Live transcript fragments do not establish a completed caller turn. The
+gateway infers utterances using a 0.75-second idle interval and timestamp
+gaps; safety answers and the consecutive off-topic count are best effort.
+It preserves the required question and answer ordering, semantic evidence,
+address checks and hazard escalation. When an identifiable late overlap
+affects a safety answer, local clearance is invalidated and the question must
+be asked again. A continuation without overlapping timestamps may not be
+recognized, and an action already submitted cannot necessarily be undone.
+
+If an issue has been described but safety cannot be cleared within 60 seconds,
+the experimental workflow attempts an announced live-agent transfer instead
+of creating an order. The deadline allows more time than the observer's
+30-second request timeout, but may still interrupt slow conversations. It does
+not apply the new-issue safety check to status requests, and it does not
+guarantee transfer success or safety.
+
+GPT-Live can speak independently of backend work. The system cannot guarantee
+truthful spoken results, detection of hazards, prompt playback, or what a
+caller heard. Sending audio and waiting for estimated duration is not proof of
+ACS playback or hearing.
 
 The new agent and sessions request `store: false`, and the gateway does not
 start ACS recording. Platform telemetry may still retain metadata under the
