@@ -60,6 +60,34 @@ Configure the `semantic_model_*` values as well: the gateway deployment
 creates the semantic observer, order matcher, and workflow voice agent together.
 Deploying them does not enable the experimental call workflow.
 
+The current example selects `gpt-5.4-mini` version `2026-03-17` and
+`semantic_reasoning_effort = "low"`. Terraform applies the effort to the
+observer definition and the gateway's `FOUNDRY_POLICY_REASONING_EFFORT`.
+The shared model change also affects the legacy order matcher, whose reasoning
+configuration is unchanged. For local startup, set
+`FOUNDRY_POLICY_REASONING_EFFORT=low` in the gateway environment file.
+Omission defaults to `low`; invalid values fail startup. Accepted configuration
+values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`, but the
+selected model must support the chosen value; this is not a compatibility
+matrix. Unsupported model/effort combinations fail rather than retrying with a
+different effort. An effort change does not require changing the strict schema.
+Foundry rejects request-level `reasoning` overrides when `agent_reference` is
+specified. The published observer definition supplies the reasoning level.
+The gateway checks the pinned definition once at startup and rejects a missing
+or mismatched effort; the local environment is an expectation, not an override.
+To change the level, publish `semantic_reasoning_effort` through Terraform and
+update the local environment and version pin together.
+After Terraform publication, refresh local agent-version pins from
+`gateway_workflow_agents`; editing the local environment does not switch the
+model behind a previously deployed agent version.
+
+To protect the initial greeting from being cut off, for example by echo of the
+greeting on the caller's line, the gateway ignores caller interruptions for the
+first `gateway_greeting_protection_seconds` (default `5`, `0` disables) of
+audible agent audio. Locally, set `GATEWAY_GREETING_PROTECTION_SECONDS` and
+restart the gateway. Caller speech is still sent to the agent during this window,
+but it does not stop playback. This is not echo cancellation.
+
 Set `backend_operator_user_object_id` to the Microsoft Entra **user object ID**
 of the person who will operate the demo. This user must exist in the Azure
 workload tenant, not just the separate Teams tenant. Terraform assigns this
@@ -130,6 +158,50 @@ Terraform state; use `--build` to build both. Selective builds require the
 other image to already exist in state. The registry bootstrap uses Terraform
 targeting only to resolve the image-build dependency; the subsequent full
 plan reconciles the complete configuration, including other app changes.
+
+The experimental workflow's close receipt is not compatible between older and
+newer gateway and backend images. Before upgrading or rolling back either
+component, disable the workflow and drain active workflow calls. Deploy both
+compatible images, verify the running revisions and configuration, and keep
+the workflow disabled until the required controlled validation is authorized.
+The previous backend cannot supply the newer reconciliation receipt, including
+for calls already closed by that backend. Avoid single-image upgrades while
+workflow calls are active.
+
+### Workflow agent/runtime version alignment
+
+The voice-led checkpoint runtime requires the updated
+[`voice/voice-assistant-workflow.yaml`](../voice/voice-assistant-workflow.yaml)
+and the observer's
+[`voice/semantic-observer.yaml`](../voice/semantic-observer.yaml) /
+[`voice/semantic-observer-schema.json`](../voice/semantic-observer-schema.json).
+The observer wire contract is `semantic-observation/v4`: a strict envelope
+with one native-delegation packet, per-component address comparison, native
+answer provenance, model-derived topic budget and optional order comparisons.
+The production workflow no longer starts periodic/idle policy observers or
+the safety fallback timer. The unchanged demo voice agent and legacy order
+matcher are separate from this native path.
+
+Deploy the backend and gateway together: the gateway now requires the private
+`/api/call-context/reference-address` endpoint before ordinary address matching.
+The existing greeting lookup remains unchanged. Verified addresses reach
+GPT-Live only after the backend gate passes, for informational readback and
+reuse during the current call. No environment setting restores old policing.
+
+Disable the workflow and drain active calls before separately approved rollout.
+`bash scripts/deploy.sh --build` rebuilds both applications and applies the full
+Terraform configuration, including authored agents/schema; it is not an
+agent-only publication command. Review its full plan and exported
+`gateway_workflow_agents` versions before activation.
+Do not use a gateway-only build for this coordinated backend contract change.
+
+Terraform configures the deployed gateway's agent pins. It does not edit the
+local gateway environment. For local testing, separately update
+`GATEWAY_WORKFLOW_VOICE_AGENT_VERSION` and `FOUNDRY_POLICY_AGENT_VERSION` to the published
+workflow/observer versions and restart the local gateway. Keep credentials out
+of logs and shared artifacts. Publishing agents, applying Terraform, restarting
+services and making calls require separate authorization; local tests do not
+verify actual voice adherence, latency, ACS transfer or disconnect.
 
 Terraform ignores changes to the NAT public IP's `ip_tags`, which Azure can
 populate, to avoid unnecessary replacement. Ordinary resource tags remain
@@ -256,15 +328,13 @@ approved source. The operator page needs no separate environment file.
 In a separate terminal, start the local backend:
 
 ```sh
-uv run --locked uvicorn surecall_backend.api.app:app_from_environment \
-  --factory --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers \
-  --env-file src/surecall_backend/.env
+uv run --locked surecall-mcp
 ```
 
-Run this from the repository root. Uvicorn loads the specified file, without
-overriding variables already present in the process environment, and listens
-on loopback. The existing `uv run surecall-mcp` command still loads the
-repository-root `.env` instead; it does not load the service-specific file.
+Run this from the repository root. The command loads
+`src/surecall_backend/.env` and listens on loopback. It clears inherited
+SureCall application settings before loading the file; unrelated environment
+variables, such as `PATH` and Azure CLI configuration, remain available.
 Keep the server running. With `AUTH_MODE=entra`, open `http://localhost:8000/operator` or
 `http://127.0.0.1:8000/operator` and sign in as the assigned operator. The
 browser registration includes both local redirect URIs for this demo; use a
@@ -272,12 +342,12 @@ separate registration without development redirects for production.
 The operator form accepts a 10-digit US number such as `(202) 555-0123`, or
 an international number such as `+44 20 7946 0958`. It adds country code `1`
 to 10-digit US entries and stores numbers as digits including the country
-code. Formatting and length checks do not verify that a number exists. **Original
-phone** is filled automatically when editing and stays blank for new callers.
-To recover an interrupted edit or deletion after a reload, use **Recover
-interrupted operation** and enter the original stored number, including any
-country code shown. For an edit, re-enter the exact same changes before saving;
-for a deletion, retry **Delete original caller**.
+code. Formatting and length checks do not verify that a number exists.
+The **Customers** and **Work Orders** lists reload on navigation and when the
+tab regains focus. If saving an edit fails, keep the dialog open and save the
+same changes again. If a deletion fails, select **Delete** again. The page has
+no control for resuming an interrupted phone-number change after a reload; use
+the caller API with the original stored number.
 Set `LOG_LEVEL=DEBUG` in the backend environment file and restart the server to investigate
 MCP request metadata. Supported levels are `DEBUG`, `INFO` (the default),
 `WARNING`, `ERROR`, and `CRITICAL`. Set it back to `INFO` after debugging.
@@ -304,7 +374,8 @@ The MCP receives delegated requests rather than the phone call itself.
 To debug the gateway locally, the gateway listens on port 8000, and a local
 MCP backend listens on port 8002. The tunnel exposes only the gateway. Event
 Grid and ACS requests still require their normal provider tokens; only the
-loopback MCP connection runs without authentication.
+loopback backend connection, including call-context requests, runs without
+authentication. Other processes on the same machine can access it.
 
 1. Start Azurite as described above. Copy the
    [backend template](../src/surecall_backend/.env.example) and set
@@ -331,16 +402,43 @@ uv run --locked bash scripts/run-local.sh
 ```
 
    The command uses Honcho to label logs `backend.1` and `gateway.1`, loads
-   each service's `.env`, and stops both services on Ctrl+C. It requires
-   Azurite and the tunnel to be running separately. The Azure gateway
-   container retains port 8001.
+   each service's `.env`, and stops both services on Ctrl+C. Each process
+   clears inherited SureCall application settings before loading its own
+   file, while retaining unrelated environment variables. It requires Azurite
+   and the tunnel to be running separately. The Azure gateway container
+   retains port 8001.
 
    For gateway troubleshooting, set `GATEWAY_LOG_LEVEL=DEBUG` in the gateway
    environment file and restart the services. Gateway DEBUG logs include an
    ephemeral per-call diagnostic ID, caller-source type and validation,
-   lookup outcome, context acknowledgment, and initial audio stages. These
+   lookup outcome, context acknowledgment, and initial audio stages. The same
+   level also enables the `surecall_gateway.*` workflow modules; successful HTTP
+   responses alone do not establish accepted observations or completed lookups.
+   Workflow diagnostics include:
+
+   - Checkpoint/delegation IDs, episode IDs, agent version, model response ID,
+     queue/capacity/request timing, and inference usage.
+   - Parsed versus accepted, unavailable, stale or ignored observations.
+     Rejections use fixed reason codes (for example `question_provenance`),
+     not provider error bodies or caller text. Question-provenance diagnostics
+     include ID counts and timing boundaries, not question wording.
+   - Changed workflow state, pending operations/checkpoints, address-component
+     presence and unresolved counts, topic decisions and consecutive counts,
+     and the gate blocking progress.
+   - Status-context readiness, address verification outcome, open-order lookup
+     start/result count/duration, selection outcome, and lookup failure stage.
+   - Directive kind, event/delegation correlation, and sent/suppressed/error
+     outcome. Sent does not establish that the caller heard the directive.
+   - Call-control transitions and callback matching. Cleanup rejections include
+     state, closed status and reason; they do not imply a transfer occurred.
+
+   The gateway's diagnostic call ID is consistent across these application
+   events. DEBUG state summaries are emitted on meaningful state changes,
+   not every audio frame. Routine `httpx2` request INFO messages are suppressed;
+   third-party logging is not globally switched to DEBUG. These
    application messages do not include phone numbers, names, transcripts,
-   tokens, or audio by default. With explicit approval for a controlled test,
+   credentials, or audio by default. Token usage counts are diagnostic metadata.
+   With explicit approval for a controlled test,
    `GATEWAY_LOG_CALLER_ID=true` also logs validated caller phone numbers at
    DEBUG. This is sensitive; remove the setting after testing. Server and
    infrastructure logs can still contain sensitive identifiers, including

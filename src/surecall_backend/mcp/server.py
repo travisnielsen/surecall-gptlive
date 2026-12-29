@@ -170,7 +170,7 @@ def create_server(
 
     @server.tool(structured_output=True)
     def get_open_work_order(wo_id: str) -> dict[str, Any]:
-        """Find a work order, or return no result."""
+        """Find a work order with its status, created and last-updated times and notes."""
         return run("lookup_order", lambda: routine(lambda: store.get_order(wo_id)))
 
     @server.tool(structured_output=True)

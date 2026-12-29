@@ -8,9 +8,20 @@ from enum import StrEnum
 from .address_facts import AddressCandidate, collect_address
 from .calls import Call
 from .intake import DuplicateResult, IntakeDraft, IntakeSnapshot
-from .observation_state import ObservationDisposition, ObservationState
+from .observation_state import ObservationDisposition, ObservationState, ObservedTurn
 from .spoken_evidence import QuestionEvidence
 from .transcript_observer import ObservationRevision
+
+
+def _requested_intent(turn: ObservedTurn) -> str | None:
+    """The new request in a turn, ignoring intent carried over into a grounded finish."""
+    observation = turn.observation
+    if (
+        observation.close_decision == "finish" and turn.close_basis is not None
+        and observation.issue_description is None
+    ):
+        return None
+    return observation.intent
 
 
 class WorkflowPhase(StrEnum):
@@ -54,6 +65,7 @@ class WorkflowSnapshot:
     close_question_sequence: int | None = None
     handoff_question_sequence: int | None = None
     safety_fallback: bool = False
+    close_started_revision: int | None = None
 
 
 class CallWorkflow:
@@ -82,6 +94,7 @@ class CallWorkflow:
         self._request_start = 0
         self._close_question_sequence: int | None = None
         self._close_question_revision: int | None = None
+        self._close_started_revision: int | None = None
         self._handoff_question_sequence: int | None = None
         self._handoff_question_revision: int | None = None
         self._finish_revision: int | None = None
@@ -101,6 +114,7 @@ class CallWorkflow:
         self._on_hazard = None
         self._close_question_sequence = None
         self._close_question_revision = None
+        self._close_started_revision = None
         self._handoff_question_sequence = None
         self._handoff_question_revision = None
         self._finish_revision = None
@@ -126,6 +140,7 @@ class CallWorkflow:
             self._close_question_sequence,
             self._handoff_question_sequence,
             self._safety_fallback,
+            self._close_started_revision,
         )
 
     async def request_handoff(self, expected: ObservationRevision) -> None:
@@ -242,6 +257,7 @@ class CallWorkflow:
             ):
                 raise ValueError("call cannot enter closing")
             self._phase = WorkflowPhase.CALL_CLOSE
+            self._close_started_revision = expected.workflow_revision + 1
             self._close_question_sequence = None
             self._close_question_revision = None
             self._finish_revision = None
@@ -267,12 +283,13 @@ class CallWorkflow:
                     if self._finish_revision is not None
                     and turn.revision.workflow_revision >= self._finish_revision
                     and not turn.uncertain
-                    and turn.observation.intent is not None
+                    and _requested_intent(turn) is not None
                 ),
                 None,
             )
             if first_request is None:
                 self._phase = WorkflowPhase.CALL_CLOSE
+                self._close_started_revision = expected.workflow_revision + 1
             else:
                 self._phase = WorkflowPhase.RESOLVE_INTENT
                 self._request_start = first_request
@@ -311,8 +328,6 @@ class CallWorkflow:
                 or self._phase is not WorkflowPhase.CALL_CLOSE
                 or self._pending is not None
                 or self._observations.pending_clarifications
-                or self._close_question_sequence is None
-                or self._close_question_revision is None
             ):
                 raise ValueError("closing answer is unavailable")
             turns = self._observations.turns
@@ -320,11 +335,36 @@ class CallWorkflow:
             if index is None:
                 raise ValueError("closing answer is unavailable")
             turn = turns[index]
+            semantic_question = (
+                turn.close_basis == "question" and bool(turn.question_event_ids)
+                and turn.question_end_ms is not None
+            )
+            explicit = (
+                turn.close_basis == "explicit"
+                and self._close_started_revision is not None
+                and turn.revision.workflow_revision >= self._close_started_revision
+            )
+            requested = _requested_intent(turn)
+            new_request = (
+                requested is not None and self._close_started_revision is not None
+                and turn.revision.workflow_revision >= self._close_started_revision
+            )
+            question_sequence = (
+                turn.question_end_ms if semantic_question else self._close_question_sequence
+            )
+            question_revision = (
+                turn.revision.workflow_revision
+                if semantic_question else self._close_question_revision
+            )
             if (
                 turn.uncertain
+                or not turn.routine
                 or turn.start_ms is None
-                or turn.start_ms <= self._close_question_sequence
-                or turn.revision.workflow_revision < self._close_question_revision
+                or (not explicit and not new_request and (
+                    question_sequence is None or question_revision is None
+                    or turn.start_ms <= question_sequence
+                    or turn.revision.workflow_revision < question_revision
+                ))
                 or turn.revision.issue_revision != expected.issue_revision
                 or (
                     turn.observation.close_decision not in {"finish", "continue"}
@@ -332,9 +372,9 @@ class CallWorkflow:
                 )
             ):
                 raise ValueError("closing answer is ambiguous or stale")
-            if turn.observation.intent is not None or turn.observation.close_decision == "continue":
+            if requested is not None or turn.observation.close_decision == "continue":
                 self._phase = WorkflowPhase.RESOLVE_INTENT
-                self._request_start = index if turn.observation.intent is not None else index + 1
+                self._request_start = index if requested is not None else index + 1
                 self._intake = IntakeDraft(expected.issue_revision)
             else:
                 self._phase = WorkflowPhase.FINISHING

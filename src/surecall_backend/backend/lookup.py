@@ -16,6 +16,9 @@ class WorkOrder:
     wo_id: str
     status: str
     description: str
+    created_at: str | None = None
+    updated_at: str | None = None
+    notes: str = ""
 
 
 @dataclass(frozen=True)

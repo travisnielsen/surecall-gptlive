@@ -8,8 +8,9 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from .mcp_client import ConnectivityOutcome
+from .messages import guidance, spoken
 from .observation_state import ObservationDisposition
-from .workflow import CallWorkflow
+from .workflow import CallWorkflow, WorkflowPhase
 
 logger = logging.getLogger("surecall.gateway")
 SendEvent = Callable[[dict[str, Any]], Awaitable[None]]
@@ -21,10 +22,10 @@ _CONNECTIVITY_PHRASES = {
     "please check the backend connection",
 }
 _MESSAGES = {
-    ConnectivityOutcome.CONFIRMED: "The SureCall backend connection is working.",
-    ConnectivityOutcome.DENIED: "The backend connection check was not authorized.",
-    ConnectivityOutcome.FAILED: "The backend connection check failed.",
-    ConnectivityOutcome.UNAVAILABLE: "I could not verify the backend connection.",
+    ConnectivityOutcome.CONFIRMED: spoken("connectivity_confirmed"),
+    ConnectivityOutcome.DENIED: spoken("connectivity_denied"),
+    ConnectivityOutcome.FAILED: spoken("connectivity_failed"),
+    ConnectivityOutcome.UNAVAILABLE: spoken("connectivity_unavailable"),
 }
 
 
@@ -33,12 +34,18 @@ class ConnectivityClient(Protocol):
 
 
 class WorkflowDelegation:
-    """Correlate client delegations with the independently managed call flow."""
+    """Notify the single runtime owner without blocking live media reception."""
 
-    def __init__(self, workflow: CallWorkflow, send: GuardedSend) -> None:
+    def __init__(
+        self, workflow: CallWorkflow, send: GuardedSend, *,
+        request: Callable[[str], None] | None = None,
+        input_pending: Callable[[], bool] | None = None,
+    ) -> None:
         self._workflow = workflow
         self._send = send
         self._ids: set[str] = set()
+        self._request = request
+        self._input_pending = input_pending
 
     def transcript(self, event: dict[str, Any]) -> None:
         pass
@@ -64,19 +71,23 @@ class WorkflowDelegation:
         if len(self._ids) >= 128:
             raise RuntimeError("Client delegation limit exceeded")
         self._ids.add(identifier)
+        if self._request is not None:
+            self._request(identifier)
         for _ in range(3):
             snapshot = self._workflow.snapshot
             if snapshot.disposition is ObservationDisposition.CLOSED:
                 return
+            if self._input_pending is not None and self._input_pending():
+                advice = guidance("delegation_input_pending")
+            elif snapshot.phase in {WorkflowPhase.CALL_CLOSE, WorkflowPhase.FINISHING}:
+                advice = guidance("delegation_closing")
+            else:
+                advice = guidance("delegation_collect")
             message = {
                 "type": "session.thinking.append",
                 "delegation_id": identifier,
-                "content": (
-                    "The application manages this call and will provide current instructions "
-                    "and verified results. Its current phase is "
-                    f"{snapshot.phase.value}; the best-effort consecutive off-topic count is "
-                    f"{snapshot.off_topic_streak}. Follow the latest application instructions; "
-                    "do not invent results or claim that an action succeeded."
+                "content": guidance(
+                    "delegation_context", guidance=advice, stage=snapshot.phase.value,
                 ),
             }
             if await self._send(

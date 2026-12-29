@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import TYPE_CHECKING
@@ -8,6 +9,8 @@ from uuid import uuid4
 
 if TYPE_CHECKING:
     from .calls import Call
+
+logger = logging.getLogger(__name__)
 
 
 class ControlState(StrEnum):
@@ -39,6 +42,14 @@ class CallControlState:
     def state(self) -> ControlState:
         return self._state
 
+    def _set_state(self, state: ControlState) -> None:
+        previous = self._state
+        self._state = state
+        logger.debug(
+            "Call control state: call=%s previous=%s state=%s operation=%s",
+            self._call.diagnostic_id, previous, state, self._operation_context,
+        )
+
     async def transfer(
         self,
         announce: Callable[[], Awaitable[None]],
@@ -51,8 +62,8 @@ class CallControlState:
         async with self._lock:
             if self._state is not ControlState.READY or self._call.closed.is_set():
                 raise ValueError("call is not available for transfer")
-            self._state = ControlState.ANNOUNCING
             self._operation_context = str(uuid4())
+            self._set_state(ControlState.ANNOUNCING)
             operation = self._operation_context
         announced = False
         try:
@@ -61,12 +72,12 @@ class CallControlState:
         finally:
             if not announced:
                 async with self._lock:
-                    self._state = ControlState.TRANSFER_FAILED
+                    self._set_state(ControlState.TRANSFER_FAILED)
         async with self._lock:
             if self._call.closed.is_set():
-                self._state = ControlState.TRANSFER_FAILED
+                self._set_state(ControlState.TRANSFER_FAILED)
                 raise ValueError("call closed before transfer submission")
-            self._state = ControlState.TRANSFERRING
+            self._set_state(ControlState.TRANSFERRING)
         submitted = False
         deadline = asyncio.get_running_loop().time() + timeout
         try:
@@ -76,7 +87,7 @@ class CallControlState:
             if not submitted:
                 async with self._lock:
                     if self._state is ControlState.TRANSFERRING:
-                        self._state = ControlState.TRANSFER_UNKNOWN
+                        self._set_state(ControlState.TRANSFER_UNKNOWN)
         try:
             await asyncio.wait_for(
                 self._transfer_event.wait(),
@@ -87,7 +98,7 @@ class CallControlState:
         finally:
             async with self._lock:
                 if self._state is ControlState.TRANSFERRING:
-                    self._state = ControlState.TRANSFER_UNKNOWN
+                    self._set_state(ControlState.TRANSFER_UNKNOWN)
         return self._state
 
     async def transfer_event(
@@ -105,8 +116,14 @@ class CallControlState:
                     ControlState.TRANSFER_UNKNOWN,
                 }
             ):
+                logger.debug(
+                    "Transfer callback ignored: call=%s state=%s connection_matches=%s "
+                    "operation_matches=%s",
+                    self._call.diagnostic_id, self._state, connection_id == self._connection_id,
+                    operation_context == self._operation_context,
+                )
                 return False
-            self._state = (
+            self._set_state(
                 ControlState.TRANSFER_ACCEPTED if accepted else ControlState.TRANSFER_FAILED
             )
             self._transfer_event.set()
@@ -128,13 +145,13 @@ class CallControlState:
                 raise ValueError("call is closed")
             if allowed is not None and not allowed():
                 raise ValueError("call hangup is no longer authorized")
-            self._state = ControlState.HANGUP_IN_FLIGHT
+            self._set_state(ControlState.HANGUP_IN_FLIGHT)
         submitted = False
         try:
             await asyncio.wait_for(submit(self._connection_id), timeout)
             submitted = True
         finally:
             async with self._lock:
-                self._state = (
+                self._set_state(
                     ControlState.HANGUP_SUBMITTED if submitted else ControlState.HANGUP_UNKNOWN
                 )

@@ -1,12 +1,15 @@
 import asyncio
 import unittest
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from surecall_gateway.call_context import CustomerAddress, OpenOrder
 from surecall_gateway.calls import Call
-from surecall_gateway.live_directives import Directive, LiveDirectives
+from surecall_gateway.live_directives import Directive, LiveDirectives, OrderContext
 from surecall_gateway.observation_state import ObservationDisposition, ObservationState
 from surecall_gateway.semantic import ObservationInput, ObservationResult, SemanticObservation
+from surecall_gateway.spoken_evidence import CLOSE_QUESTION
 from surecall_gateway.transcript import TranscriptCandidate
 from surecall_gateway.workflow import CallWorkflow, WorkflowPhase
 from tests.test_gateway_semantic import observation
@@ -34,6 +37,34 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
         self.workflow = CallWorkflow(self.call, self.state)
         self.sender = GuardedSender()
         self.directives = LiveDirectives(self.workflow, self.sender.send)
+
+    async def test_voice_led_large_content_is_correlated_bounded_and_stale_parts_stop(self):
+        directives = LiveDirectives(
+            self.workflow, self.sender.send, voice_led=True, delegation_id=lambda: "checkpoint",
+        )
+        content = "Verified instruction: " + "é" * 512
+        event = {"type": "session.thinking.append", "event_id": "instruction",
+                 "delegation_id": "checkpoint", "content": content}
+        self.sender.release.set()
+        self.assertTrue(await directives._bounded_send(event, lambda: True))
+        self.assertGreater(len(self.sender.events), 1)
+        self.assertTrue(all(
+            len(item["content"].encode("utf-8")) <= 500
+            and item["delegation_id"] == "checkpoint" for item in self.sender.events
+        ))
+        self.assertEqual(self.sender.events[-1]["event_id"], "instruction")
+        self.assertIn("Final part", self.sender.events[-1]["content"])
+        self.assertEqual(
+            "".join(item["content"].split("acting. ", 1)[-1].split(
+                "instruction. ", 1,
+            )[-1] for item in self.sender.events),
+            content,
+        )
+        self.sender.events.clear()
+        self.assertFalse(await directives._bounded_send(
+            event, lambda: len(self.sender.events) < 1,
+        ))
+        self.assertEqual(len(self.sender.events), 1)
 
     async def observe(self, turn_id, text, **fields):
         candidate = TranscriptCandidate(turn_id, (turn_id,), text, True, False, False)
@@ -63,17 +94,115 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
             await self.directives.append(Directive.SAFETY_QUESTION, self.workflow.snapshot)
         )
         await self.workflow.set_issue_description(self.workflow.snapshot.revision, "broken light")
+        self.assertTrue(await self.directives.append(Directive.INTAKE, self.workflow.snapshot))
+        content = self.sender.events[-1]["content"]
+        self.assertIn("address components", content)
+        self.assertNotIn("specific issue details", content)
+        self.assertIn("do not ask again", content)
         self.assertTrue(
             await self.directives.append(Directive.SAFETY_QUESTION, self.workflow.snapshot)
         )
         event = self.sender.events[-1]
-        self.assertEqual(event["type"], "session.thinking.append")
-        self.assertIn(
-            "Before we continue, is anyone trapped, hurt, or otherwise in immediate danger?",
+        self.assertEqual(event["type"], "session.commentary.append")
+        self.assertEqual(
             event["content"],
+            "Before we continue, is anyone trapped, hurt, or otherwise in immediate danger?",
         )
         self.assertIsNone(self.state.turns[0].expected_answer)
         self.assertFalse(self.workflow.snapshot.intake.safety_cleared)
+        self.assertTrue(
+            await self.directives.append(Directive.SAFETY_QUESTION, self.workflow.snapshot)
+        )
+        self.assertEqual(self.sender.events[-1]["type"], "session.thinking.append")
+
+    async def test_status_report_voices_only_speakable_order_numbers(self):
+        snapshot = replace(
+            self.workflow.snapshot, phase=WorkflowPhase.STATUS,
+            disposition=ObservationDisposition.CONTINUE,
+            address=SimpleNamespace(ready=True),
+        )
+        workflow = SimpleNamespace(snapshot=snapshot)
+        directives = LiveDirectives(workflow, self.sender.send, voice_led=True)
+        self.sender.release.set()
+        legacy = "DEMO-45aeed02-1fb0-4a57-b9e1-a119fca48bc6-1"
+        updated = datetime(2026, 1, 6, 3, tzinfo=UTC)
+        self.assertTrue(await directives.status(
+            snapshot, allowed=lambda: True,
+            order=OpenOrder(
+                "48273190", "Door", "AWAITING_PARTS", updated, updated, "Parts ordered.",
+            ),
+        ))
+        event = self.sender.events[0]
+        self.assertEqual(event["type"], "session.thinking.append")
+        self.assertIn('"work_order_id": "4 8 2 7, 3 1 9 0"', event["content"])
+        # Dates are reported in the business timezone, not UTC.
+        self.assertIn('"last_updated": "2026-01-05"', event["content"])
+        self.assertIn('"note": "Parts ordered."', event["content"])
+        self.assertIn(CLOSE_QUESTION, event["content"])
+        self.assertNotIn("AWAITING_PARTS", event["content"])
+        self.sender.events.clear()
+        self.assertTrue(await directives.status(
+            snapshot, allowed=lambda: True,
+            choices=(OpenOrder(legacy, f"Elevator #3 light out, ref {legacy} 🔧", "OPEN"),),
+        ))
+        content = self.sender.events[0]["content"]
+        self.assertIn('"description": "Elevator 3 light out, ref"', content)
+        self.assertNotIn("45aeed02", content)
+        self.sender.events.clear()
+        self.assertTrue(await directives.status(snapshot, allowed=lambda: True))
+        self.assertEqual(
+            self.sender.events[0]["content"],
+            f"I didn't find any open work orders. {CLOSE_QUESTION}",
+        )
+
+    async def test_status_report_names_the_street_and_supplies_other_orders_once(self):
+        snapshot = replace(
+            self.workflow.snapshot, phase=WorkflowPhase.STATUS,
+            disposition=ObservationDisposition.CONTINUE,
+            address=SimpleNamespace(ready=True),
+        )
+        directives = LiveDirectives(
+            SimpleNamespace(snapshot=snapshot), self.sender.send, voice_led=True,
+        )
+        self.sender.release.set()
+        order = OpenOrder("10000001", "Door", "OPEN")
+        other = OpenOrder("10000002", "Elevator #3 light out", "AWAITING_PARTS")
+        await directives.verified_address(
+            snapshot, CustomerAddress("100", "Oak Street", "Chicago"), allowed=lambda: True,
+        )
+        for _ in range(2):
+            await directives.status(
+                snapshot, allowed=lambda: True, order=order, orders=(order, other),
+            )
+        first, facts, follow_up = self.sender.events[1:]
+        self.assertIn('"street": "100 Oak Street"', first["content"])
+        self.assertIn('"other_open_work_orders": 1', first["content"])
+        self.assertEqual(facts["type"], "session.thinking.append")
+        self.assertIsNone(facts["delegation_id"])
+        self.assertIn('"description": "Elevator 3 light out"', facts["content"])
+        self.assertEqual(follow_up["type"], "session.thinking.append")
+        self.assertIn("already reported", follow_up["content"])
+
+    async def test_oversized_order_facts_keep_only_the_current_order_in_full(self):
+        snapshot = replace(
+            self.workflow.snapshot, phase=WorkflowPhase.STATUS,
+            disposition=ObservationDisposition.CONTINUE,
+            address=SimpleNamespace(ready=True),
+        )
+        directives = LiveDirectives(
+            SimpleNamespace(snapshot=snapshot), self.sender.send, voice_led=True,
+            order_context=OrderContext(max_bytes=10),
+        )
+        self.sender.release.set()
+        created = datetime(2026, 1, 5, 15, tzinfo=UTC)
+        order = OpenOrder("10000001", "Door", "OPEN", created)
+        other = OpenOrder("10000002", "Hidden description", "OPEN", created)
+        await directives.status(
+            snapshot, allowed=lambda: True, order=order, orders=(order, other),
+        )
+        facts = "".join(event["content"] for event in self.sender.events[1:])
+        self.assertIn('"other_orders": [{"created": "2026-01-05"}]', facts)
+        self.assertNotIn("Hidden description", facts)
 
     async def test_detected_hazard_suppresses_queued_routine_guidance(self):
         pending = asyncio.create_task(
@@ -112,14 +241,24 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await pending)
 
     async def test_new_observation_invalidates_pending_routine_guidance(self):
-        pending = asyncio.create_task(
-            self.directives.append(Directive.RESOLVE_INTENT, self.workflow.snapshot)
+        self.directives = LiveDirectives(
+            self.workflow, self.sender.send, delegation_id=lambda: "native-checkpoint",
         )
-        await self.sender.started.wait()
-        await self.observe("1", "I want status", intent="status")
-        self.sender.release.set()
-        self.assertFalse(await pending)
+        with self.assertLogs("surecall_gateway.live_directives", level="DEBUG") as logs:
+            pending = asyncio.create_task(
+                self.directives.append(Directive.RESOLVE_INTENT, self.workflow.snapshot)
+            )
+            await self.sender.started.wait()
+            await self.observe("1", "I want status", intent="status")
+            self.sender.release.set()
+            self.assertFalse(await pending)
         self.assertEqual(self.sender.events, [])
+        logged = "\n".join(logs.output)
+        self.assertIn("kind=resolve_intent", logged)
+        self.assertIn("delegation=native-checkpoint", logged)
+        self.assertIn("outcome=suppressed", logged)
+        self.assertNotIn("I want status", logged)
+        self.assertNotIn("Ask whether the caller", logged)
 
     async def test_snapshot_from_another_call_cannot_authorize_guidance(self):
         other = Call("other", "other-event", b"other", 0, connection_id="other-connection")

@@ -162,12 +162,13 @@ The voice-facing open-order lookup still excludes closed and cancelled orders.
 `POST /api/work-orders` accepts `issue_revision` and `safety_revision` and
 uses the store's safety gate; it is an operator-only API, not a voice endpoint.
 Operators can independently create an order through
-`POST /api/callers/{phone}/work-orders` with a caller-provided `woId` beginning
-with `OP-`, `description` and `status`; identical retries
+`POST /api/callers/{phone}/work-orders` with a caller-provided 8-digit `woId`,
+`description`, `status` and optional `notes`; identical retries
 return the existing order, while conflicting or deleted IDs are rejected.
 Operators can also update or delete an order using
-`PUT` or `DELETE /api/work-orders/{id}`. Deletion retains a non-caller-data
-tombstone so retries cannot recreate an order.
+`PUT` or `DELETE /api/work-orders/{id}`. The store sets `createdAt` and
+`updatedAt`; orders created before these fields existed have no dates. Deletion
+retains a non-caller-data tombstone so retries cannot recreate an order.
 
 `PUT /api/callers/{phone}` accepts the full caller body and may change its
 phone and unit; omitted optional address fields are removed.

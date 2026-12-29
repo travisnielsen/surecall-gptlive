@@ -1,7 +1,12 @@
 import unittest
 from dataclasses import replace
 
-from surecall_gateway.transcript import TranscriptAssembler, TranscriptError
+from surecall_gateway.transcript import (
+    ConversationEntry,
+    ConversationTranscript,
+    TranscriptAssembler,
+    TranscriptError,
+)
 
 
 class SyntheticCompletedTurnAssembler(TranscriptAssembler):
@@ -24,6 +29,22 @@ def delta(text, start, end, event_id=None):
 
 
 class TranscriptAssemblerTests(unittest.TestCase):
+    def test_conversation_replaces_partial_speech_and_fails_explicitly_on_size_overflow(self):
+        history = ConversationTranscript()
+        entry = ConversationEntry("caller", "turn-1", ("a",), "100", 1, 0, 0, 0, 100)
+        history.retain(entry)
+        history.retain(replace(entry, text="100 Main in Chicago", event_ids=("a", "b"), end_ms=200))
+        self.assertEqual(len(history.snapshot()), 1)
+        self.assertEqual(history.snapshot()[0].text, "100 Main in Chicago")
+        history.retain(replace(entry, turn_id="turn-2", text="x" * 16384))
+        with self.assertRaisesRegex(TranscriptError, "context limit"):
+            history.snapshot()
+        history.retain(entry)
+        with self.assertRaises(TranscriptError):
+            history.snapshot()
+        history.clear()
+        self.assertEqual(history.snapshot(), ())
+
     def test_partial_and_final_snapshots_preserve_multiple_facts(self):
         assembler = TranscriptAssembler()
         first = assembler.feed(delta("100 Main Street. ", 0, 100, "a"))

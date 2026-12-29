@@ -1,32 +1,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 
+from .messages import spoken
 from .transcript import TranscriptAssembler, TranscriptCandidate
 
-SAFETY_QUESTION = "Before we continue, is anyone trapped, hurt, or otherwise in immediate danger?"
-TRANSFER_ANNOUNCEMENT = "I am going to transfer you to a live agent."
-ISSUE_CLARIFICATION = "Please describe the complete issue again, including all relevant details."
-TEXT_UPDATES_QUESTION = "Would you like to receive text updates about this work order?"
-CLOSE_QUESTION = "Is there anything else I can help you with?"
-HANDOFF_QUESTION = (
-    "I couldn't verify your information. Would you like me to transfer you to a live agent?"
-)
-NORMAL_GOODBYE = "Thank you for calling. Goodbye."
-OFF_TOPIC_GOODBYE = "I can only help with elevator and escalator service. Goodbye."
-TRANSFER_FAILURE = (
-    "I could not transfer your call. If anyone is in danger, "
-    "please contact emergency services or building personnel immediately. Goodbye."
-)
+SAFETY_QUESTION = spoken("safety_question")
+TRANSFER_ANNOUNCEMENT = spoken("transfer_announcement")
+ISSUE_CLARIFICATION = spoken("issue_clarification")
+TEXT_UPDATES_QUESTION = spoken("text_updates_question")
+CLOSE_QUESTION = spoken("close_question")
+HANDOFF_QUESTION = spoken("handoff_question")
+NORMAL_GOODBYE = spoken("normal_goodbye")
+OFF_TOPIC_GOODBYE = spoken("off_topic_goodbye")
+TRANSFER_FAILURE = spoken("transfer_failure")
 
 
 def issue_review_prompt(description: str) -> str:
     if not isinstance(description, str) or not description.strip() or len(description) > 512:
         raise ValueError("invalid issue description")
-    return (
-        f"I have recorded the issue as: {description.strip()}. Would you like to change anything?"
-    )
+    return spoken("issue_review", description=description.strip())
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +30,19 @@ class QuestionEvidence:
     issue_revision: int
     end_ms: int
     event_ids: tuple[str, ...]
+
+
+def _normal_goodbye_matches(text: str) -> bool:
+    def words(value: str) -> list[str]:
+        return "".join(
+            character if character.isalnum() else " " for character in value.casefold()
+        ).split()
+
+    expected, observed = words(NORMAL_GOODBYE), words(text)
+    # A high-scoring unfinished prefix must not authorize hangup before the final word.
+    return bool(observed) and observed[-1] == expected[-1] and (
+        SequenceMatcher(None, expected, observed, autojunk=False).ratio() >= 0.8
+    )
 
 
 class _GeneratedSpeech:
@@ -64,7 +72,10 @@ class _GeneratedSpeech:
                 and candidate.start_ms is not None
                 and candidate.start_ms >= self._after_ms
                 and candidate.end_ms is not None
-                and candidate.text.lstrip().startswith(self._text)
+                and (
+                    candidate.text.lstrip().startswith(self._text)
+                    or (self._text == NORMAL_GOODBYE and _normal_goodbye_matches(candidate.text))
+                )
             ):
                 self._emitted = True
                 return candidate

@@ -105,13 +105,12 @@ run "workflow_passes_pinned_agent_and_destination" {
   command = plan
 
   variables {
-    enable_gateway_workflow                  = true
-    gateway_workflow_validation_acknowledged = true
-    gateway_transfer_number                  = "+12045550100"
-    semantic_model_name                      = "synthetic-model"
-    semantic_model_version                   = "synthetic-version"
-    semantic_model_sku                       = "GlobalStandard"
-    semantic_model_capacity                  = 1
+    enable_gateway_workflow = true
+    gateway_transfer_number = "+12045550100"
+    semantic_model_name     = "synthetic-model"
+    semantic_model_version  = "synthetic-version"
+    semantic_model_sku      = "GlobalStandard"
+    semantic_model_capacity = 1
   }
 
   override_resource {
@@ -215,11 +214,39 @@ run "semantic_agent_uses_configured_model_and_version" {
       azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.model == azurerm_cognitive_deployment.semantic[0].name &&
       azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.text.format.type == "json_schema" &&
       azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.text.format.strict &&
+      azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.reasoning.effort == "low" &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["FOUNDRY_POLICY_REASONING_EFFORT"] == "low" &&
       { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["FOUNDRY_POLICY_AGENT_VERSION"] == "2" &&
       { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.secret_name }["APPLICATIONINSIGHTS_CONNECTION_STRING"] == "appinsights"
     )
     error_message = "The semantic agent must use the explicitly configured model and pass its pinned version to the gateway."
   }
+}
+
+run "semantic_reasoning_effort_is_configurable" {
+  command = plan
+
+  variables {
+    semantic_reasoning_effort = "high"
+  }
+
+  assert {
+    condition = (
+      azapi_data_plane_resource.gateway_semantic_agent[0].body.definition.reasoning.effort == "high" &&
+      { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["FOUNDRY_POLICY_REASONING_EFFORT"] == "high"
+    )
+    error_message = "The observer agent and gateway must receive the same configured reasoning effort."
+  }
+}
+
+run "semantic_reasoning_effort_rejects_invalid_values" {
+  command = plan
+
+  variables {
+    semantic_reasoning_effort = "fast"
+  }
+
+  expect_failures = [var.semantic_reasoning_effort]
 }
 
 run "acs_system_topic_can_be_prepared_independently" {

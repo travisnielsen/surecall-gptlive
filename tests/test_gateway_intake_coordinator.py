@@ -126,9 +126,46 @@ class IntakeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.coordinator.create(snapshot), order)
         self.assertEqual(len(self.store.list_orders()), 1)
 
+    async def test_lost_create_response_is_reconciled_by_close_without_retrying_create(self):
+        await self.coordinator.check_duplicates(self.snapshot)
+        self.draft.record_duplicate(1, DuplicateResult.CLEAR)
+        self.draft.review_observed(1, sequence=30)
+        self.draft.approve(1, sequence=40)
+        await self.coordinator.record_review(self.update_snapshot())
+        self.draft.text_offer_observed(1, sequence=50)
+        self.draft.choose_text_updates(1, sequence=60, accept=True)
+        snapshot = self.update_snapshot()
+        await self.coordinator.record_text_choice(snapshot)
+        original_create = self.context._backend.create_order
+
+        async def create_then_timeout(*args):
+            await original_create(*args)
+            raise TimeoutError("response lost after commit")
+
+        with patch.object(self.context._backend, "create_order", side_effect=create_then_timeout):
+            with self.assertRaises(TimeoutError):
+                await self.coordinator.create(snapshot)
+
+        original_close = self.context._backend.close
+
+        async def close_then_timeout(*args):
+            await original_close(*args)
+            raise TimeoutError("close response lost")
+
+        with patch.object(self.context._backend, "close", side_effect=close_then_timeout):
+            with self.assertRaises(TimeoutError):
+                await self.context.close()
+        receipt = await self.context.close()
+        orders = self.store.list_orders()
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(receipt, orders[0]["woId"])
+        self.assertEqual(await self.context.close(), receipt)
+
     async def test_confirmed_duplicate_blocks_review_and_creation(self):
-        self.store.create_operator_order("12045550100", "OP-1", "Broken light", "OPEN")
-        self.matcher.match.return_value = OrderMatch(outcome="match", matched_order_ids=["OP-1"])
+        self.store.create_operator_order("12045550100", "10000001", "Broken light", "OPEN")
+        self.matcher.match.return_value = OrderMatch(
+            outcome="match", matched_order_ids=["10000001"]
+        )
         self.assertEqual(
             await self.coordinator.check_duplicates(self.snapshot), DuplicateResult.DUPLICATE
         )

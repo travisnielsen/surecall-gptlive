@@ -8,11 +8,12 @@ from typing import Protocol
 import httpx
 from azure.communication.callautomation import CommunicationIdentifier, PhoneNumberIdentifier
 from azure.core.exceptions import AzureError
+from websockets.exceptions import ConnectionClosed
 
 from .call_context import CallContextBackend, CallContextSession
 from .call_control import ControlState
 from .calls import Call, is_valid_caller_phone
-from .live_directives import Directive
+from .live_directives import Directive, OrderContext
 from .media import GuardedSend, Playback, PlaybackInterrupted
 from .observation_dispatch import ObservationInterpreter
 from .observation_state import ObservationDisposition
@@ -40,6 +41,7 @@ def create_workflow_runtime(
     transfer_number: str,
     send: GuardedSend,
     playback: Playback,
+    order_context: OrderContext | None = None,
 ) -> WorkflowRuntime:
     """Compose the call-local driver; activation remains separately gated."""
     context = CallContextSession(call, backend) if call.greeting_outcome == "matched" else None
@@ -58,7 +60,9 @@ def create_workflow_runtime(
         on_requested_transfer=actions.requested_transfer,
         unmatched_handoff=context is None,
         contextual_answers=True,
-        safety_fallback_seconds=60,
+        voice_checkpoints=True,
+        event_driven=True,
+        order_context=order_context,
     )
     actions.runtime = runtime
     return runtime
@@ -128,7 +132,14 @@ class WorkflowActions:
                 logger.warning("Transfer announcement was not confirmed; submitting transfer")
             except PlaybackInterrupted:
                 logger.warning("Transfer announcement was interrupted; submitting transfer")
-            except (AzureError, httpx.HTTPError, ValueError, RuntimeError):
+            except (
+                AzureError,
+                httpx.HTTPError,
+                ConnectionClosed,
+                OSError,
+                ValueError,
+                RuntimeError,
+            ):
                 logger.warning("Transfer announcement failed; submitting transfer")
 
         async def submit(connection: str, operation: str) -> None:
@@ -136,9 +147,17 @@ class WorkflowActions:
 
         try:
             try:
-                outcome = await self._control.transfer(
-                    announce, submit, timeout=self._provider_timeout
+                transfer = asyncio.create_task(
+                    self._control.transfer(announce, submit, timeout=self._provider_timeout)
                 )
+                try:
+                    outcome = await asyncio.shield(transfer)
+                except asyncio.CancelledError:
+                    try:
+                        await transfer
+                    except (AzureError, httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
+                        logger.warning("Transfer action did not complete during teardown")
+                    raise
             except (AzureError, httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
                 logger.warning("Transfer action did not complete", exc_info=True)
                 outcome = self._control.state
@@ -184,7 +203,10 @@ class WorkflowActions:
         return await self._finish(
             Directive.CLOSE_OFF_TOPIC,
             expected,
-            lambda: runtime.workflow.snapshot.disposition is ObservationDisposition.CLOSE_OFF_TOPIC,
+            lambda: (
+                runtime.workflow.snapshot.disposition is ObservationDisposition.CLOSE_OFF_TOPIC
+                and runtime.terminal_is_current(expected)
+            ),
         )
 
     async def normal_close(self, expected: WorkflowSnapshot) -> bool:
@@ -195,16 +217,41 @@ class WorkflowActions:
             lambda: (
                 runtime.workflow.snapshot.phase is WorkflowPhase.FINISHING
                 and runtime.workflow.snapshot.disposition is ObservationDisposition.CONTINUE
+                and runtime.terminal_is_current(expected)
             ),
         )
 
     async def _finish(
         self, directive: Directive, expected: WorkflowSnapshot, allowed: Callable[[], bool]
     ) -> bool:
+        action = asyncio.create_task(self._finish_active(directive, expected, allowed))
+        try:
+            return await asyncio.shield(action)
+        except asyncio.CancelledError:
+            try:
+                await action
+            except (
+                AzureError,
+                httpx.HTTPError,
+                TimeoutError,
+                ValueError,
+                RuntimeError,
+                ConnectionClosed,
+                OSError,
+            ):
+                logger.warning("Terminal action did not complete during teardown", exc_info=True)
+            raise
+
+    async def _finish_active(
+        self, directive: Directive, expected: WorkflowSnapshot, allowed: Callable[[], bool]
+    ) -> bool:
         runtime = self._runtime()
         generation = self._playback.generation if self._playback is not None else None
         try:
-            await runtime.announce_terminal(directive, expected, timeout=self._announcement_timeout)
+            async with asyncio.timeout(self._announcement_timeout):
+                await runtime.announce_terminal(
+                    directive, expected, timeout=self._announcement_timeout
+                )
             current = runtime.workflow.snapshot
             if (
                 not allowed()
@@ -219,11 +266,14 @@ class WorkflowActions:
                     self._playback.wait_through(runtime.terminal_end_ms, generation=generation),
                     timeout=self._announcement_timeout,
                 )
+                logger.debug("Terminal playback drain completed: call=%s", self._call.diagnostic_id)
         except TimeoutError:
-            logger.warning("Terminal announcement was not confirmed before hangup")
+            logger.warning("Terminal announcement was not confirmed; checking hangup authorization")
         except PlaybackInterrupted:
             logger.warning("Terminal announcement was interrupted; hangup deferred")
             return False
+        except (ConnectionClosed, OSError):
+            logger.warning("Terminal announcement failed; checking hangup authorization")
         except ValueError:
             if not allowed():
                 return False
@@ -238,4 +288,5 @@ class WorkflowActions:
             if not allowed() or self._call.closed.is_set():
                 return False
             raise
+        logger.info("Hangup submitted: call=%s", self._call.diagnostic_id)
         return True

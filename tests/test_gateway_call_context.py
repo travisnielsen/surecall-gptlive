@@ -1,9 +1,10 @@
 import asyncio
 import json
 import unittest
+from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
@@ -18,6 +19,7 @@ from surecall_gateway.call_context import (
     CallContextBackend,
     CallContextSession,
     CreatedOrder,
+    CustomerAddress,
     DuplicateSnapshot,
     OpenOrder,
 )
@@ -45,6 +47,163 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         )
         return CallContextBackend(mcp)
 
+    async def test_reference_address_validates_private_projection_and_bound_request(self):
+        requests = []
+
+        def handler(request):
+            requests.append(request)
+            return httpx.Response(
+                200, json={"streetNumber": "100", "streetName": "Wacker Drive", "city": "Chicago"}
+            )
+
+        context = CallContext(str(uuid4()), datetime.now(UTC) + timedelta(minutes=10), 1)
+        reference = await self.create_client(handler).reference_address(context, "provider-call")
+        self.assertEqual(reference, CustomerAddress("100", "Wacker Drive", "Chicago"))
+        self.assertEqual(repr(reference), "CustomerAddress()")
+        with self.assertRaises(FrozenInstanceError):
+            reference.city = "Other City"  # type: ignore[misc]
+        self.assertEqual(context.revision, 1)
+        self.assertEqual(requests[0].url.path, "/api/call-context/reference-address")
+        self.assertEqual(requests[0].headers["Authorization"], "Bearer gateway-token")
+        self.assertEqual(
+            json.loads(requests[0].content),
+            {
+                "callContextId": context.context_id,
+                "providerConnectionId": "provider-call",
+                "revision": 1,
+            },
+        )
+        valid = {"streetNumber": "100", "streetName": "Wacker Drive", "city": "Chicago"}
+        for payload in (
+            None, [], {"streetNumber": "100", "city": "Chicago"},
+            {**valid, "callerPhone": "+12045550100"},
+            {**valid, "revision": 1},
+            {**valid, "streetNumber": 100},
+            {**valid, "streetName": None},
+            {**valid, "city": True},
+            {**valid, "streetNumber": "1" * 21},
+            {**valid, "streetName": "a" * 81},
+            {**valid, "city": "a" * 81},
+            {**valid, "streetName": "Street\n"},
+            {**valid, "city": "City\x7f"},
+            {**valid, "streetName": "unknown", "city": "N/A"},
+            {"streetNumber": "", "streetName": "   ", "city": "..."},
+        ):
+            with self.subTest(payload=payload):
+                client = self.create_client(
+                    lambda request, payload=payload: httpx.Response(200, json=payload)
+                )
+                with self.assertRaises(ValueError):
+                    await client.reference_address(context, "provider-call")
+        client = self.create_client(lambda request: httpx.Response(403))
+        with self.assertRaises(httpx.HTTPStatusError):
+            await client.reference_address(context, "provider-call")
+
+    async def test_session_reference_is_cached_private_until_verified_and_cleared_on_close(self):
+        context_id, expiry = str(uuid4()), datetime.now(UTC) + timedelta(minutes=10)
+        contexts = [CallContext(context_id, expiry, revision) for revision in range(1, 6)]
+        reference = CustomerAddress("100", "Wacker Drive", "Chicago")
+        backend = AsyncMock(spec=CallContextBackend)
+        backend.open.return_value = contexts[0]
+        backend.reference_address.return_value = reference
+        backend.verify_address.side_effect = [(True, contexts[1]), (True, contexts[3])]
+        backend.revoke_address.return_value = contexts[2]
+        backend.close.side_effect = [TimeoutError(), None]
+        call = Call(
+            "handle", "event", b"context", 0, connection_id="provider-call",
+            greeting_outcome="matched", trusted_caller_phone="+12045550100",
+        )
+        session = CallContextSession(call, backend)
+        self.assertIsNone(session.verified_address)
+        self.assertIs(await session.reference_address(), reference)
+        self.assertIs(await session.reference_address(), reference)
+        self.assertIsNone(session.verified_address)
+        backend.open.assert_awaited_once()
+        backend.reference_address.assert_awaited_once_with(contexts[0], "provider-call")
+        self.assertTrue(await session.verify_address(street_number="100", city="Chicago"))
+        self.assertIs(session.verified_address, reference)
+        with patch("surecall_gateway.call_context.datetime") as clock:
+            clock.now.return_value = expiry + timedelta(seconds=1)
+            self.assertIsNone(session.verified_address)
+            with self.assertRaises(ValueError):
+                await session.reference_address()
+        session.invalidate_address()
+        self.assertIsNone(session.verified_address)
+        self.assertIs(await session.reference_address(), reference)
+        self.assertTrue(await session.verify_address(street_number="100", city="Chicago"))
+        self.assertIs(session.verified_address, reference)
+        backend.revoke_address.assert_awaited_once_with(contexts[1], "provider-call")
+        backend.reference_address.assert_awaited_once()
+        with self.assertRaises(TimeoutError):
+            await session.close()
+        self.assertIsNone(session.verified_address)
+        self.assertIsNone(session._reference_address)
+        with self.assertRaises(ValueError):
+            await session.reference_address()
+        await session.close()
+        self.assertIsNone(session._reference_address)
+
+    async def test_session_verified_reference_is_hidden_after_hazard_or_provider_teardown(self):
+        for hazard in (False, True):
+            with self.subTest(hazard=hazard):
+                context = CallContext(str(uuid4()), datetime.now(UTC) + timedelta(minutes=10), 1)
+                reference = CustomerAddress("100", "", "Chicago")
+                backend = AsyncMock(spec=CallContextBackend)
+                backend.open.return_value = context
+                backend.reference_address.return_value = reference
+                backend.verify_address.return_value = (
+                    True, CallContext(context.context_id, context.expires, 2)
+                )
+                call = Call(
+                    "handle", "event", b"context", 0, connection_id="provider-call",
+                    greeting_outcome="matched", trusted_caller_phone="+12045550100",
+                )
+                session = CallContextSession(call, backend)
+                await session.reference_address()
+                await session.verify_address(street_number="100", city="Chicago")
+                self.assertIs(session.verified_address, reference)
+                if hazard:
+                    session.mark_hazard()
+                else:
+                    call.closed.set()
+                self.assertIsNone(session.verified_address)
+                with self.assertRaises(ValueError):
+                    await session.reference_address()
+                await session.close()
+                self.assertIsNone(session._reference_address)
+
+    async def test_session_reference_failure_retries_and_close_discards_inflight_reference(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        backend = AsyncMock(spec=CallContextBackend)
+        context = CallContext(str(uuid4()), datetime.now(UTC) + timedelta(minutes=10), 1)
+        backend.open.return_value = context
+
+        async def read_reference(*args):
+            entered.set()
+            await release.wait()
+            return CustomerAddress("100", "", "Chicago")
+
+        backend.reference_address.side_effect = [ValueError("invalid reference-address response")]
+        call = Call(
+            "handle", "event", b"context", 0, connection_id="provider-call",
+            greeting_outcome="matched", trusted_caller_phone="+12045550100",
+        )
+        session = CallContextSession(call, backend)
+        with self.assertRaises(ValueError):
+            await session.reference_address()
+        self.assertIsNone(session.verified_address)
+        backend.reference_address.side_effect = read_reference
+        pending = asyncio.create_task(session.reference_address())
+        await asyncio.wait_for(entered.wait(), 1)
+        closing = asyncio.create_task(session.close())
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaises(ValueError):
+            await pending
+        await closing
+        self.assertIsNone(session._reference_address)
+        self.assertIsNone(session.verified_address)
+
     async def test_authenticated_open_verify_close_use_bound_context(self):
         context_id, idempotency_key = str(uuid4()), str(uuid4())
         requests = []
@@ -63,7 +222,9 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
                 )
             if request.url.path.endswith("/verify-address"):
                 return httpx.Response(200, json={"outcome": "verified", "revision": 2})
-            return httpx.Response(200, json={"outcome": "closed", "revision": 3})
+            return httpx.Response(
+                200, json={"outcome": "closed", "revision": 3, "createdOrderId": None}
+            )
 
         client = self.create_client(handler)
         context = await client.open("+12045550100", "provider-call", idempotency_key)
@@ -85,6 +246,53 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[1][1]["callContextId"], context_id)
         self.assertEqual(requests[1][1]["providerConnectionId"], "provider-call")
         self.assertEqual(requests[1][1]["revision"], 1)
+
+    async def test_loopback_backend_opens_and_closes_context_without_entra(self):
+        store = TableStore(FakeTable())
+        store.create_caller(
+            "12045550100",
+            "TEST-1",
+            "Demo Caller",
+            streetNumber="100",
+            municipality="Chicago",
+        )
+        app = create_app(store, authorizer=None)
+        mcp = McpConnectivityClient(
+            "http://127.0.0.1:8002/mcp",
+            None,
+            None,
+            auth_mode="disabled",
+            transport=httpx.ASGITransport(app=app),
+        )
+        backend = CallContextBackend(mcp)
+        context = await backend.open("+12045550100", "provider-call", str(uuid4()))
+        self.assertEqual(
+            await backend.reference_address(context, "provider-call"),
+            CustomerAddress("100", "", "Chicago"),
+        )
+        self.assertEqual(context.revision, 1)
+        verified, context = await backend.verify_address(
+            context, "provider-call", street_number="100", city="Chicago"
+        )
+        self.assertTrue(verified)
+        await backend.close(context.context_id, "provider-call")
+
+    async def test_close_rejects_a_malformed_order_receipt(self):
+        context_id = str(uuid4())
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                json={
+                    "outcome": "closed",
+                    "revision": 2,
+                    "createdOrderId": f"DEMO-{uuid4()}-1",
+                },
+            )
+
+        client = self.create_client(handler)
+        with self.assertRaisesRegex(ValueError, "close receipt"):
+            await client.close(context_id, "provider-call")
 
     async def test_gateway_context_request_propagates_trace_to_backend_without_payload(self):
         exporter = InMemorySpanExporter()
@@ -161,7 +369,11 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(
                 200,
                 json=[
-                    {"woId": "OP-1", "description": "Light", "status": "OPEN"},
+                    {
+                        "woId": "OP-1", "description": "Light", "status": "OPEN",
+                        "createdAt": "2026-01-05T15:00:00+00:00", "updatedAt": None,
+                        "notes": "Parts ordered.",
+                    },
                 ],
             )
 
@@ -169,7 +381,10 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         client = self.create_client(handler)
         self.assertEqual(
             await client.open_orders(context, "provider-call"),
-            (OpenOrder("OP-1", "Light", "OPEN"),),
+            (OpenOrder(
+                "OP-1", "Light", "OPEN", datetime(2026, 1, 5, 15, tzinfo=UTC), None,
+                "Parts ordered.",
+            ),),
         )
         self.assertEqual(requests[0]["callContextId"], context.context_id)
         self.assertEqual(requests[0]["providerConnectionId"], "provider-call")
@@ -178,8 +393,11 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
             lambda request: httpx.Response(
                 200,
                 json=[
-                    {"woId": "OP-1", "description": "Light", "status": "OPEN"},
-                    {"woId": "OP-1", "description": "Other", "status": "OPEN"},
+                    {
+                        "woId": "OP-1", "description": description, "status": "OPEN",
+                        "createdAt": None, "updatedAt": None, "notes": "",
+                    }
+                    for description in ("Light", "Other")
                 ],
             )
         )
@@ -203,7 +421,10 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
                 "duplicate-snapshot": {
                     "revision": revision,
                     "snapshot": snapshot_id,
-                    "orders": [{"woId": "OP-1", "description": "Light", "status": "OPEN"}],
+                    "orders": [{
+                        "woId": "OP-1", "description": "Light", "status": "OPEN",
+                        "createdAt": None, "updatedAt": None, "notes": "",
+                    }],
                 },
                 "duplicate-result": {"revision": revision},
                 "review": {"revision": revision},
@@ -326,10 +547,9 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await invalid.revoke_address(context, "provider-call")
 
-    async def test_rejects_unauthenticated_or_invalid_call_identity(self):
-        mcp = McpConnectivityClient("http://127.0.0.1:8000/mcp", None, None, auth_mode="disabled")
+    async def test_rejects_nonlocal_backend_or_invalid_call_identity(self):
         with self.assertRaises(ValueError):
-            CallContextBackend(mcp)
+            McpConnectivityClient("http://example.com:8000/mcp", None, None, auth_mode="disabled")
         client = self.create_client(lambda request: self.fail("unexpected network request"))
         with self.assertRaises(ValueError):
             await client.open("+12045550100", "bad\nconnection", str(uuid4()))
@@ -713,6 +933,7 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
             return CreatedOrder("OP-CLOSE", "OPEN")
 
         backend.create_order = AsyncMock(side_effect=create_result)
+        backend.close.return_value = "OP-CLOSE"
         call = Call(
             "handle",
             "event",
@@ -732,7 +953,7 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         with self.assertRaises(ValueError):
             await creation
-        await closing
+        self.assertEqual(await closing, "OP-CLOSE")
         backend.close.assert_awaited()
         with self.assertRaises(ValueError):
             await session.open_orders()
@@ -754,6 +975,7 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
             raise TimeoutError()
 
         backend.create_order = AsyncMock(side_effect=uncertain_create)
+        backend.close.return_value = "OP-CLOSE"
         call = Call(
             "handle",
             "event",
@@ -773,10 +995,76 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         with self.assertRaises(TimeoutError):
             await creation
-        await closing
+        self.assertEqual(await closing, "OP-CLOSE")
         backend.close.assert_awaited_once_with(first.context_id, "provider-call")
         with self.assertRaises(ValueError):
             await session.reconcile()
+
+    async def test_close_while_refreshing_created_order_reconciles_pending_result(self):
+        expiry = datetime.now(UTC) + timedelta(minutes=10)
+        first = CallContext(str(uuid4()), expiry, 1)
+        entered, release = asyncio.Event(), asyncio.Event()
+        backend = AsyncMock(spec=CallContextBackend)
+        backend.verify_address.return_value = (True, CallContext(first.context_id, expiry, 2))
+        backend.create_order.return_value = CreatedOrder("OP-CLOSE", "OPEN")
+        backend.close.return_value = "OP-CLOSE"
+
+        async def open_context(*args):
+            if backend.open.await_count == 1:
+                return first
+            entered.set()
+            await release.wait()
+            return CallContext(first.context_id, expiry, 3)
+
+        backend.open.side_effect = open_context
+        call = Call(
+            "handle", "event", b"context", 0, connection_id="provider-call",
+            greeting_outcome="matched", trusted_caller_phone="+12045550100",
+        )
+        session = CallContextSession(call, backend)
+        await session.open()
+        await session.verify_address(street_number="100", city="Chicago")
+        creation = asyncio.create_task(session.create_order(1))
+        await asyncio.wait_for(entered.wait(), 1)
+        closing = asyncio.create_task(session.close())
+        await asyncio.sleep(0)
+        with self.assertLogs("surecall.gateway", level="WARNING") as captured:
+            release.set()
+            with self.assertRaises(ValueError):
+                await creation
+            self.assertEqual(await closing, "OP-CLOSE")
+        self.assertIn("Pending order creation reconciled", captured.output[0])
+
+    async def test_failed_close_retains_pending_order_for_retry(self):
+        expiry = datetime.now(UTC) + timedelta(minutes=10)
+        first = CallContext(str(uuid4()), expiry, 1)
+        backend = AsyncMock(spec=CallContextBackend)
+        backend.open.return_value = first
+        backend.verify_address.return_value = (
+            True,
+            CallContext(first.context_id, expiry, 2),
+        )
+        backend.create_order.side_effect = TimeoutError("create outcome unknown")
+        backend.close.side_effect = [TimeoutError("close outcome unknown"), "OP-CLOSE"]
+        call = Call(
+            "handle",
+            "event",
+            b"context",
+            0,
+            connection_id="provider-call",
+            greeting_outcome="matched",
+            trusted_caller_phone="+12045550100",
+        )
+        session = CallContextSession(call, backend)
+        await session.open()
+        await session.verify_address(street_number="100", city="Chicago")
+        with self.assertRaises(TimeoutError):
+            await session.create_order(1)
+        with self.assertRaises(TimeoutError):
+            await session.close()
+        self.assertEqual(await session.close(), "OP-CLOSE")
+        self.assertEqual(backend.create_order.await_count, 1)
+        self.assertEqual(backend.close.await_count, 2)
 
     async def test_uncertain_revocation_blocks_status_until_reconciled_and_reverified(self):
         expiry = datetime.now(UTC) + timedelta(minutes=10)

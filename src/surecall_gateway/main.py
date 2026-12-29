@@ -6,6 +6,7 @@ import os
 from contextlib import AsyncExitStack
 from urllib.parse import urlsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import uvicorn
 from azure.ai.projects.aio import AIProjectClient
@@ -18,10 +19,11 @@ from .auth import ProviderTokenVerifier
 from .call_context import CallContextBackend
 from .calls import Call, is_valid_caller_phone
 from .delegation import ConnectivityDelegation
+from .live_directives import OrderContext
 from .mcp_client import McpConnectivityClient
 from .media import FoundryLiveConnector, GuardedSend, LiveMediaRelay, Playback
 from .order_matcher import project_order_matcher
-from .semantic import project_interpreter
+from .semantic import parse_reasoning_effort, project_interpreter
 from .telemetry import create_gateway_telemetry
 from .workflow_actions import create_workflow_runtime
 from .workflow_runtime import WorkflowRuntime
@@ -36,7 +38,9 @@ def _configure_logging() -> None:
         raise ValueError("GATEWAY_LOG_LEVEL must be DEBUG, INFO, WARNING, ERROR, or CRITICAL")
     logging.basicConfig(level=logging.INFO)
     logging.getLogger("surecall.gateway").setLevel(level)
+    logging.getLogger("surecall_gateway").setLevel(level)
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("azure").setLevel(logging.WARNING)
     logging.getLogger("websockets.client").setLevel(logging.WARNING)
 
@@ -70,6 +74,9 @@ def app_from_environment() -> FastAPI:
     )
     semantic_name = os.environ.get("FOUNDRY_POLICY_AGENT_NAME")
     semantic_version = os.environ.get("FOUNDRY_POLICY_AGENT_VERSION")
+    reasoning_effort = parse_reasoning_effort(
+        os.environ.get("FOUNDRY_POLICY_REASONING_EFFORT", "low")
+    )
     if (semantic_name is None) != (semantic_version is None):
         raise ValueError("FOUNDRY_POLICY_AGENT_NAME and VERSION must be configured together")
     if semantic_name is not None and (
@@ -100,14 +107,12 @@ def app_from_environment() -> FastAPI:
     transfer_number = os.environ.get("GATEWAY_TRANSFER_NUMBER")
     workflow_voice_name = os.environ.get("GATEWAY_WORKFLOW_VOICE_AGENT_NAME")
     workflow_voice_version = os.environ.get("GATEWAY_WORKFLOW_VOICE_AGENT_VERSION")
-    workflow_validation = os.environ.get("GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED")
     mcp_auth_mode = os.environ.get("MCP_AUTH_MODE", "entra")
     if workflow_enabled and (
         semantic_name is None
         or matcher_name is None
-        or workflow_validation != "true"
         or not is_valid_caller_phone(transfer_number)
-        or mcp_auth_mode != "entra"
+        or (mcp_auth_mode == "disabled" and "CONTAINER_APP_NAME" in os.environ)
         or not workflow_voice_name
         or workflow_voice_name != workflow_voice_name.strip()
         or workflow_voice_name == os.environ["FOUNDRY_VOICE_AGENT_NAME"]
@@ -116,9 +121,18 @@ def app_from_environment() -> FastAPI:
         or int(workflow_voice_version) < 1
     ):
         raise ValueError(
-            "Workflow requires acknowledged validation, versioned semantic, matcher and "
-            "separate voice agents, Entra backend access, and a valid transfer destination"
+            "Workflow requires versioned semantic, matcher and separate voice agents, "
+            "supported backend access, and a valid transfer destination"
         )
+    greeting_protection = float(os.environ.get("GATEWAY_GREETING_PROTECTION_SECONDS", "5"))
+    if not 0 <= greeting_protection <= 30:
+        raise ValueError("GATEWAY_GREETING_PROTECTION_SECONDS must be between 0 and 30")
+    order_context = OrderContext(
+        ZoneInfo(os.environ.get("GATEWAY_TIMEZONE", OrderContext().timezone.key)),
+        int(os.environ.get("GATEWAY_ORDER_CONTEXT_MAX_BYTES", OrderContext().max_bytes)),
+    )
+    if order_context.max_bytes < 0:
+        raise ValueError("GATEWAY_ORDER_CONTEXT_MAX_BYTES must not be negative")
     tenant_id = str(UUID(os.environ["EVENTGRID_TENANT_ID"]))
     audience = str(UUID(os.environ["EVENTGRID_AUDIENCE"]))
     eventgrid_client = str(UUID(os.environ["EVENTGRID_CLIENT_ID"]))
@@ -161,6 +175,7 @@ def app_from_environment() -> FastAPI:
     )
     telemetry = create_gateway_telemetry(os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING"))
     semantic_resources = AsyncExitStack()
+    warm_up_tasks: set[asyncio.Task[None]] = set()
     workflow_backend = CallContextBackend(mcp, telemetry=telemetry) if workflow_enabled else None
 
     async def startup() -> None:
@@ -176,6 +191,7 @@ def app_from_environment() -> FastAPI:
                     agent_name=semantic_name,
                     agent_version=semantic_version,
                     telemetry=telemetry,
+                    reasoning_effort=reasoning_effort,
                 )
             )
             if matcher_name is not None and matcher_version is not None:
@@ -187,9 +203,15 @@ def app_from_environment() -> FastAPI:
                         telemetry=telemetry,
                     )
                 )
+            # Runs in the background so startup readiness is not delayed.
+            warm_up_tasks.add(asyncio.create_task(app.state.semantic_interpreter.warm_up()))
 
     async def shutdown() -> None:
         try:
+            for task in warm_up_tasks:
+                task.cancel()
+            await asyncio.gather(*warm_up_tasks, return_exceptions=True)
+            warm_up_tasks.clear()
             app.state.semantic_interpreter = None
             app.state.order_matcher = None
             await semantic_resources.aclose()
@@ -213,7 +235,8 @@ def app_from_environment() -> FastAPI:
         ):
             raise RuntimeError("workflow dependencies are unavailable")
         return create_workflow_runtime(
-            call, interpreter, matcher, workflow_backend, acs, transfer_number, send, playback
+            call, interpreter, matcher, workflow_backend, acs, transfer_number, send, playback,
+            order_context,
         )
 
     app = create_app(
@@ -225,6 +248,8 @@ def app_from_environment() -> FastAPI:
             connector,
             lambda: ConnectivityDelegation(mcp),
             workflow_observer_factory=workflow_factory if workflow_enabled else None,
+            greeting_protection_seconds=greeting_protection,
+            telemetry=telemetry,
         ),
         caller_lookup=mcp,
         startup=startup,

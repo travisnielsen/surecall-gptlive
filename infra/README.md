@@ -82,6 +82,18 @@ after verifying model availability, quota, and cost in the target region.
 Provisioning these resources can incur charges. Review the entire plan before
 applying; mock Terraform tests do not establish service compatibility.
 
+The recommended compact observer candidate is `gpt-5.4-mini`, version
+`2026-03-17`, with `semantic_reasoning_effort = "low"`. The selected model is
+shared with the legacy order matcher; only the observer receives this reasoning
+setting. Terraform records it in the observer agent definition and supplies
+`FOUNDRY_POLICY_REASONING_EFFORT` to the gateway. At startup, the gateway reads
+the pinned observer definition once and rejects a missing or mismatched effort.
+Foundry rejects request-level reasoning overrides with `agent_reference`; the
+published definition controls inference. Local gateways use that environment
+variable, defaulting to `low`, as the expected published value. Change it with
+Terraform and refresh the pinned agent version after publication.
+See [model selection and latency validation](../docs/evaluation.md#observer-model-and-latency-tuning).
+
 The `gateway_workflow_agents` Terraform output contains the deployed agent
 names and versions. Use those versions when configuring a local gateway.
 Terraform also supplies the existing
@@ -97,21 +109,30 @@ the issue-intake workflow.
 Deploying the agents does not enable the experimental workflow. The separate
 workflow voice agent preserves the existing greeting suffix and leaves the
 default voice agent unchanged. Enabling `enable_gateway_workflow` requires a
-valid `gateway_transfer_number` and
-`gateway_workflow_validation_acknowledged = true`. That acknowledgement is an
-operator assertion, not evidence that validation happened. The revised
-contextual observer, order matcher, workflow voice agent, and their exact
-versions must first pass separately authorized compatibility and synthetic
-telephony tests in an isolated environment. No such end-to-end validation has
-been performed. Do not activate this flag on routed calls.
+valid `gateway_transfer_number` and the semantic agent configuration. Enabling
+the flag does not establish that the exact agent versions or telephony behavior
+have been validated. Use an isolated route and controlled synthetic calls first;
+do not route real callers or emergencies to this demo.
 
-The gateway waits for generated prompt text and, where timed audio is
-available, for audio through the corresponding timeline boundary to be sent
-and its estimated duration to elapse. This does not establish that the
-timelines align in the service, that ACS played the audio, or that a caller
-heard it. On timeout, terminal actions may proceed without confirmed audio;
-an interrupted goodbye defers hangup. A transfer callback does not establish
-that a person answered.
+The gateway waits for generated prompt text and for audio through the
+corresponding boundary to be sent and its estimated duration to elapse.
+Explicitly timed audio uses its supplied timeline. Continuous untimed Live PCM
+uses a session-relative byte-count clock, including silence and discarded
+samples, with one trailing native audio chunk beyond the approximate transcript
+boundary. This assumes untimed output does not omit silence. It does not
+establish that the timelines align in the service, that ACS played the audio,
+or that a caller heard it. Playback uses monotonic frame deadlines so send
+overhead does not accumulate into a growing queue during longer calls.
+After the requested boundary is sent, its estimated playback deadline is
+fixed; subsequent continuous output cannot keep extending the wait.
+On timeout, terminal actions may proceed without confirmed audio; an
+interrupted goodbye defers hangup. A transfer callback does not establish
+that a person answered. Playback-drain cancellation logs numeric target,
+received/sent boundaries, clock mode, shortfall, queue depth, remaining playback
+duration and generation at WARNING; success/interruption diagnostics use DEBUG.
+Use these to distinguish timeline mismatch from queued audio before changing
+timeouts. Observer instruction/schema changes require publishing and pinning
+the updated observer version as well as restarting or redeploying the gateway.
 
 The synthetic Foundry contract test is skipped by default. After the test agent
 is provisioned, separately approve billable inference before running:
@@ -140,12 +161,14 @@ tests.test_foundry_runtime_live_contract -v`.
 
 The local candidate can also pass a bounded expected-question category alongside
 the caller utterance. This provides context for short answers, but does not
-prove that a question was spoken or heard. Its revised agent instructions and
-contextual-answer probes have not been tested against Foundry; version 7 does
-not include those instructions. Updating the test agent and running the new
-billable probes require separate approval. The additional context cases also
-require `SURECALL_RUN_FOUNDRY_CONTEXT_PROBE=1`, so the existing runtime probe
-does not silently incur their extra requests.
+prove that a question was spoken or heard. One approved synthetic run against
+the deployed `surecall-semantic-observer:1` passed eight observation cases and
+seven contextual-answer cases; earlier probes against test-agent version 7
+failed four contextual cases. This limited sample does not establish semantic
+reliability or integrated gateway and ACS behavior. Future agent updates and
+billable probes require separate approval. The additional context cases require
+`SURECALL_RUN_FOUNDRY_CONTEXT_PROBE=1`, so the existing runtime probe does not
+silently incur their extra requests.
 
 With agent settings present, the gateway initializes the Project client and
 interpreter at startup and closes them at shutdown. Semantic-agent settings

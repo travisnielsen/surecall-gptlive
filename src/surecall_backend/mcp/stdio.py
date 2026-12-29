@@ -12,8 +12,14 @@ from ..backend.session import AgentSession, LookupOutcome
 _policy = ExperimentPolicy()
 _policy.start_call("test-call")
 _lookup = InMemoryLookup(
-    {"TEST-1": WorkOrder(wo_id="TEST-1", status="OPEN", description="Example door fault")},
-    (Caller("12045550100", "TEST-UNIT", ("TEST-1",)),),
+    {
+        "10000001": WorkOrder(
+            wo_id="10000001", status="OPEN", description="Example door fault",
+            created_at="2026-01-05T15:00:00+00:00", updated_at="2026-01-06T15:00:00+00:00",
+            notes="Technician visit requested.",
+        )
+    },
+    (Caller("12045550100", "TEST-UNIT", ("10000001",)),),
 )
 _session = AgentSession(_policy, _lookup, "test-call")
 server = FastMCP(

@@ -3,10 +3,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from websockets.exceptions import ConnectionClosed
+
 from surecall_gateway.call_control import CallControlState, ControlState
 from surecall_gateway.calls import Call
 from surecall_gateway.live_directives import Directive
-from surecall_gateway.media import PlaybackInterrupted
+from surecall_gateway.media import Playback, PlaybackInterrupted
 from surecall_gateway.observation_state import ObservationDisposition
 from surecall_gateway.workflow import WorkflowPhase
 from surecall_gateway.workflow_actions import WorkflowActions
@@ -27,6 +29,7 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
             workflow=SimpleNamespace(snapshot=self.snapshot),
             announce_transfer=AsyncMock(),
             announce_terminal=AsyncMock(),
+            terminal_is_current=lambda _: True,
         )
         self.actions = WorkflowActions(
             self.call,
@@ -76,6 +79,62 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         await self.actions.hazard(self.snapshot)
         self.provider.submit_transfer.assert_awaited_once()
         self.provider.hang_up.assert_not_awaited()
+
+    async def test_closed_live_connection_does_not_prevent_emergency_transfer(self):
+        self.runtime.announce_transfer.side_effect = ConnectionClosed(None, None)
+
+        async def submit(connection, target, operation):
+            await self.call.control.transfer_event(connection, operation, accepted=True)
+
+        self.provider.submit_transfer.side_effect = submit
+        await self.actions.hazard(self.snapshot)
+        self.provider.submit_transfer.assert_awaited_once()
+        self.assertEqual(self.call.control.state, ControlState.TRANSFER_ACCEPTED)
+
+    async def test_transport_error_does_not_prevent_emergency_transfer(self):
+        self.runtime.announce_transfer.side_effect = OSError("connection lost")
+
+        async def submit(connection, target, operation):
+            await self.call.control.transfer_event(connection, operation, accepted=True)
+
+        self.provider.submit_transfer.side_effect = submit
+        await self.actions.hazard(self.snapshot)
+        self.provider.submit_transfer.assert_awaited_once()
+        self.assertEqual(self.call.control.state, ControlState.TRANSFER_ACCEPTED)
+
+    async def test_cancelled_transfer_does_not_submit_after_call_closes(self):
+        started = asyncio.Event()
+
+        async def announce(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.runtime.announce_transfer.side_effect = announce
+        transfer = asyncio.create_task(self.actions.hazard(self.snapshot))
+        await started.wait()
+        self.call.closed.set()
+        transfer.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await transfer
+        self.provider.submit_transfer.assert_not_awaited()
+
+    async def test_cancellation_does_not_duplicate_inflight_transfer(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def submit(connection, target, operation):
+            started.set()
+            await release.wait()
+            await self.call.control.transfer_event(connection, operation, accepted=True)
+
+        self.provider.submit_transfer.side_effect = submit
+        transfer = asyncio.create_task(self.actions.hazard(self.snapshot))
+        await started.wait()
+        transfer.cancel()
+        release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await transfer
+        self.provider.submit_transfer.assert_awaited_once()
+        self.assertEqual(self.call.control.state, ControlState.TRANSFER_ACCEPTED)
 
     async def test_failed_transfer_announces_failure_before_hangup(self):
         async def submit(connection, target, operation):
@@ -354,6 +413,115 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await task
         self.provider.hang_up.assert_awaited_once()
+
+    async def test_normal_hangup_drains_untimed_pcm_without_timeout_fallback(self):
+        self.snapshot = SimpleNamespace(
+            phase=WorkflowPhase.FINISHING, disposition=ObservationDisposition.CONTINUE,
+        )
+        self.runtime.workflow.snapshot = self.snapshot
+        self.runtime.terminal_end_ms = 100
+        websocket = SimpleNamespace(send_json=AsyncMock())
+        playback = Playback(websocket)
+        actions = WorkflowActions(
+            self.call, self.provider, "+12045550100", None, playback=playback,
+            announcement_timeout=1, provider_timeout=2,
+        )
+        actions.runtime = self.runtime
+        player = asyncio.create_task(playback.run())
+        closing = asyncio.create_task(actions.normal_close(self.snapshot))
+        try:
+            with self.assertLogs("surecall.gateway", level="DEBUG") as logs:
+                playback.append(bytes(4800), None, None)
+                async with asyncio.timeout(1):
+                    while websocket.send_json.await_count < 5:
+                        await asyncio.sleep(0)
+                self.provider.hang_up.assert_not_awaited()
+                playback.append(bytes(4800), None, None)
+                self.assertTrue(await asyncio.wait_for(closing, 2))
+            self.provider.hang_up.assert_awaited_once()
+            self.assertIn("Terminal playback drain completed", "\n".join(logs.output))
+            self.assertFalse(any(record.levelno >= 30 for record in logs.records))
+        finally:
+            closing.cancel()
+            player.cancel()
+            await asyncio.gather(closing, player, return_exceptions=True)
+
+    async def test_native_authorization_is_rechecked_after_waiting_for_call_control(self):
+        for off_topic in (False, True):
+            with self.subTest(off_topic=off_topic):
+                self.setUp()
+                self.snapshot = SimpleNamespace(
+                    phase=WorkflowPhase.FINISHING,
+                    disposition=(
+                        ObservationDisposition.CLOSE_OFF_TOPIC if off_topic
+                        else ObservationDisposition.CONTINUE
+                    ),
+                )
+                self.runtime.workflow.snapshot = self.snapshot
+                self.call.control.hang_up = AsyncMock(wraps=self.call.control.hang_up)
+                await self.call.control._lock.acquire()
+                close = self.actions.off_topic if off_topic else self.actions.normal_close
+                task = asyncio.create_task(close(self.snapshot))
+                try:
+                    async with asyncio.timeout(1):
+                        while self.call.control.hang_up.await_count == 0:
+                            await asyncio.sleep(0)
+                    self.runtime.terminal_is_current = lambda _: False
+                finally:
+                    self.call.control._lock.release()
+                self.assertFalse(await asyncio.wait_for(task, 1))
+                self.provider.hang_up.assert_not_awaited()
+                self.assertEqual(self.call.control.state, ControlState.READY)
+
+    async def test_terminal_transport_failure_does_not_prevent_hangup(self):
+        for error in (ConnectionClosed(None, None), OSError("connection lost")):
+            for off_topic in (False, True):
+                with self.subTest(error=type(error).__name__, off_topic=off_topic):
+                    self.call.control = CallControlState(self.call)
+                    self.actions._control = self.call.control
+                    self.provider.hang_up.reset_mock()
+                    self.snapshot = SimpleNamespace(
+                        phase=WorkflowPhase.FINISHING,
+                        disposition=(
+                            ObservationDisposition.CLOSE_OFF_TOPIC
+                            if off_topic
+                            else ObservationDisposition.CONTINUE
+                        ),
+                    )
+                    self.runtime.workflow.snapshot = self.snapshot
+                    self.runtime.announce_terminal.side_effect = error
+                    if off_topic:
+                        result = await self.actions.off_topic(self.snapshot)
+                    else:
+                        result = await self.actions.normal_close(self.snapshot)
+                    self.assertTrue(result)
+                    self.provider.hang_up.assert_awaited_once()
+
+    async def test_terminal_transport_failure_does_not_override_hazard(self):
+        self.snapshot = SimpleNamespace(
+            phase=WorkflowPhase.FINISHING, disposition=ObservationDisposition.CONTINUE
+        )
+        self.runtime.workflow.snapshot = self.snapshot
+
+        async def fail_after_hazard(*args, **kwargs):
+            self.runtime.workflow.snapshot = SimpleNamespace(
+                phase=WorkflowPhase.FINISHING, disposition=ObservationDisposition.ESCALATE
+            )
+            raise ConnectionClosed(None, None)
+
+        self.runtime.announce_terminal.side_effect = fail_after_hazard
+        self.assertFalse(await self.actions.normal_close(self.snapshot))
+        self.provider.hang_up.assert_not_awaited()
+
+    async def test_terminal_transport_failure_does_not_hang_up_closed_call(self):
+        self.snapshot = SimpleNamespace(
+            phase=WorkflowPhase.FINISHING, disposition=ObservationDisposition.CONTINUE
+        )
+        self.runtime.workflow.snapshot = self.snapshot
+        self.runtime.announce_terminal.side_effect = ConnectionClosed(None, None)
+        self.call.closed.set()
+        self.assertFalse(await self.actions.normal_close(self.snapshot))
+        self.provider.hang_up.assert_not_awaited()
 
     async def test_interrupted_goodbye_defers_hangup(self):
         self.snapshot = SimpleNamespace(

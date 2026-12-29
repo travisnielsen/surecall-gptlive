@@ -88,13 +88,7 @@ variable "gpt_live_model_capacity" {
 }
 
 variable "enable_gateway_workflow" {
-  description = "Enable the experimental call workflow after separate compatibility and telephony validation."
-  type        = bool
-  default     = false
-}
-
-variable "gateway_workflow_validation_acknowledged" {
-  description = "Operator confirms that the separately approved workflow compatibility gates have passed."
+  description = "Enable the experimental call workflow for controlled use."
   type        = bool
   default     = false
 }
@@ -138,6 +132,28 @@ variable "semantic_model_capacity" {
   description = "Approved capacity for the semantic interpretation model."
   type        = number
   default     = null
+}
+
+variable "semantic_reasoning_effort" {
+  description = "Observer reasoning effort, passed to the prompt agent and gateway requests. Must be supported by the selected model."
+  type        = string
+  default     = "low"
+
+  validation {
+    condition     = contains(["none", "minimal", "low", "medium", "high", "xhigh", "max"], var.semantic_reasoning_effort)
+    error_message = "semantic_reasoning_effort must be none, minimal, low, medium, high, xhigh, or max."
+  }
+}
+
+variable "gateway_greeting_protection_seconds" {
+  description = "Seconds of initial greeting audio that caller speech cannot interrupt. Set 0 to disable."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.gateway_greeting_protection_seconds >= 0 && var.gateway_greeting_protection_seconds <= 30
+    error_message = "gateway_greeting_protection_seconds must be between 0 and 30."
+  }
 }
 
 variable "backend_image_digest" {

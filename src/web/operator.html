@@ -4,16 +4,52 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SureCall operator</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237fb2ff' stroke-width='2'%3E%3Crect x='4' y='2' width='16' height='20' rx='2'/%3E%3Cpath d='M9 9l3-3 3 3M9 15l3 3 3-3'/%3E%3C/svg%3E">
   <style>
     :root { color-scheme: dark; background: #0c1421; color: #edf3fa; }
-    body { font: 16px system-ui, sans-serif; max-width: 72rem; margin: auto; padding: 1rem; }
-    main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem; }
-    section { background: #172335; border: 1px solid #607188; border-radius: .4rem; padding: 1rem; }
+    body { font: 16px system-ui, sans-serif; margin: 0; }
+    [hidden] { display: none !important; }
+    nav {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.5rem;
+      padding: .6rem 1.25rem; background: #172335; border-bottom: 1px solid #607188;
+    }
+    .brand { display: flex; align-items: center; gap: .5rem; font-size: 1.1rem; font-weight: 600; }
+    .brand svg { width: 1.6rem; height: 1.6rem; color: #7fb2ff; }
+    nav a { color: #c1ccda; text-decoration: none; padding: .3rem 0; border-bottom: 2px solid transparent; }
+    nav a[aria-current="page"] { color: #fff; border-bottom-color: #7fb2ff; }
+    .account { margin-left: auto; }
+    main { max-width: 80rem; margin: auto; padding: 1rem 1.25rem; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+    h1 { font-size: 1.4rem; margin: .5rem 0; }
+    .table-wrap { overflow-x: auto; background: #172335; border: 1px solid #607188; border-radius: .4rem; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; vertical-align: top; padding: .55rem .75rem; border-bottom: 1px solid #33445c; }
+    th { color: #c1ccda; font-size: .85rem; font-weight: 600; white-space: nowrap; }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: #1e2d45; }
+    td.wrap { min-width: 14rem; overflow-wrap: anywhere; }
+    td.nowrap { white-space: nowrap; }
+    td.empty { color: #c1ccda; text-align: center; }
+    button.link { margin: 0; padding: 0; background: none; border: 0; color: #9cc4ff; text-decoration: underline; font: inherit; }
+    button.link:hover { background: none; color: #fff; }
+    button.danger { background: #6b2b34; border-color: #c07a83; margin: 0; }
+    button.danger:hover { background: #87353f; }
+    dialog {
+      width: min(40rem, calc(100vw - 2rem)); box-sizing: border-box; padding: 1.25rem;
+      background: #172335; color: #edf3fa; border: 1px solid #607188; border-radius: .5rem;
+    }
+    dialog::backdrop { background: rgb(0 0 0 / .65); }
+    dialog h2 { margin: 0 0 .5rem; font-size: 1.2rem; }
     label { display: block; margin: .5rem 0; }
-    .caller-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 0 .75rem; }
-    .caller-row label { min-width: 0; margin: .25rem 0; }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: 0 .75rem; }
+    .row label { min-width: 0; margin: .25rem 0; }
+    details { margin: .5rem 0; }
+    summary { cursor: pointer; color: #c1ccda; }
+    .actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1rem; }
+    .error { color: #ff9ca3; margin: .5rem 0 0; }
+    .error:empty { display: none; }
     input, select, textarea {
-      display: block; box-sizing: border-box; width: 100%; padding: .4rem;
+      display: block; box-sizing: border-box; width: 100%; padding: .4rem; margin-top: .3rem;
       background: #0c1421; color: #edf3fa; border: 1px solid #8494a9; border-radius: .2rem;
     }
     input::placeholder { color: #aab9ca; opacity: 1; }
@@ -25,78 +61,134 @@
     button:hover { background: #405e80; }
     :focus-visible { outline: 3px solid #ffc45b; outline-offset: 2px; }
     .hint { display: block; color: #c1ccda; font-size: .9rem; margin-top: .3rem; }
-    li { margin: .5rem 0; overflow-wrap: anywhere; }
-    #message { min-height: 1.5rem; }
+    button:disabled { opacity: .6; cursor: wait; }
+    #message { min-height: 1.5rem; margin: .25rem 0 .75rem; color: #c1ccda; }
   </style>
 </head>
 <body>
-  <h1>SureCall operator</h1>
-  <p>Demo only. Not for real callers or emergencies.</p>
-  <button id="signin" type="button">Sign in</button>
-  <button id="signout" type="button" hidden>Sign out</button>
-  <button id="refresh" type="button">Refresh</button>
-  <button id="arm" type="button">Arm 15-minute voice session</button>
-  <p id="message" role="status" aria-live="polite"></p>
+  <nav aria-label="Main">
+    <span class="brand">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <rect x="4" y="2" width="16" height="20" rx="2"/><path d="M9 9l3-3 3 3M9 15l3 3 3-3"/>
+      </svg>
+      SureCall
+    </span>
+    <a href="#customers">Customers</a>
+    <a href="#work-orders">Work Orders</a>
+    <span class="account">
+      <span id="user"></span>
+      <button id="signin" type="button" hidden>Sign in</button>
+      <button id="signout" type="button" hidden>Sign out</button>
+    </span>
+  </nav>
   <main>
-    <section>
-      <h2>Callers</h2>
-      <form id="caller-form">
-        <div class="caller-row">
-          <label>Original phone
-            <input name="originalPhone" type="tel" maxlength="32" readonly
-              placeholder="Selected when editing" aria-describedby="original-phone-hint">
-            <span class="hint" id="original-phone-hint">
-              Filled automatically when editing. For an interrupted operation,
-              use the recovery action below.
-            </span>
-          </label>
-          <label>Phone
-            <input name="callerPhone" type="tel" inputmode="tel" required maxlength="32"
-              placeholder="(202) 555-0123" aria-describedby="caller-phone-hint">
-            <span class="hint" id="caller-phone-hint">
-              US: (202) 555-0123. International: +44 20 7946 0958.
-              Country code 1 is added to 10-digit US numbers.
-            </span>
-          </label>
-        </div>
-        <div class="caller-row">
-          <label>Unit <input name="unit" required maxlength="80"></label>
-          <label>Name <input name="caller" required maxlength="80"></label>
-        </div>
-        <div class="caller-row">
-          <label>Street name <input name="streetName" maxlength="80"></label>
-          <label>Street number <input name="streetNumber" maxlength="20"></label>
-        </div>
-        <label>Address guidance <input name="addressHelp" maxlength="120"></label>
-        <div class="caller-row">
-          <label>Postal code <input name="zipCode" maxlength="20"></label>
-          <label>Province code <input name="provinceCode" maxlength="20"></label>
-          <label>Province <input name="province" maxlength="80"></label>
-        </div>
-        <div class="caller-row">
-          <label>Municipality code <input name="municipalityCode" maxlength="20"></label>
-          <label>Municipality <input name="municipality" maxlength="80"></label>
-        </div>
-        <button type="submit">Save caller</button>
-        <button type="button" id="caller-new">New caller</button>
-        <button type="button" id="caller-delete">Delete original caller</button>
-        <button type="button" id="caller-recover">Recover interrupted operation</button>
-      </form>
-      <ul id="callers"></ul>
+    <p id="message" role="status" aria-live="polite"></p>
+
+    <section id="customers" hidden>
+      <header>
+        <h1>Customers</h1>
+        <button type="button" id="customer-new">New customer</button>
+      </header>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th><th>Phone</th><th>Unit</th><th>Address</th><th>City</th>
+              <th>Work orders</th><th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="customer-rows"></tbody>
+        </table>
+      </div>
     </section>
-    <section>
-      <h2>Work orders</h2>
-      <form id="order-form">
-        <label>Caller <select name="callerPhone" required></select></label>
-        <label>Work-order ID (starts with OP-) <input name="woId" required maxlength="100"></label>
-        <label>Description <textarea name="description" required maxlength="512"></textarea></label>
-        <label>Status <input name="status" required maxlength="80" value="RECEPCIONADO"></label>
-        <button type="submit">Save order</button>
-        <button type="button" id="order-new">New order</button>
-      </form>
-      <ul id="orders"></ul>
+
+    <section id="work-orders" hidden>
+      <header>
+        <h1>Work Orders</h1>
+        <button type="button" id="order-new">New work order</button>
+      </header>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Work Order ID</th><th>Customer</th><th>Description</th><th>Status</th>
+              <th>Created</th><th>Updated</th><th>Notes</th><th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="order-rows"></tbody>
+        </table>
+      </div>
     </section>
   </main>
+
+  <dialog id="customer-dialog" aria-labelledby="customer-title">
+    <h2 id="customer-title">Customer</h2>
+    <form id="customer-form">
+      <div class="row">
+        <label>Name <input name="caller" required maxlength="80"></label>
+        <label>Phone
+          <input name="callerPhone" type="tel" inputmode="tel" required maxlength="32"
+            placeholder="(202) 555-0123" aria-describedby="phone-hint">
+        </label>
+      </div>
+      <span class="hint" id="phone-hint">
+        10-digit US numbers get country code 1. International example: +44 20 7946 0958.
+      </span>
+      <div class="row">
+        <label>Street number <input name="streetNumber" maxlength="20"></label>
+        <label>Street name <input name="streetName" maxlength="80"></label>
+      </div>
+      <div class="row">
+        <label>City <input name="municipality" maxlength="80"></label>
+        <label>Unit <input name="unit" required maxlength="80"></label>
+      </div>
+      <details>
+        <summary>More address fields</summary>
+        <label>Address guidance <input name="addressHelp" maxlength="120"></label>
+        <div class="row">
+          <label>Postal code <input name="zipCode" maxlength="20"></label>
+          <label>Province code <input name="provinceCode" maxlength="20"></label>
+        </div>
+        <div class="row">
+          <label>Province <input name="province" maxlength="80"></label>
+          <label>Municipality code <input name="municipalityCode" maxlength="20"></label>
+        </div>
+      </details>
+      <p class="error" role="alert"></p>
+      <div class="actions">
+        <button type="button" data-close>Cancel</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="order-dialog" aria-labelledby="order-title">
+    <h2 id="order-title">Work order</h2>
+    <form id="order-form">
+      <label>Customer <select name="callerPhone" required></select></label>
+      <div class="row">
+        <label>Work Order ID (8 digits)
+          <input name="woId" required inputmode="numeric" pattern="[1-9][0-9]{7}" maxlength="8">
+        </label>
+        <label>Status
+          <select name="status" required>
+            <option value="RECEPCIONADO">Received</option>
+            <option value="OPEN">Open</option>
+            <option value="IN_PROGRESS">In progress</option>
+            <option value="CERRADO">Closed</option>
+            <option value="ANULADO">Cancelled</option>
+          </select>
+        </label>
+      </div>
+      <label>Description <textarea name="description" required maxlength="512"></textarea></label>
+      <label>Notes <textarea name="notes" maxlength="512"></textarea></label>
+      <p class="error" role="alert"></p>
+      <div class="actions">
+        <button type="button" data-close>Cancel</button>
+        <button type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
   <script src="/operator/operator.js" defer></script>
 </body>
 </html>

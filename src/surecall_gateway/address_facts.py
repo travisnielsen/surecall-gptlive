@@ -45,8 +45,10 @@ def collect_address(turns: tuple[ObservedTurn, ...]) -> AddressCandidate:
         return AddressCandidate(
             "", "", "", tuple(turn.turn_id for turn in relevant), frozenset(_FIELDS)
         )
-    relevant.sort(key=lambda turn: turn.start_ms if turn.start_ms is not None else -1)
-    if any(
+    native = all(turn.event_driven for turn in relevant)
+    if not native:
+        relevant.sort(key=lambda turn: turn.start_ms if turn.start_ms is not None else -1)
+    if not native and any(
         previous.end_ms is None or current.start_ms is None or current.start_ms <= previous.end_ms
         for previous, current in zip(relevant, relevant[1:], strict=False)
     ):

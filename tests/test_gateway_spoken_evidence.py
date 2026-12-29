@@ -1,9 +1,13 @@
 import unittest
 
 from surecall_gateway.spoken_evidence import (
+    NORMAL_GOODBYE,
+    OFF_TOPIC_GOODBYE,
     SAFETY_QUESTION,
     TRANSFER_ANNOUNCEMENT,
+    TRANSFER_FAILURE,
     SafetyQuestionEvidence,
+    TerminalPromptEvidence,
     TransferAnnouncementEvidence,
     answer_follows_question,
 )
@@ -179,3 +183,96 @@ class TransferAnnouncementEvidenceTests(unittest.TestCase):
                 }
             )
         )
+
+
+class TerminalPromptEvidenceTests(unittest.TestCase):
+    def test_normal_goodbye_accepts_normalized_word_similarity_at_eighty_percent(self):
+        for text in (
+            "THANK YOU FOR CALLING CONTOSO HAVE A NICE DAY",
+            "Thank you for calling Contosso. Have a nice day.",
+            "Thank you for calling Contoso. Have a great day.",
+            "Thank you for calling Contoso. Have nice day.",
+            "Thank you for calling Contoso. Have a very really great day.",
+        ):
+            with self.subTest(text=text):
+                tracker = TerminalPromptEvidence(NORMAL_GOODBYE)
+                tracker.arm(after_ms=1000)
+                self.assertEqual(
+                    tracker.feed({
+                        "type": "session.output_transcript.delta", "delta": text,
+                        "start_ms": 1100, "end_ms": 2000,
+                    }),
+                    2000,
+                )
+
+    def test_normal_goodbye_rejects_below_threshold_and_unrelated_speech(self):
+        for text in (
+            "Thank you for calling Contoso. Have a very really truly great day.",
+            "Your work order is scheduled for the next business day.",
+            "Have a nice day.",
+        ):
+            with self.subTest(text=text):
+                tracker = TerminalPromptEvidence(NORMAL_GOODBYE)
+                tracker.arm(after_ms=1000)
+                self.assertIsNone(tracker.feed({
+                    "type": "session.output_transcript.delta", "delta": text,
+                    "start_ms": 1100, "end_ms": 2000,
+                }))
+
+    def test_fragmented_variant_waits_for_final_word_and_emits_once(self):
+        tracker = TerminalPromptEvidence(NORMAL_GOODBYE)
+        tracker.arm(after_ms=1000)
+        self.assertIsNone(tracker.feed({
+            "type": "session.output_transcript.delta",
+            "delta": "Thank you for calling Contoso. Have a great",
+            "start_ms": 1100, "end_ms": 1900,
+        }))
+        self.assertEqual(tracker.feed({
+            "type": "session.output_transcript.delta", "delta": " day.",
+            "start_ms": 1900, "end_ms": 2000,
+        }), 2000)
+        self.assertIsNone(tracker.feed({
+            "type": "session.output_transcript.delta", "delta": " Goodbye.",
+            "start_ms": 2000, "end_ms": 2100,
+        }))
+
+    def test_relaxed_goodbye_preserves_timing_and_overlap_guards(self):
+        tracker = TerminalPromptEvidence(NORMAL_GOODBYE)
+        tracker.arm(after_ms=1000)
+        self.assertIsNone(tracker.feed({
+            "type": "session.output_transcript.delta",
+            "delta": "Thank you for calling Contoso. Have a great day.",
+            "start_ms": 900, "end_ms": 1000,
+        }))
+        tracker.arm(after_ms=1000)
+        self.assertIsNone(tracker.feed({
+            "type": "session.output_transcript.delta",
+            "delta": "Thank you for calling Contoso. Have a great",
+            "start_ms": 1100, "end_ms": 1900,
+        }))
+        self.assertIsNone(tracker.feed({
+            "type": "session.output_transcript.delta", "delta": " day.",
+            "start_ms": 1800, "end_ms": 2000,
+        }))
+
+    def test_other_terminal_and_safety_prompts_remain_exact(self):
+        for prompt in (OFF_TOPIC_GOODBYE, TRANSFER_FAILURE):
+            with self.subTest(prompt=prompt):
+                tracker = TerminalPromptEvidence(prompt)
+                tracker.arm(after_ms=1000)
+                self.assertIsNone(tracker.feed({
+                    "type": "session.output_transcript.delta", "delta": prompt.upper(),
+                    "start_ms": 1100, "end_ms": 2000,
+                }))
+        transfer = TransferAnnouncementEvidence()
+        transfer.arm(after_ms=1000)
+        self.assertIsNone(transfer.feed({
+            "type": "session.output_transcript.delta",
+            "delta": TRANSFER_ANNOUNCEMENT.upper(), "start_ms": 1100, "end_ms": 2000,
+        }))
+        safety = SafetyQuestionEvidence("call-1")
+        safety.arm(3, after_ms=1000)
+        self.assertIsNone(safety.feed({
+            "type": "session.output_transcript.delta",
+            "delta": SAFETY_QUESTION.upper(), "start_ms": 1100, "end_ms": 2000,
+        }))

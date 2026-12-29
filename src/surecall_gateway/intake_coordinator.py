@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from .call_context import CallContextSession, CreatedOrder
 from .intake import DuplicateResult
 from .observation_state import ObservationDisposition
-from .order_matcher import OrderMatcher, OrderMatchInput
+from .order_matcher import OrderMatch, OrderMatcher, OrderMatchInput
 from .workflow import CallWorkflow, WorkflowPhase, WorkflowSnapshot
 
 
@@ -36,6 +37,12 @@ class IntakeCoordinator:
         self._review: tuple[int, int, int] | None = None
         self._text_choice: tuple[int, int, int, bool] | None = None
         self._created: tuple[int, CreatedOrder] | None = None
+        self._checkpoint_matcher: Callable[[OrderMatchInput], Awaitable[OrderMatch]] | None = None
+
+    def set_checkpoint_matcher(
+        self, matcher: Callable[[OrderMatchInput], Awaitable[OrderMatch]]
+    ) -> None:
+        self._checkpoint_matcher = matcher
 
     def _require(self, expected: WorkflowSnapshot) -> None:
         if (
@@ -62,6 +69,13 @@ class IntakeCoordinator:
             and self._context.status_available
         )
 
+    def review_recorded(self, expected: WorkflowSnapshot) -> bool:
+        return self.is_bound(expected) and self._review == (
+            expected.intake.issue_revision,
+            expected.intake.review_sequence,
+            expected.intake.approval_sequence,
+        )
+
     def invalidate_safety(self) -> None:
         self._bound_issue = None
         self._review = None
@@ -81,11 +95,14 @@ class IntakeCoordinator:
         await self._context.open()
         self._require(expected)
         address = expected.address
-        verified = await self._context.verify_address(
-            street_number=address.street_number,
-            street_name=address.street_name,
-            city=address.city,
-        )
+        if self._checkpoint_matcher is not None and self._context.status_available:
+            verified = True
+        else:
+            verified = await self._context.verify_address(
+                street_number=address.street_number,
+                street_name=address.street_name,
+                city=address.city,
+            )
         self._require(expected)
         if not verified:
             raise IntakeAddressNotVerified("caller address could not be verified")
@@ -97,7 +114,7 @@ class IntakeCoordinator:
         self._require(expected)
         snapshot = await self._context.duplicate_snapshot(issue)
         self._require(expected)
-        match = await self._matcher.match(
+        match = await (self._checkpoint_matcher or self._matcher.match)(
             OrderMatchInput(
                 expected.call_id, "duplicate", expected.intake.description, snapshot.orders
             )

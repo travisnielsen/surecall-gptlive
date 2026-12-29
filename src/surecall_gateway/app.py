@@ -145,16 +145,36 @@ def create_app(
             return
         try:
             await control.hang_up(acs.hang_up, timeout=10)
-        except ValueError:
+        except ValueError as error:
+            reason = (
+                "call_closed" if call.closed.is_set()
+                else "provider_value_error" if control.state in {
+                    ControlState.HANGUP_SUBMITTED, ControlState.HANGUP_UNKNOWN,
+                }
+                else "control_state"
+            )
+            logger.debug(
+                "Call cleanup hangup rejected: call=%s state=%s closed=%s error_type=%s reason=%s",
+                call.diagnostic_id, control.state, call.closed.is_set(), type(error).__name__,
+                reason,
+            )
             if control.state is ControlState.TRANSFER_ACCEPTED:
                 await registry.close(call)
             elif control.state in {ControlState.HANGUP_SUBMITTED, ControlState.HANGUP_UNKNOWN}:
                 await registry.close(call)
             elif control.state is not ControlState.HANGUP_IN_FLIGHT:
-                logger.warning("Call cleanup deferred while transfer outcome is unresolved")
+                logger.warning(
+                    "Call cleanup hangup deferred: call=%s state=%s closed=%s error_type=%s "
+                    "reason=%s",
+                    call.diagnostic_id, control.state, call.closed.is_set(), type(error).__name__,
+                    reason,
+                )
             return
-        except (AzureError, TimeoutError):
-            logger.error("Call hangup failed")
+        except (AzureError, TimeoutError) as error:
+            logger.error(
+                "Call hangup failed: call=%s state=%s closed=%s error_type=%s",
+                call.diagnostic_id, control.state, call.closed.is_set(), type(error).__name__,
+            )
         finally:
             if control.state in {ControlState.HANGUP_SUBMITTED, ControlState.HANGUP_UNKNOWN}:
                 await registry.close(call)
@@ -344,6 +364,20 @@ def create_app(
             if not isinstance(connection_id, str) or not isinstance(event_type, str):
                 raise HTTPException(400, "Invalid call event")
             call = await registry.match(handle, connection_id)
+            # Logged before the lookup check: media cleanup can close the call first.
+            if event_type == "Microsoft.Communication.CallDisconnected":
+                result = data.get("resultInformation") if isinstance(data, dict) else None
+                result = result if isinstance(result, dict) else {}
+                code, sub_code = (
+                    value if type(value) is int else None
+                    for value in (result.get("code"), result.get("subCode"))
+                )
+                logger.info(
+                    "ACS disconnect callback observed: call=%s code=%s sub_code=%s",
+                    call.diagnostic_id if call else "already_closed",
+                    code,
+                    sub_code,
+                )
             if call is None:
                 raise HTTPException(404, "Unknown call")
             if event_type in {

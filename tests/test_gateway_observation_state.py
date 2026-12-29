@@ -26,15 +26,49 @@ class ObservationStateTests(unittest.IsolatedAsyncioTestCase):
         await self.state.observed(candidate, result)
         return result
 
+    async def test_batch_blocks_transitions_and_enriches_without_recounting_policy(self):
+        candidates = (self.turn("joke"), self.turn("capital"))
+        values = []
+        for candidate in candidates:
+            value = replace(
+                source(candidate), workflow_revision=0, issue_revision=0, purpose="policy",
+            )
+            result = ObservationResult(value, SemanticObservation.model_validate(
+                observation(topic="off_topic"),
+            ))
+            values.append(result)
+            await self.state.observed(candidate, result)
+        self.assertEqual(self.state.off_topic_streak, 2)
+        self.assertTrue(all(turn.observation.intent is None for turn in self.state.turns))
+        self.state.batch_pending(candidates, True)
+        for candidate, result in zip(candidates, values, strict=True):
+            await self.state.observed(candidate, replace(
+                result, source=replace(result.source, purpose="routine"),
+            ))
+            self.assertEqual(self.state.disposition, ObservationDisposition.OBSERVING)
+            with self.assertRaises(ValueError):
+                await self.state.advance(self.state.revision(), 1, 0)
+        self.state.batch_pending(candidates, False)
+        self.assertEqual(self.state.disposition, ObservationDisposition.CONTINUE)
+        self.assertEqual(self.state.off_topic_streak, 2)
+        self.assertTrue(all(turn.routine for turn in self.state.turns))
+
     async def test_preserves_multiple_facts_without_retaining_transcript_or_authorizing(self):
         candidate = self.turn("100 Wacker in Chicago, broken elevator light")
-        await self.observe(
-            candidate,
-            street_number=[{"state": "provided", "value": "100", "evidence": "100"}],
-            street_name=[{"state": "provided", "value": "Wacker", "evidence": "Wacker"}],
-            city=[{"state": "provided", "value": "Chicago", "evidence": "Chicago"}],
-            issue_description="broken elevator light",
-        )
+        with self.assertLogs("surecall_gateway.observation_state", level="DEBUG") as logs:
+            await self.observe(
+                candidate,
+                street_number=[{"state": "provided", "value": "100", "evidence": "100"}],
+                street_name=[{"state": "provided", "value": "Wacker", "evidence": "Wacker"}],
+                city=[{"state": "provided", "value": "Chicago", "evidence": "Chicago"}],
+                issue_description="broken elevator light",
+            )
+        logged = "\n".join(logs.output)
+        self.assertIn("Observation accepted: call=call-1", logged)
+        self.assertIn("topic=relevant", logged)
+        self.assertIn("off_topic_streak=0", logged)
+        for private in ("Wacker", "Chicago", "broken elevator light"):
+            self.assertNotIn(private, logged)
         turn = self.state.turns[0]
         self.assertEqual(turn.observation.intent, "new_issue")
         self.assertEqual(turn.observation.city[0].value, "Chicago")
@@ -203,6 +237,45 @@ class ObservationStateTests(unittest.IsolatedAsyncioTestCase):
         await self.state.observed(candidate, result)
         await self.state.unavailable(candidate, value)
         self.assertEqual(self.state.disposition, ObservationDisposition.CONTINUE)
+
+    async def test_native_recovery_requires_complete_current_caller_evidence(self):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                state = ObservationState("call-1", 1)
+                self.assembler = TranscriptAssembler()
+                failed = self.turn("unclassified native evidence")
+                failed_source = replace(
+                    source(failed), workflow_revision=0, issue_revision=0, event_driven=True,
+                )
+                value = SemanticObservation.model_validate(observation(
+                    intent=None, issue_description=None, consecutive_off_topic_turns=0,
+                ))
+                if stale:
+                    await state.advance(state.revision(), 1, 0)
+                    await state.observed(failed, ObservationResult(failed_source, value))
+                else:
+                    await state.unavailable(failed, failed_source)
+                other = self.turn("unrelated fresh evidence")
+                other_source = replace(
+                    source(other), workflow_revision=state.revision().workflow_revision,
+                    issue_revision=0, event_driven=True,
+                )
+                await state.observed(other, ObservationResult(other_source, value))
+                self.assertEqual(state.disposition, ObservationDisposition.CLARIFY)
+                combined = replace(
+                    self.turn("unclassified native evidence clarified"),
+                    event_ids=(*failed.event_ids, *other.event_ids),
+                )
+                combined_source = replace(
+                    source(combined), workflow_revision=state.revision().workflow_revision,
+                    issue_revision=0, event_driven=True,
+                )
+                await state.observed(combined, ObservationResult(combined_source, value))
+                self.assertFalse(state.pending_clarifications)
+                self.assertEqual(state.disposition, ObservationDisposition.CONTINUE)
+                await state.unavailable(failed, failed_source)
+                self.assertEqual(state.disposition, ObservationDisposition.CONTINUE)
+                await state.close()
 
     async def test_hazard_prevents_resolving_pending_clarification(self):
         candidate = self.turn("request")

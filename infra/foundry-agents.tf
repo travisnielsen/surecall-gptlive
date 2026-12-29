@@ -18,8 +18,7 @@ locals {
   )
   semantic_agent_enabled = var.enable_gateway && local.semantic_model_configured
   workflow_enabled = (
-    var.enable_gateway_workflow && local.semantic_agent_enabled &&
-    var.gateway_workflow_validation_acknowledged && var.gateway_transfer_number != null
+    var.enable_gateway_workflow && local.semantic_agent_enabled && var.gateway_transfer_number != null
   )
   voice_preview_headers = {
     "Foundry-Features" = "VoiceAgents=V1Preview"
@@ -77,6 +76,9 @@ resource "azapi_data_plane_resource" "gateway_semantic_agent" {
       kind         = "prompt"
       model        = azurerm_cognitive_deployment.semantic[0].name
       instructions = local.gateway_semantic_config.instructions
+      reasoning = {
+        effort = var.semantic_reasoning_effort
+      }
       text = {
         format = {
           type   = "json_schema"

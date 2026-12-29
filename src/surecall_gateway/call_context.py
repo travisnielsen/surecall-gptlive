@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -15,6 +18,8 @@ from .mcp_client import McpConnectivityClient
 from .telemetry import GatewayTelemetry
 
 _T = TypeVar("_T")
+logger = logging.getLogger("surecall.gateway")
+_ORDER_ID = re.compile(r"[1-9][0-9]{7}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,10 +30,20 @@ class CallContext:
 
 
 @dataclass(frozen=True, slots=True)
+class CustomerAddress:
+    street_number: str = field(repr=False)
+    street_name: str = field(repr=False)
+    city: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class OpenOrder:
     order_id: str = field(repr=False)
     description: str = field(repr=False)
     status: str
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    notes: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +59,12 @@ class CreatedOrder:
 
 
 class CallContextBackend:
-    """Authenticated call-context operations; never accepts model-supplied identity."""
+    """Call-context operations; never accepts model-supplied identity."""
 
     def __init__(
         self, mcp: McpConnectivityClient, *, telemetry: GatewayTelemetry | None = None
     ) -> None:
-        if mcp.auth_mode != "entra" or mcp.credential is None or mcp.scope is None:
+        if mcp.auth_mode == "entra" and (mcp.credential is None or mcp.scope is None):
             raise ValueError("call contexts require authenticated backend access")
         self._mcp = mcp
         self._base_url = mcp.endpoint.removesuffix("/mcp")
@@ -57,12 +72,14 @@ class CallContextBackend:
 
     async def _post(self, path: str, payload: dict[str, object]) -> object:
         credential, scope = self._mcp.credential, self._mcp.scope
-        if credential is None or scope is None:
-            raise RuntimeError("authenticated backend credential is unavailable")
         with self._telemetry.span("gateway.call_context.request"):
             async with asyncio.timeout(10):
-                token = await credential.get_token(scope)
-                headers = {"Authorization": f"Bearer {token.token}"}
+                headers: dict[str, str] = {}
+                if self._mcp.auth_mode == "entra":
+                    if credential is None or scope is None:
+                        raise RuntimeError("authenticated backend credential is unavailable")
+                    token = await credential.get_token(scope)
+                    headers["Authorization"] = f"Bearer {token.token}"
                 if self._telemetry.enabled:
                     TraceContextTextMapPropagator().inject(headers)
                 async with httpx.AsyncClient(
@@ -70,6 +87,7 @@ class CallContextBackend:
                     transport=self._mcp.transport,
                     timeout=httpx.Timeout(8),
                     follow_redirects=False,
+                    trust_env=self._mcp.auth_mode != "disabled",
                 ) as client:
                     response = await client.post(f"{self._base_url}{path}", json=payload)
                     response.raise_for_status()
@@ -104,6 +122,39 @@ class CallContextBackend:
         if expires.tzinfo is None or expires <= datetime.now(UTC):
             raise ValueError("call context is expired")
         return CallContext(context_id, expires, revision)
+
+    async def reference_address(
+        self, context: CallContext, provider_connection_id: str
+    ) -> CustomerAddress:
+        _connection(provider_connection_id)
+        _uuid4(context.context_id)
+        result = await self._post(
+            "/api/call-context/reference-address",
+            {
+                "callContextId": context.context_id,
+                "providerConnectionId": provider_connection_id,
+                "revision": context.revision,
+            },
+        )
+        if not isinstance(result, dict) or set(result) != {"streetNumber", "streetName", "city"}:
+            raise ValueError("invalid reference-address response")
+        values: list[str] = []
+        for key, limit in (("streetNumber", 20), ("streetName", 80), ("city", 80)):
+            value = result[key]
+            if (
+                not isinstance(value, str)
+                or len(value) > limit
+                or any(ord(character) < 32 or ord(character) == 127 for character in value)
+            ):
+                raise ValueError("invalid reference-address response")
+            values.append(value)
+        components = values.copy()
+        leading = re.match(r"^\s*(\d[\w/-]*)\s+(\S.*)$", components[1])
+        if leading and not _meaningful_address_component(components[0]):
+            components[0], components[1] = leading.groups()
+        if sum(_meaningful_address_component(value) for value in components) < 2:
+            raise ValueError("invalid reference-address response")
+        return CustomerAddress(*values)
 
     async def verify_address(
         self,
@@ -141,7 +192,7 @@ class CallContextBackend:
             CallContext(context.context_id, context.expires, result["revision"]),
         )
 
-    async def close(self, context_id: str, provider_connection_id: str) -> None:
+    async def close(self, context_id: str, provider_connection_id: str) -> str | None:
         _uuid4(context_id)
         _connection(provider_connection_id)
         result = await self._post(
@@ -153,12 +204,24 @@ class CallContextBackend:
         )
         if (
             not isinstance(result, dict)
-            or set(result) != {"outcome", "revision"}
+            or set(result) != {"outcome", "revision", "createdOrderId"}
             or result["outcome"] != "closed"
             or type(result["revision"]) is not int
             or result["revision"] < 2
+            or (
+                result["createdOrderId"] is not None
+                and (
+                    not isinstance(result["createdOrderId"], str)
+                    or not result["createdOrderId"].strip()
+                    or len(result["createdOrderId"]) > 100
+                )
+            )
         ):
             raise ValueError("invalid call-context close response")
+        order_id = result["createdOrderId"]
+        if order_id is not None and not _ORDER_ID.fullmatch(order_id):
+            raise ValueError("invalid call-context close receipt")
+        return order_id
 
     async def revoke_address(
         self, context: CallContext, provider_connection_id: str
@@ -397,7 +460,12 @@ def _open_orders(result: object) -> tuple[OpenOrder, ...]:
     orders: list[OpenOrder] = []
     seen: set[str] = set()
     for item in result:
-        if not isinstance(item, dict) or set(item) != {"woId", "description", "status"}:
+        if not isinstance(item, dict) or set(item) != {
+            "woId", "description", "status", "createdAt", "updatedAt", "notes",
+        }:
+            raise ValueError("invalid open-order record")
+        notes = item["notes"]
+        if not isinstance(notes, str) or len(notes) > 512:
             raise ValueError("invalid open-order record")
         order_id, description, status = item["woId"], item["description"], item["status"]
         if (
@@ -414,8 +482,22 @@ def _open_orders(result: object) -> tuple[OpenOrder, ...]:
         ):
             raise ValueError("invalid open-order record")
         seen.add(order_id)
-        orders.append(OpenOrder(order_id, description, status))
+        orders.append(OpenOrder(
+            order_id, description, status,
+            _timestamp(item["createdAt"]), _timestamp(item["updatedAt"]), notes,
+        ))
     return tuple(orders)
+
+
+def _timestamp(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("invalid order timestamp")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("invalid order timestamp")
+    return parsed
 
 
 class CallContextSession:
@@ -441,12 +523,15 @@ class CallContextSession:
         self._intake_uncertain = False
         self._intake_needs_reset = False
         self._creation_pending: tuple[CallContext, int, int] | None = None
+        self._confirmed_creation: str | None = None
         self._address_verified = False
+        self._reference_address: CustomerAddress | None = None
         self._address_generation = 0
         self._remote_revocation_required = False
         self._hazard_latched = False
         self._closing = False
         self._closed = False
+        self._close_receipt: str | None = None
         self._lock = asyncio.Lock()
 
     def belongs_to(self, call: Call) -> bool:
@@ -469,6 +554,36 @@ class CallContextSession:
             and not self._verification_uncertain
             and not self._remote_revocation_required
         )
+
+    @property
+    def verified_address(self) -> CustomerAddress | None:
+        return self._reference_address if self.status_available else None
+
+    async def reference_address(self) -> CustomerAddress:
+        await self.open()
+        async with self._lock:
+            context = self._context
+            if (
+                self._closing
+                or self._closed
+                or self._hazard_latched
+                or self._call.closed.is_set()
+                or context is None
+                or context.expires <= datetime.now(UTC)
+            ):
+                raise ValueError("call context is not active")
+            if self._reference_address is None:
+                reference = await self._backend.reference_address(context, self._connection_id)
+                if (
+                    self._closing
+                    or self._closed
+                    or self._hazard_latched
+                    or self._call.closed.is_set()
+                    or context.expires <= datetime.now(UTC)
+                ):
+                    raise ValueError("call, hazard or expiry changed during address lookup")
+                self._reference_address = reference
+            return self._reference_address
 
     async def open(self) -> CallContext:
         async with self._lock:
@@ -680,6 +795,9 @@ class CallContextSession:
                 )
             except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
                 raise
+            if self._confirmed_creation is not None and self._confirmed_creation != result.order_id:
+                raise ValueError("order creation result changed during reconciliation")
+            self._confirmed_creation = result.order_id
             if (
                 self._closing
                 or self._closed
@@ -687,18 +805,12 @@ class CallContextSession:
                 or self._call.closed.is_set()
                 or pending[2] != self._address_generation
             ):
-                await self._backend.close(pending[0].context_id, self._connection_id)
-                self._context = None
-                self._address_verified = False
-                self._creation_pending = None
-                self._closed = True
+                await self._close_locked()
                 raise ValueError("call, hazard or address changed during creation")
             updated = await self._backend.open(
                 self._phone, self._connection_id, self._idempotency_key
             )
             self._context = updated
-            self._creation_pending = None
-            self._intake_needs_reset = True
             if (
                 self._closing
                 or self._closed
@@ -707,7 +819,11 @@ class CallContextSession:
                 or updated.expires <= datetime.now(UTC)
                 or pending[2] != self._address_generation
             ):
+                await self._close_locked()
                 raise ValueError("call, hazard, address or expiry changed during creation")
+            self._creation_pending = None
+            self._confirmed_creation = None
+            self._intake_needs_reset = True
             return result
 
     def invalidate_address(self) -> None:
@@ -787,24 +903,72 @@ class CallContextSession:
                 raise ValueError("call ended or hazard was detected during reconciliation")
             return self._context
 
-    async def close(self) -> None:
+    async def close(self) -> str | None:
         self._closing = True
+        self._reference_address = None
         self.invalidate_address()
         async with self._lock:
             if self._closed:
-                return
-            if self._context is None and self._open_attempted:
-                self._context = await self._backend.open(
-                    self._phone, self._connection_id, self._idempotency_key
-                )
-            if self._context is not None:
-                await self._backend.close(self._context.context_id, self._connection_id)
-            self._context = None
-            self._address_verified = False
-            self._phone = ""
-            self._connection_id = ""
-            self._creation_pending = None
-            self._closed = True
+                return self._close_receipt
+            return await self._close_locked()
+
+    async def _close_locked(self) -> str | None:
+        self._reference_address = None
+        if self._context is None and self._open_attempted:
+            self._context = await self._backend.open(
+                self._phone, self._connection_id, self._idempotency_key
+            )
+        receipt = None
+        if self._context is not None:
+            try:
+                receipt = await self._backend.close(self._context.context_id, self._connection_id)
+            except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
+                if self._creation_pending is not None:
+                    logger.warning(
+                        "Call close could not reconcile the order outcome: call=%s",
+                        self._call.diagnostic_id,
+                    )
+                raise
+        if self._confirmed_creation is not None and receipt != self._confirmed_creation:
+            raise ValueError("close receipt does not match confirmed order")
+        if self._creation_pending is not None:
+            logger.warning(
+                "Pending order creation reconciled at call close: call=%s outcome=%s",
+                self._call.diagnostic_id,
+                "created" if receipt is not None else "not_created",
+            )
+        self._close_receipt = receipt
+        self._context = None
+        self._address_verified = False
+        self._phone = ""
+        self._connection_id = ""
+        self._creation_pending = None
+        self._confirmed_creation = None
+        self._closed = True
+        return receipt
+
+
+def _meaningful_address_component(value: str) -> bool:
+    normalized = " ".join(
+        re.findall(
+            r"[a-z0-9]+",
+            "".join(
+                character
+                for character in unicodedata.normalize("NFKD", value)
+                if not unicodedata.combining(character)
+            ).casefold(),
+        )
+    )
+    return bool(normalized) and normalized not in {
+        "missing street number",
+        "missing street name",
+        "missing city",
+        "n a",
+        "none",
+        "not available",
+        "not provided",
+        "unknown",
+    }
 
 
 def _uuid4(value: object) -> None:

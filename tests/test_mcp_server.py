@@ -101,14 +101,17 @@ runpy.run_module("surecall_backend.mcp.stdio", run_name="__main__")
                     "get_caller_history", {"caller_phone": "+1 204 555 0100"}
                 )
                 self.assertEqual(history.structuredContent["outcome"], "found")
-                found = await session.call_tool("get_open_work_order", {"wo_id": "TEST-1"})
+                found = await session.call_tool("get_open_work_order", {"wo_id": "10000001"})
                 self.assertFalse(found.isError)
                 self.assertEqual(found.structuredContent["outcome"], "found")
-                self.assertEqual(found.structuredContent["order"]["wo_id"], "TEST-1")
+                self.assertEqual(found.structuredContent["order"]["wo_id"], "10000001")
+                self.assertEqual(
+                    found.structuredContent["order"]["notes"], "Technician visit requested."
+                )
                 hazard = await session.call_tool("report_hazard", {})
                 self.assertFalse(hazard.isError)
                 self.assertEqual(hazard.structuredContent["directive"], "request_human_handoff")
-                blocked = await session.call_tool("get_open_work_order", {"wo_id": "TEST-1"})
+                blocked = await session.call_tool("get_open_work_order", {"wo_id": "10000001"})
                 self.assertEqual(blocked.structuredContent["directive"], "request_human_handoff")
                 for name in ("create_work_order", "cancel_work_order", "admin_reset"):
                     with self.subTest(name=name):

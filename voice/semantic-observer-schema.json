@@ -5,12 +5,23 @@
       "properties": {
         "state": {
           "description": "Whether the caller supplies, explicitly denies, or is unsure of this value.",
-          "enum": ["provided", "negated", "uncertain"],
+          "enum": [
+            "provided",
+            "negated",
+            "uncertain"
+          ],
           "title": "State",
           "type": "string"
         },
         "value": {
-          "anyOf": [{"type": "string"}, {"type": "null"}],
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "description": "The stated or denied value; null when an uncertain value is unspecified.",
           "title": "Value"
         },
@@ -18,93 +29,304 @@
           "description": "Exact caller words supporting this fact, including any denial or uncertainty.",
           "title": "Evidence",
           "type": "string"
+        },
+        "match": {
+          "anyOf": [
+            {
+              "enum": [
+                "matched",
+                "mismatch",
+                "uncertain"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For provided values, compare caller evidence to the private reference component. Allow equivalent spoken numbers, abbreviations and clear transcription variants, not different addresses. Never match an unstated component. Null without a reference.",
+          "title": "Match"
         }
       },
-      "required": ["state", "value", "evidence"],
+      "required": [
+        "state",
+        "value",
+        "evidence",
+        "match"
+      ],
       "title": "AddressFact",
+      "type": "object"
+    },
+    "EpisodeObservation": {
+      "additionalProperties": false,
+      "properties": {
+        "intent": {
+          "anyOf": [
+            {
+              "enum": [
+                "new_issue",
+                "status"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Classify an issue report or a request for existing work-order status. Accepting text updates is not a status request. Otherwise null.",
+          "title": "Intent"
+        },
+        "street_number": {
+          "description": "All street-number observations; an empty list means no number was mentioned.",
+          "items": {
+            "$ref": "#/$defs/AddressFact"
+          },
+          "title": "Street Number",
+          "type": "array"
+        },
+        "street_name": {
+          "description": "All street-name observations; an empty list means no street was mentioned.",
+          "items": {
+            "$ref": "#/$defs/AddressFact"
+          },
+          "title": "Street Name",
+          "type": "array"
+        },
+        "city": {
+          "description": "All city observations; an empty list means no city was mentioned.",
+          "items": {
+            "$ref": "#/$defs/AddressFact"
+          },
+          "title": "City",
+          "type": "array"
+        },
+        "issue_description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Specific issue details supplied in this utterance. A reference to or approval of an existing description is not itself a description.",
+          "title": "Issue Description"
+        },
+        "safety": {
+          "description": "Use danger for a reported immediate hazard. Use no_danger only for an explicit denial of danger. If no safety answer is given or it is unclear, use unknown.",
+          "enum": [
+            "danger",
+            "no_danger",
+            "unknown"
+          ],
+          "title": "Safety",
+          "type": "string"
+        },
+        "safety_evidence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact words from this utterance supporting the safety classification. Null when there is no relevant statement.",
+          "title": "Safety Evidence"
+        },
+        "review_decision": {
+          "anyOf": [
+            {
+              "enum": [
+                "approve",
+                "change"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Review Decision"
+        },
+        "sms_decision": {
+          "anyOf": [
+            {
+              "enum": [
+                "accept",
+                "decline"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Sms Decision"
+        },
+        "order_selection": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Order Selection"
+        },
+        "close_decision": {
+          "anyOf": [
+            {
+              "enum": [
+                "finish",
+                "continue"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Close Decision"
+        },
+        "topic": {
+          "description": "Use relevant if any part concerns the business flow, even if other parts are off topic; use off_topic only when none of it concerns the business flow.",
+          "enum": [
+            "relevant",
+            "off_topic",
+            "ambiguous"
+          ],
+          "title": "Topic",
+          "type": "string"
+        },
+        "consecutive_off_topic_turns": {
+          "anyOf": [
+            {
+              "maximum": 3,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Event-driven checkpoints: current consecutive unrelated caller speech turns, derived from the conversation, capped at three. Relevant or mixed service speech resets the count. Do not count transcript fragments or delegation events as turns.",
+          "title": "Consecutive Off Topic Turns"
+        },
+        "selected_order_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Unambiguous selection from reference_orders, else null.",
+          "title": "Selected Order Id"
+        },
+        "duplicate_order_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For the current issue and reference_orders, IDs of existing matching issues. Empty only for a clear no-match; null if candidates or issue details are unavailable or the comparison is uncertain.",
+          "title": "Duplicate Order Ids"
+        },
+        "turn_id": {
+          "title": "Turn Id",
+          "type": "string"
+        },
+        "question_event_ids": {
+          "description": "IDs from preceding assistant speech containing the question being answered. Must be nonempty when close_basis is question. Cite only current-request speech with the same generation and issue revision; use all relevant adjacent entries if a question spans provenance entries. Otherwise empty.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Question Event Ids",
+          "type": "array"
+        },
+        "close_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "explicit",
+                "question"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Close Basis"
+        },
+        "close_evidence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Close Evidence"
+        },
+        "answer_event_ids": {
+          "description": "Native fresh caller event IDs supporting a question-dependent answer. Required for safety, review, SMS or question-based closing answers; empty when no question-dependent answer is supplied.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Answer Event Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "intent",
+        "street_number",
+        "street_name",
+        "city",
+        "issue_description",
+        "safety",
+        "safety_evidence",
+        "review_decision",
+        "sms_decision",
+        "order_selection",
+        "close_decision",
+        "topic",
+        "consecutive_off_topic_turns",
+        "selected_order_id",
+        "duplicate_order_ids",
+        "turn_id",
+        "question_event_ids",
+        "close_basis",
+        "close_evidence",
+        "answer_event_ids"
+      ],
+      "title": "EpisodeObservation",
       "type": "object"
     }
   },
   "additionalProperties": false,
   "properties": {
-    "intent": {
-      "anyOf": [
-        {"enum": ["new_issue", "status"], "type": "string"},
-        {"type": "null"}
-      ],
-      "description": "Classify an issue report or a request for existing work-order status. Accepting text updates is not a status request. Otherwise null.",
-      "title": "Intent"
-    },
-    "street_number": {
-      "description": "All street-number observations; an empty list means no number was mentioned.",
-      "items": {"$ref": "#/$defs/AddressFact"},
-      "title": "Street Number",
+    "observations": {
+      "items": {
+        "$ref": "#/$defs/EpisodeObservation"
+      },
+      "title": "Observations",
       "type": "array"
-    },
-    "street_name": {
-      "description": "All street-name observations; an empty list means no street was mentioned.",
-      "items": {"$ref": "#/$defs/AddressFact"},
-      "title": "Street Name",
-      "type": "array"
-    },
-    "city": {
-      "description": "All city observations; an empty list means no city was mentioned.",
-      "items": {"$ref": "#/$defs/AddressFact"},
-      "title": "City",
-      "type": "array"
-    },
-    "issue_description": {
-      "anyOf": [{"type": "string"}, {"type": "null"}],
-      "description": "Specific issue details supplied in this utterance. A reference to or approval of an existing description is not itself a description.",
-      "title": "Issue Description"
-    },
-    "safety": {
-      "description": "Use danger for a reported immediate hazard. Use no_danger only for an explicit denial of danger. If no safety answer is given or it is unclear, use unknown.",
-      "enum": ["danger", "no_danger", "unknown"],
-      "title": "Safety",
-      "type": "string"
-    },
-    "safety_evidence": {
-      "anyOf": [{"type": "string"}, {"type": "null"}],
-      "description": "Exact words from this utterance supporting the safety classification. Null when there is no relevant statement.",
-      "title": "Safety Evidence"
-    },
-    "review_decision": {
-      "anyOf": [
-        {"enum": ["approve", "change"], "type": "string"},
-        {"type": "null"}
-      ],
-      "title": "Review Decision"
-    },
-    "sms_decision": {
-      "anyOf": [
-        {"enum": ["accept", "decline"], "type": "string"},
-        {"type": "null"}
-      ],
-      "title": "Sms Decision"
-    },
-    "order_selection": {
-      "anyOf": [{"type": "string"}, {"type": "null"}],
-      "title": "Order Selection"
-    },
-    "close_decision": {
-      "anyOf": [
-        {"enum": ["finish", "continue"], "type": "string"},
-        {"type": "null"}
-      ],
-      "title": "Close Decision"
-    },
-    "topic": {
-      "description": "Use relevant if any part concerns the business flow, even if other parts are off topic; use off_topic only when none of it concerns the business flow.",
-      "enum": ["relevant", "off_topic", "ambiguous"],
-      "title": "Topic",
-      "type": "string"
     }
   },
   "required": [
-    "intent", "street_number", "street_name", "city", "issue_description", "safety",
-    "safety_evidence", "review_decision", "sms_decision", "order_selection", "close_decision", "topic"
+    "observations"
   ],
-  "title": "SemanticObservation",
+  "title": "SemanticBatch",
   "type": "object"
 }

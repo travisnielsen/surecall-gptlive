@@ -5,7 +5,11 @@ from pathlib import Path
 from surecall_gateway.call_context import OpenOrder
 from surecall_gateway.order_matcher import OrderMatch, OrderMatcher, OrderMatchInput
 from surecall_gateway.semantic import SemanticInferenceError
-from tests.test_gateway_semantic import interpreter, text_result
+from tests.test_gateway_semantic import interpreter, result
+
+
+def matcher_result(fields):
+    return result([{"type": "output_text", "text": json.dumps(fields), "annotations": []}])
 
 
 class OrderMatcherTests(unittest.IsolatedAsyncioTestCase):
@@ -18,8 +22,7 @@ class OrderMatcherTests(unittest.IsolatedAsyncioTestCase):
 
         def handler(request):
             requests.append(json.loads(request.content))
-            return text_result({"outcome": "match", "matched_order_ids": ["OP-1"]})
-
+            return matcher_result({"outcome": "match", "matched_order_ids": ["OP-1"]})
         async with interpreter(handler) as semantic:
             matcher = OrderMatcher(semantic._client, agent_name="matcher", agent_version="2")
             source = OrderMatchInput(
@@ -48,7 +51,7 @@ class OrderMatcherTests(unittest.IsolatedAsyncioTestCase):
             {"outcome": "ambiguous", "matched_order_ids": ["OP-1"]},
             {"outcome": "missing", "matched_order_ids": []},
         ):
-            async with interpreter(lambda request, value=value: text_result(value)) as semantic:
+            async with interpreter(lambda request, value=value: matcher_result(value)) as semantic:
                 matcher = OrderMatcher(semantic._client, agent_name="matcher", agent_version="2")
                 with self.assertRaises(SemanticInferenceError):
                     await matcher.match(source)

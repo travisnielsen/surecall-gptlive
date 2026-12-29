@@ -3,6 +3,8 @@ import io
 import json
 import logging
 import os
+import subprocess
+import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -26,29 +28,82 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from surecall_backend.api.app import app_from_environment, create_app
+from surecall_backend.api.local import load_local_environment
 from surecall_backend.api.local import main as start_local_mcp
 from surecall_backend.backend.address import Address
-from surecall_backend.backend.table_store import Conflict, NotFound, TableStore, Unavailable
+from surecall_backend.backend.table_store import (
+    Conflict,
+    NotFound,
+    TableStore,
+    Unavailable,
+    _new_order_id,
+)
 from surecall_backend.diagnostics import configure_logging
 
 
 class LocalMcpCommandTests(unittest.TestCase):
+    def test_local_environment_overrides_and_clears_inherited_app_settings(self):
+        with TemporaryDirectory() as directory:
+            env_file = Path(directory) / ".env"
+            env_file.write_text("AUTH_MODE=disabled\nLOG_LEVEL=DEBUG\n", encoding="utf-8")
+            inherited = {
+                "AUTH_MODE": "entra",
+                "LOG_LEVEL": "INFO",
+                "ENTRA_TENANT_ID": "stale",
+                "GATEWAY_ENABLE_WORKFLOW": "true",
+                "PATH": "/usr/bin",
+                "CONTAINER_APP_NAME": "keep-guard",
+            }
+            with patch.dict(os.environ, inherited, clear=True):
+                load_local_environment(env_file)
+                self.assertEqual(os.environ["AUTH_MODE"], "disabled")
+                self.assertEqual(os.environ["LOG_LEVEL"], "DEBUG")
+                self.assertNotIn("ENTRA_TENANT_ID", os.environ)
+                self.assertNotIn("GATEWAY_ENABLE_WORKFLOW", os.environ)
+                self.assertEqual(os.environ["PATH"], "/usr/bin")
+                self.assertEqual(os.environ["CONTAINER_APP_NAME"], "keep-guard")
+
+    def test_local_service_launcher_uses_its_environment_file(self):
+        with TemporaryDirectory() as directory:
+            env_file = Path(directory) / ".env"
+            env_file.write_text("AUTH_MODE=disabled\n", encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/with_local_env.py",
+                    str(env_file),
+                    sys.executable,
+                    "-c",
+                    "import os; print(os.environ['AUTH_MODE']); "
+                    "print(os.environ.get('GATEWAY_ENABLE_WORKFLOW', 'unset'))",
+                ],
+                env={**os.environ, "AUTH_MODE": "entra", "GATEWAY_ENABLE_WORKFLOW": "true"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        self.assertEqual(result.stdout.splitlines(), ["disabled", "unset"])
+
     def test_requires_environment_file(self):
         with TemporaryDirectory() as directory:
             missing = Path(directory) / ".env"
-            with patch("surecall_backend.api.local.Path", return_value=missing):
-                with self.assertRaisesRegex(FileNotFoundError, "Create .env"):
+            with patch("surecall_backend.api.local.Path", return_value=missing) as path:
+                with self.assertRaisesRegex(FileNotFoundError, "src/surecall_backend/.env"):
                     start_local_mcp()
+                path.assert_called_once_with("src/surecall_backend/.env")
 
     def test_starts_on_loopback_without_trusting_proxy_headers(self):
         with TemporaryDirectory() as directory:
             env_file = Path(directory) / ".env"
             env_file.touch()
             with (
-                patch("surecall_backend.api.local.Path", return_value=env_file),
+                patch("surecall_backend.api.local.Path", return_value=env_file) as path,
+                patch("surecall_backend.api.local.load_local_environment") as load,
                 patch("surecall_backend.api.local.uvicorn.run") as run,
             ):
                 start_local_mcp()
+                path.assert_called_once_with("src/surecall_backend/.env")
+                load.assert_called_once_with(env_file)
 
         run.assert_called_once_with(
             "surecall_backend.api.app:app_from_environment",
@@ -249,13 +304,13 @@ class HostedStoreTests(unittest.TestCase):
     def test_caller_rekey_updates_orders_and_invalidates_active_issue(self):
         issue, safety = self.ready()
         voice = self.store.create_order(issue, safety)
-        self.store.create_operator_order("12045550100", "OP-123", "Door", "OPEN")
+        self.store.create_operator_order("12045550100", "10000123", "Door", "OPEN")
         self.store.update_caller(
             "12045550100", "12045550101", "TEST-2", "Updated", streetName="Example"
         )
         self.assertEqual(self.store.caller_history("12045550100"), [])
         self.assertEqual(self.store.caller_history("12045550101")[0]["streetName"], "Example")
-        for order_id in (voice["order"]["woId"], "OP-123"):
+        for order_id in (voice["order"]["woId"], "10000123"):
             order = self.store.get_operator_order(order_id)
             self.assertEqual((order["callerPhone"], order["unit"]), ("12045550101", "TEST-2"))
         with self.assertRaises(Conflict):
@@ -268,7 +323,7 @@ class HostedStoreTests(unittest.TestCase):
 
     def test_cascade_resumes_after_partial_batch_and_preserves_tombstones(self):
         for i in range(105):
-            self.store.create_operator_order("12045550100", f"OP-{i}", "Demo", "OPEN")
+            self.store.create_operator_order("12045550100", str(20000000 + i), "Demo", "OPEN")
         original = self.table.submit_transaction
         calls = 0
 
@@ -283,7 +338,7 @@ class HostedStoreTests(unittest.TestCase):
             with self.assertRaises(Unavailable):
                 self.store.delete_caller("12045550100")
         with self.assertRaises(Conflict):
-            self.store.create_operator_order("12045550100", "OP-new", "Demo", "OPEN")
+            self.store.create_operator_order("12045550100", "30000000", "Demo", "OPEN")
         with self.assertRaises(Conflict):
             self.store.list_callers()
         self.store.delete_caller("12045550100")
@@ -293,11 +348,11 @@ class HostedStoreTests(unittest.TestCase):
             self.store.create_caller("12045550100", "TEST-1", "Retired phone")
         self.store.create_caller("12045550101", "TEST-1", "New demo caller")
         with self.assertRaises(Conflict):
-            self.store.create_operator_order("12045550101", "OP-0", "Demo", "OPEN")
+            self.store.create_operator_order("12045550101", "20000000", "Demo", "OPEN")
 
     def test_rekey_resumes_after_partial_batch(self):
         for i in range(105):
-            self.store.create_operator_order("12045550100", f"OP-{i}", "Demo", "OPEN")
+            self.store.create_operator_order("12045550100", str(20000000 + i), "Demo", "OPEN")
         original = self.table.submit_transaction
         calls = 0
 
@@ -367,23 +422,36 @@ class HostedStoreTests(unittest.TestCase):
                     future.result(5)
 
     def test_operator_order_lifecycle_preserves_voice_idempotency(self):
+        with self.assertRaisesRegex(ValueError, "8 digits"):
+            self.store.create_operator_order("12045550100", "OP-123", "Door fault", "OPEN")
         order = self.store.create_operator_order(
-            "12045550100", "OP-123", "Door fault", "RECEPCIONADO"
+            "12045550100", "10000123", "Door fault", "RECEPCIONADO", " Parts ordered. "
         )
+        self.assertEqual(order["notes"], "Parts ordered.")
+        self.assertEqual(order["createdAt"], order["updatedAt"])
         self.assertEqual(
-            self.store.create_operator_order("12045550100", "OP-123", "Door fault", "RECEPCIONADO"),
+            self.store.create_operator_order(
+                "12045550100", "10000123", "Door fault", "RECEPCIONADO", "Parts ordered."
+            ),
             order,
         )
         with self.assertRaises(Conflict):
-            self.store.create_operator_order("12045550100", "OP-123", "Other", "RECEPCIONADO")
-        self.store.update_operator_order("OP-123", "Door repaired", "CERRADO")
-        self.assertIsNone(self.store.get_order("OP-123"))
-        self.assertEqual(self.store.get_operator_order("OP-123")["status"], "CERRADO")
-        self.store.delete_operator_order("OP-123")
-        self.assertIsNone(self.store.get_operator_order("OP-123"))
+            self.store.create_operator_order("12045550100", "10000123", "Other", "RECEPCIONADO")
+        with patch("surecall_backend.backend.table_store._now", return_value="2030-01-01T00:00:00"):
+            updated = self.store.update_operator_order("10000123", "Door repaired", "CERRADO")
+        self.assertEqual(
+            (updated["createdAt"], updated["updatedAt"], updated["notes"]),
+            (order["createdAt"], "2030-01-01T00:00:00", "Parts ordered."),
+        )
+        self.assertIsNone(self.store.get_order("10000123"))
+        self.assertEqual(self.store.get_operator_order("10000123")["status"], "CERRADO")
+        self.store.delete_operator_order("10000123")
+        self.assertIsNone(self.store.get_operator_order("10000123"))
         self.assertEqual(self.store.list_orders(), [])
         with self.assertRaises(Conflict):
-            self.store.create_operator_order("12045550100", "OP-123", "Door fault", "RECEPCIONADO")
+            self.store.create_operator_order(
+                "12045550100", "10000123", "Door fault", "RECEPCIONADO"
+            )
 
     def test_deleted_voice_order_is_not_recreated_by_retry(self):
         issue, safety = self.ready()
@@ -654,7 +722,7 @@ class CallContextStoreTests(unittest.TestCase):
         snapshot = self.store.snapshot_bound_duplicates(
             context_id, connection, uncertain["revision"], 1
         )
-        self.store.create_operator_order("12045550100", "OP-NEW", "Other issue", "OPEN")
+        self.store.create_operator_order("12045550100", "30000000", "Other issue", "OPEN")
         with self.assertRaises(Conflict):
             self.store.record_bound_duplicate_result(
                 context_id, connection, snapshot["revision"], 1, snapshot["snapshot"], "clear"
@@ -662,7 +730,7 @@ class CallContextStoreTests(unittest.TestCase):
 
     def test_concurrent_new_order_invalidates_prior_duplicate_clearance(self):
         context_id, revision = self.prepare_bound_order()
-        self.store.create_operator_order("12045550100", "OP-NEW", "Other issue", "OPEN")
+        self.store.create_operator_order("12045550100", "30000000", "Other issue", "OPEN")
         with self.assertRaises(Conflict):
             self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
 
@@ -703,7 +771,9 @@ class CallContextStoreTests(unittest.TestCase):
         with patch.object(self.store, "_transaction", side_effect=hazard_before_commit):
             with self.assertRaises(Conflict):
                 self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
-        self.assertNotIn(("surecall", f"order_DEMO-{context_id}-1"), self.table.rows)
+        self.assertNotIn(
+            ("surecall", f"order_{_new_order_id(f'{context_id}-1')}"), self.table.rows
+        )
 
     def test_reasked_safety_question_invalidates_review_and_text_preference(self):
         context_id, revision = self.prepare_bound_order()
@@ -752,7 +822,7 @@ class CallContextStoreTests(unittest.TestCase):
         created = [
             key
             for partition, key in self.table.rows
-            if partition == "surecall" and key.startswith(f"order_DEMO-{context_id}-")
+            if partition == "surecall" and key.startswith("order_")
         ]
         self.assertEqual(len(created), 1)
 
@@ -908,7 +978,7 @@ class CallContextStoreTests(unittest.TestCase):
             self.store.close_call_context(context_id, self.SECOND_CONNECTION)
 
         closed = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
-        self.assertEqual(closed, {"outcome": "closed", "revision": 2})
+        self.assertEqual(closed, {"outcome": "closed", "revision": 2, "createdOrderId": None})
         closed_entity = self.table.get_entity("surecall", key)
         self.assertNotIn("caller_phone", closed_entity)
         self.assertNotIn("unit", closed_entity)
@@ -928,7 +998,7 @@ class CallContextStoreTests(unittest.TestCase):
 
         with patch.object(self.store, "_replace", side_effect=close_competing_request):
             result = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
-        self.assertEqual(result, {"outcome": "closed", "revision": 2})
+        self.assertEqual(result, {"outcome": "closed", "revision": 2, "createdOrderId": None})
         self.assertEqual(self.store.close_call_context(context_id, self.FIRST_CONNECTION), result)
 
     def test_close_retries_when_concurrent_address_verification_wins(self):
@@ -948,9 +1018,58 @@ class CallContextStoreTests(unittest.TestCase):
 
         with patch.object(self.store, "_replace", side_effect=verify_before_close):
             result = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
-        self.assertEqual(result, {"outcome": "closed", "revision": 3})
+        self.assertEqual(result, {"outcome": "closed", "revision": 3, "createdOrderId": None})
         entity = self.table.get_entity("surecall", self.store._call_context_key(context_id))
         self.assertNotIn("caller_phone", entity)
+
+    def test_close_reconciles_committed_order_and_retains_minimal_receipt(self):
+        context_id, revision = self.prepare_bound_order()
+        created = self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+        closed = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
+        self.assertEqual(closed["createdOrderId"], created["woId"])
+        self.assertEqual(self.store.close_call_context(context_id, self.FIRST_CONNECTION), closed)
+        entity = self.table.get_entity("surecall", self.store._call_context_key(context_id))
+        self.assertNotIn("caller_phone", entity)
+        self.assertNotIn("unit", entity)
+        self.assertNotIn("issue_description", entity)
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+
+    def test_close_wins_before_dispatched_order_commit(self):
+        context_id, revision = self.prepare_bound_order()
+        closed = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
+        self.assertIsNone(closed["createdOrderId"])
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+        self.assertEqual(self.store.list_orders(), [])
+
+    def test_close_retries_when_order_commit_wins_the_etag_race(self):
+        context_id, revision = self.prepare_bound_order()
+        original_replace = self.store._replace
+        created = None
+
+        def create_before_close(stale_entity):
+            nonlocal created
+            if created is None:
+                created = TableStore(self.table).create_bound_order(
+                    context_id, self.FIRST_CONNECTION, revision, 1
+                )
+            original_replace(stale_entity)
+
+        with patch.object(self.store, "_replace", side_effect=create_before_close):
+            closed = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
+        self.assertIsNotNone(created)
+        self.assertEqual(closed["createdOrderId"], created["woId"])
+        self.assertEqual(self.store.close_call_context(context_id, self.FIRST_CONNECTION), closed)
+
+    def test_close_retains_committed_receipt_after_hazard(self):
+        context_id, revision = self.prepare_bound_order()
+        created = self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
+        self.store.latch_call_hazard(context_id, self.FIRST_CONNECTION)
+        closed = self.store.close_call_context(context_id, self.FIRST_CONNECTION)
+        self.assertEqual(closed["createdOrderId"], created["woId"])
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, self.FIRST_CONNECTION, revision, 1)
 
     def test_caller_rekey_invalidates_bound_context(self):
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
@@ -1051,9 +1170,14 @@ class CallContextStoreTests(unittest.TestCase):
             self.assertEqual(result["outcome"], "verified")
 
     def test_status_is_call_bound_address_gated_and_does_not_require_safety_answer(self):
-        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
-        self.store.create_operator_order("12045550100", "OP-2", "Old issue", "CERRADO")
-        self.store.create_operator_order("12045550101", "OP-3", "Other customer", "OPEN")
+        with patch(
+            "surecall_backend.backend.table_store._now",
+            return_value="2026-01-01T00:00:00+00:00",
+        ):
+            self.store.create_operator_order("12045550100", "10000009", "Door", "OPEN")
+        self.store.create_operator_order("12045550100", "10000001", "Elevator light", "OPEN")
+        self.store.create_operator_order("12045550100", "10000002", "Old issue", "CERRADO")
+        self.store.create_operator_order("12045550101", "10000003", "Other customer", "OPEN")
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
         context_id = opened["call_context_id"]
         with self.assertRaises(Conflict):
@@ -1061,9 +1185,12 @@ class CallContextStoreTests(unittest.TestCase):
         self.store.verify_call_address(
             context_id, self.FIRST_CONNECTION, 1, Address("100", "", "Chicago")
         )
+        orders = self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 2)
+        # Open orders only, newest first.
+        self.assertEqual([order["woId"] for order in orders], ["10000001", "10000009"])
         self.assertEqual(
-            self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 2),
-            [{"woId": "OP-1", "description": "Elevator light", "status": "OPEN"}],
+            set(orders[0]),
+            {"woId", "description", "status", "createdAt", "updatedAt", "notes"},
         )
         with self.assertRaises(Conflict):
             self.store.verified_open_orders(context_id, self.SECOND_CONNECTION, 2)
@@ -1078,7 +1205,7 @@ class CallContextStoreTests(unittest.TestCase):
             )
 
     def test_hazard_racing_status_read_prevents_status_result(self):
-        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
+        self.store.create_operator_order("12045550100", "10000001", "Elevator light", "OPEN")
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
         context_id = opened["call_context_id"]
         self.store.verify_call_address(
@@ -1096,7 +1223,7 @@ class CallContextStoreTests(unittest.TestCase):
                 self.store.verified_open_orders(context_id, self.FIRST_CONNECTION, 2)
 
     def test_order_change_racing_status_read_prevents_stale_result(self):
-        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
+        self.store.create_operator_order("12045550100", "10000001", "Elevator light", "OPEN")
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
         context_id = opened["call_context_id"]
         self.store.verify_call_address(
@@ -1105,7 +1232,7 @@ class CallContextStoreTests(unittest.TestCase):
         original_transaction = self.store._transaction
 
         def change_before_commit(operations):
-            TableStore(self.table).update_operator_order("OP-1", "Elevator light", "CERRADO")
+            TableStore(self.table).update_operator_order("10000001", "Elevator light", "CERRADO")
             original_transaction(operations)
 
         with patch.object(self.store, "_transaction", side_effect=change_before_commit):
@@ -1141,6 +1268,129 @@ class CallContextHttpTests(unittest.TestCase):
             streetName="Wacker Drive",
             municipality="Chicago",
         )
+
+    def test_reference_address_is_private_bound_and_does_not_change_revision(self):
+        headers = {"authorization": "Bearer gateway-token"}
+        opened = self.store.open_call_context(
+            "+12045550100", str(uuid4()), self.PROVIDER_CONNECTION
+        )
+        body = {
+            "callContextId": opened["call_context_id"],
+            "providerConnectionId": self.PROVIDER_CONNECTION,
+            "revision": 1,
+        }
+        key = self.store._call_context_key(opened["call_context_id"])
+        before = dict(self.table.get_entity("surecall", key))
+        path = "/api/call-context/reference-address"
+        with TestClient(create_app(self.store, authorizer=FakeAuthorizer())) as client:
+            self.assertEqual(client.post(path, json=body).status_code, 401)
+            for token in ("operator-token", "mcp-token"):
+                self.assertEqual(
+                    client.post(
+                        path, json=body, headers={"authorization": f"Bearer {token}"}
+                    ).status_code,
+                    403,
+                )
+            for fields in (
+                {"providerConnectionId": "other-call"},
+                {"revision": 2},
+            ):
+                self.assertEqual(
+                    client.post(path, headers=headers, json={**body, **fields}).status_code, 409
+                )
+            for fields in ({"callerPhone": "+12045550101"}, {"revision": True}):
+                self.assertEqual(
+                    client.post(path, headers=headers, json={**body, **fields}).status_code, 422
+                )
+            for _ in range(2):
+                result = client.post(path, headers=headers, json=body)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(
+                    result.json(),
+                    {"streetNumber": "100", "streetName": "Wacker Drive", "city": "Chicago"},
+                )
+            self.assertEqual(dict(self.table.get_entity("surecall", key)), before)
+            self.assertEqual(
+                self.store.lookup_caller_greeting("+12045550100"),
+                {"outcome": "matched", "greeting_name": "Demo Caller"},
+            )
+            self.store.create_caller(
+                "12045550101", "TEST-2", "Other Caller",
+                streetNumber="200", streetName="Other Street", municipality="Other City",
+            )
+            self.store.update_caller(
+                "12045550100", "12045550100", "TEST-1", "Demo Caller",
+                streetNumber="100", streetName="Wacker Drive", municipality="Chicago",
+            )
+            result = client.post(path, headers=headers, json=body)
+            self.assertEqual(result.status_code, 409)
+            self.assertEqual(result.json(), {"detail": "Operation conflicts with current state"})
+            self.store.close_call_context(opened["call_context_id"], self.PROVIDER_CONNECTION)
+            self.assertEqual(client.post(path, headers=headers, json=body).status_code, 409)
+
+    def test_reference_address_rejects_malformed_or_insufficient_private_data(self):
+        opened = self.store.open_call_context(
+            "+12045550100", str(uuid4()), self.PROVIDER_CONNECTION
+        )
+        body = {
+            "callContextId": opened["call_context_id"],
+            "providerConnectionId": self.PROVIDER_CONNECTION,
+            "revision": 1,
+        }
+        original = dict(self.table.get_entity("surecall", "caller_12045550100"))
+        with TestClient(create_app(self.store, authorizer=FakeAuthorizer())) as client:
+            for fields in (
+                {"streetNumber": 100},
+                {"streetName": None},
+                {"municipality": True},
+                {"streetNumber": "1" * 21},
+                {"streetName": "a" * 81},
+                {"municipality": "a" * 81},
+                {"streetName": "Private\nStreet"},
+                {"municipality": "City\x7f"},
+                {"streetName": "unknown", "municipality": "N/A"},
+                {"streetNumber": "", "streetName": "   ", "municipality": "..."},
+                {"unit": "TEST-OTHER"},
+            ):
+                with self.subTest(fields=fields):
+                    row = self.table.get_entity("surecall", "caller_12045550100")
+                    self.table.update_entity({**original, **fields}, etag=row.metadata["etag"])
+                    result = client.post(
+                        "/api/call-context/reference-address",
+                        headers={"authorization": "Bearer gateway-token"}, json=body,
+                    )
+                    self.assertEqual(result.status_code, 409)
+                    self.assertEqual(
+                        result.json(), {"detail": "Operation conflicts with current state"}
+                    )
+
+    def test_reference_address_conditional_read_rejects_racing_changes(self):
+        opened = self.store.open_call_context(
+            "+12045550100", str(uuid4()), self.PROVIDER_CONNECTION
+        )
+        context_id = opened["call_context_id"]
+        original_transaction = self.store._transaction
+
+        def latch_before_read(operations):
+            TableStore(self.table).latch_call_hazard(context_id, self.PROVIDER_CONNECTION)
+            original_transaction(operations)
+
+        with (
+            TestClient(create_app(self.store, authorizer=FakeAuthorizer())) as client,
+            patch.object(self.store, "_transaction", side_effect=latch_before_read),
+        ):
+            result = client.post(
+                "/api/call-context/reference-address",
+                headers={"authorization": "Bearer gateway-token"},
+                json={
+                    "callContextId": context_id,
+                    "providerConnectionId": self.PROVIDER_CONNECTION,
+                    "revision": 1,
+                },
+            )
+            self.assertEqual(result.status_code, 409)
+        with self.assertRaises(Conflict):
+            self.store.reference_call_address(context_id, self.PROVIDER_CONNECTION, 2)
 
     def test_gateway_intake_endpoints_enforce_ordered_gates_and_binding(self):
         app = create_app(self.store, authorizer=FakeAuthorizer())
@@ -1269,7 +1519,7 @@ class CallContextHttpTests(unittest.TestCase):
             self.assertEqual(response.status_code, 409)
 
     def test_status_endpoint_requires_gateway_binding_and_verified_address(self):
-        self.store.create_operator_order("12045550100", "OP-1", "Elevator light", "OPEN")
+        self.store.create_operator_order("12045550100", "10000001", "Elevator light", "OPEN")
         app = create_app(self.store, authorizer=FakeAuthorizer())
         gateway_headers = {"authorization": "Bearer gateway-token"}
         with TestClient(app) as client:
@@ -1312,9 +1562,7 @@ class CallContextHttpTests(unittest.TestCase):
                 "/api/call-context/open-orders", headers=gateway_headers, json=body
             )
             self.assertEqual(status.status_code, 200)
-            self.assertEqual(
-                status.json(), [{"woId": "OP-1", "description": "Elevator light", "status": "OPEN"}]
-            )
+            self.assertEqual([order["woId"] for order in status.json()], ["10000001"])
             revoked = client.post(
                 "/api/call-context/revoke-address", headers=gateway_headers, json=body
             )
@@ -1569,18 +1817,32 @@ class CallContextHttpTests(unittest.TestCase):
             self.assertEqual(closed.status_code, 200)
             self.assertEqual(closed.json()["revision"], 2)
 
-    def test_context_lifecycle_is_not_available_without_gateway_auth(self):
+    def test_unauthenticated_call_context_is_restricted_to_loopback(self):
         app = create_app(self.store, authorizer=None)
-        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        payload = {
+            "callerPhone": "+12045550100",
+            "idempotencyKey": str(uuid4()),
+            "providerConnectionId": self.PROVIDER_CONNECTION,
+        }
+        with TestClient(
+            app, base_url="http://127.0.0.1:8002", client=("127.0.0.1", 50000)
+        ) as client:
             response = client.post(
-                "/api/call-context/open",
-                json={
-                    "callerPhone": "+12045550100",
-                    "idempotencyKey": str(uuid4()),
-                    "providerConnectionId": self.PROVIDER_CONNECTION,
-                },
+                "/api/call-context/open", json=payload
             )
-        self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.status_code, 200)
+            for headers in (
+                {"x-forwarded-for": "127.0.0.1"},
+                {"origin": "http://example.com"},
+                {"host": "example.com"},
+            ):
+                response = client.post("/api/call-context/open", json=payload, headers=headers)
+                self.assertEqual(response.status_code, 403)
+        app = create_app(self.store, authorizer=None)
+        with TestClient(
+            app, base_url="http://127.0.0.1:8002", client=("192.0.2.1", 50000)
+        ) as client:
+            self.assertEqual(client.post("/api/call-context/open", json=payload).status_code, 403)
 
 
 class HostedHttpTests(unittest.TestCase):
@@ -1635,7 +1897,7 @@ class HostedHttpTests(unittest.TestCase):
     def test_operator_caller_update_and_cascade(self):
         store = TableStore(FakeTable())
         store.create_caller("12045550100", "TEST-1", "Demo")
-        store.create_operator_order("12045550100", "OP-123", "Demo", "OPEN")
+        store.create_operator_order("12045550100", "10000123", "Demo", "OPEN")
         app = create_app(store, authorizer=FakeAuthorizer())
         operator = {"authorization": "Bearer operator-token"}
         mcp = {"authorization": "Bearer mcp-token"}
@@ -1653,7 +1915,7 @@ class HostedHttpTests(unittest.TestCase):
                 client.delete("/api/callers/12045550101", headers=operator).status_code, 204
             )
             self.assertEqual(
-                client.get("/api/work-orders/OP-123", headers=operator).status_code, 404
+                client.get("/api/work-orders/10000123", headers=operator).status_code, 404
             )
 
     def test_operator_can_manage_orders_without_voice_session(self):
@@ -1664,7 +1926,8 @@ class HostedHttpTests(unittest.TestCase):
         mcp = {"authorization": "Bearer mcp-token"}
         path = "/api/callers/12045550100/work-orders"
         payload = {
-            "woId": "OP-123",
+            "woId": "10000123",
+            "notes": "Technician assigned.",
             "description": "Demo issue",
             "status": "RECEPCIONADO",
         }
@@ -1672,19 +1935,20 @@ class HostedHttpTests(unittest.TestCase):
             self.assertEqual(client.post(path, headers=mcp, json=payload).status_code, 403)
             self.assertEqual(client.post(path, headers=operator, json=payload).status_code, 201)
             updated = client.put(
-                "/api/work-orders/OP-123",
+                "/api/work-orders/10000123",
                 headers=operator,
                 json={"description": "Resolved", "status": "CERRADO"},
             )
             self.assertEqual(updated.status_code, 200)
+            self.assertEqual(updated.json()["notes"], "Technician assigned.")
             self.assertEqual(
                 client.get("/api/work-orders", headers=operator).json()[0]["status"], "CERRADO"
             )
             self.assertEqual(
-                client.delete("/api/work-orders/OP-123", headers=operator).status_code, 204
+                client.delete("/api/work-orders/10000123", headers=operator).status_code, 204
             )
             self.assertEqual(
-                client.get("/api/work-orders/OP-123", headers=operator).status_code, 404
+                client.get("/api/work-orders/10000123", headers=operator).status_code, 404
             )
 
     def test_azurite_mode_uses_loopback_and_does_not_require_cloud_telemetry(self):
@@ -1891,7 +2155,7 @@ class HostedHttpTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 return response.json()["result"]["structuredContent"]
 
-            order = store.create_operator_order("12045550100", "OP-123", "Door fault", "OPEN")
+            order = store.create_operator_order("12045550100", "10000123", "Door fault", "OPEN")
             before = copy.deepcopy(table.rows)
             for name, arguments in (
                 ("get_caller_history", {"caller_phone": "12045550100"}),

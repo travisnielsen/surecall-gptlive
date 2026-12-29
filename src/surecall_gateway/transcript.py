@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +20,59 @@ class TranscriptCandidate:
 
 class TranscriptError(ValueError):
     """A transcript cannot be assembled without losing provenance."""
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationEntry:
+    role: Literal["caller", "assistant"]
+    turn_id: str
+    event_ids: tuple[str, ...]
+    text: str = field(repr=False)
+    generation: int
+    workflow_revision: int
+    issue_revision: int
+    start_ms: int | None
+    end_ms: int | None
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "role": self.role, "turn_id": self.turn_id, "event_ids": self.event_ids,
+            "text": self.text, "generation": self.generation,
+            "workflow_revision": self.workflow_revision, "issue_revision": self.issue_revision,
+            "start_ms": self.start_ms, "end_ms": self.end_ms,
+        }
+
+
+class ConversationTranscript:
+    """Retain call-local speech; overflow is explicit rather than silently truncated."""
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str], ConversationEntry] = {}
+        self._overflowed = False
+
+    def retain(self, entry: ConversationEntry) -> None:
+        key = (entry.role, entry.turn_id)
+        if self._overflowed:
+            return
+        self._entries[key] = entry
+        if len(self._entries) > 256 or len(self._serialize()) > 16384:
+            self._overflowed = True
+            self._entries.clear()
+
+    def _serialize(self) -> str:
+        return json.dumps(
+            [entry.payload() for entry in self._entries.values()],
+            ensure_ascii=False, separators=(",", ":"),
+        )
+
+    def snapshot(self) -> tuple[ConversationEntry, ...]:
+        if self._overflowed:
+            raise TranscriptError("conversation context limit exceeded")
+        return tuple(self._entries.values())
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._overflowed = False
 
 
 class TranscriptAssembler:

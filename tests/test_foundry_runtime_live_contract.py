@@ -6,6 +6,13 @@ from azure.ai.projects.aio import AIProjectClient
 from azure.identity.aio import AzureCliCredential
 
 from surecall_gateway.semantic import ObservationInput, project_interpreter
+from surecall_gateway.spoken_evidence import (
+    CLOSE_QUESTION,
+    SAFETY_QUESTION,
+    TEXT_UPDATES_QUESTION,
+    issue_review_prompt,
+)
+from surecall_gateway.transcript import ConversationEntry
 
 
 @unittest.skipUnless(
@@ -26,7 +33,15 @@ class FoundryRuntimeLiveContractTests(unittest.IsolatedAsyncioTestCase):
             ("sms", "Yes.", "sms_decision", "accept"),
             ("sms", "No.", "sms_decision", "decline"),
             ("close", "No.", "close_decision", "finish"),
+            ("close", "No, thank you. Goodbye.", "close_decision", "finish"),
+            ("close", "Yes, I'd like more help.", "close_decision", "continue"),
         )
+        questions = {
+            "safety": SAFETY_QUESTION,
+            "review": issue_review_prompt("Broken light"),
+            "sms": TEXT_UPDATES_QUESTION,
+            "close": CLOSE_QUESTION,
+        }
         async with (
             AzureCliCredential() as credential,
             AIProjectClient(
@@ -51,6 +66,16 @@ class FoundryRuntimeLiveContractTests(unittest.IsolatedAsyncioTestCase):
                         issue_revision=0,
                         utterance=text,
                         expected_answer=context,
+                        conversation=(
+                            ConversationEntry(
+                                "assistant", f"question-{index}", (f"question-{index}",),
+                                questions[context], 1, 0, 0, 0, 90,
+                            ),
+                            ConversationEntry(
+                                "caller", f"turn-{index}", (f"event-{index}",),
+                                text, 1, 0, 0, 100, 110,
+                            ),
+                        ),
                     )
                 )
                 with self.subTest(context=context, utterance=text):
@@ -141,6 +166,12 @@ class FoundryRuntimeLiveContractTests(unittest.IsolatedAsyncioTestCase):
                         workflow_revision=0,
                         issue_revision=0,
                         utterance=text,
+                        conversation=(
+                            ConversationEntry(
+                                "caller", f"turn-{index + 1}", (f"event-{index + 1}",),
+                                text, 1, 0, 0, 100, 110,
+                            ),
+                        ),
                     )
                 )
 

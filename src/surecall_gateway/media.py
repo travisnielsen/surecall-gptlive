@@ -13,18 +13,27 @@ from uuid import uuid4
 
 from azure.core.credentials_async import AsyncTokenCredential
 from fastapi import WebSocket, WebSocketDisconnect
+from opentelemetry.trace import Span
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
+from .call_control import ControlState
 from .calls import Call
+from .messages import guidance, spoken
+from .telemetry import GatewayTelemetry
 
 logger = logging.getLogger("surecall.gateway")
+_TRANSFER_STATES = frozenset(
+    {ControlState.TRANSFERRING, ControlState.TRANSFER_ACCEPTED, ControlState.TRANSFER_UNKNOWN}
+)
 _FRAME_BYTES = 960
 _FRAME_SECONDS = 0.02
 _CATCHUP_FRAME_SECONDS = 0.016
+_PCM_BYTES_PER_MS = 48
 _SILENCE = bytes(_FRAME_BYTES)
 _MAX_MESSAGE = 65536
 _MAX_INPUT_FRAMES = 750
+_MAX_OUTPUT_FRAMES = 1500
 _MAX_STARTUP_EVENTS = 100
 _MAX_STARTUP_BYTES = 262144
 _APPEND_TIMEOUT = 4.0
@@ -100,7 +109,7 @@ class NoDelegation:
             {
                 "type": "session.commentary.append",
                 "delegation_id": delegation_id,
-                "content": "The requested backend action is unavailable.",
+                "content": spoken("backend_action_unavailable"),
             }
         )
 
@@ -203,10 +212,7 @@ async def _append_caller_context(
                         "type": "session.thinking.append",
                         "event_id": event_id,
                         "delegation_id": None,
-                        "content": (
-                            f"Demo caller record matched. Preferred greeting name: {name}. "
-                            "This is not proof of identity."
-                        ),
+                        "content": guidance("caller_context", name=name),
                     }
                 )
             )
@@ -288,17 +294,56 @@ def _acs_audio(frame: dict[str, Any]) -> bytes:
     return data
 
 
+def _log_disconnect(error: WebSocketDisconnect | ConnectionClosed, call_id: str) -> None:
+    if isinstance(error, WebSocketDisconnect):
+        source, code = "acs", error.code
+    else:
+        source, code = "live", error.rcvd.code if error.rcvd else None
+    logger.info("Call media disconnected: call=%s source=%s code=%s", call_id, source, code)
+
+
+def _cancel_reason(call: Call, acs_reader: asyncio.Task[None]) -> str:
+    """Why the bridge was stopped from outside: ACS left, or the call was closed."""
+    if acs_reader.done() and not acs_reader.cancelled():
+        error = acs_reader.exception()
+        expected = (WebSocketDisconnect, ConnectionClosed)
+        return "remote_disconnect" if isinstance(error, expected) or error is None else "error"
+    return "remote_disconnect" if call.closed.is_set() else "cancelled"
+
+
+def _record_end(span: Span, call: Call, ended: str) -> None:
+    state = call.control.state if call.control is not None else None
+    if state is not None:
+        span.set_attribute("surecall.call.control_state", state.value)
+    # A hangup or transfer we started explains the disconnect that follows it.
+    if ended != "error" and state is not None:
+        if state.value.startswith("hangup_"):
+            ended = "gateway_hangup"
+        elif state in _TRANSFER_STATES:
+            ended = "transfer"
+    span.set_attribute("surecall.call.end_reason", ended)
+
+
 class PlaybackInterrupted(RuntimeError):
     """Caller input interrupted a playback generation."""
 
 
 class Playback:
-    def __init__(self, websocket: WebSocket, diagnostic_id: str = "unknown") -> None:
+    def __init__(
+        self,
+        websocket: WebSocket,
+        diagnostic_id: str = "unknown",
+        greeting_protection_seconds: float = 0,
+    ) -> None:
         self._websocket = websocket
         self._diagnostic_id = diagnostic_id
+        self._greeting_protection_seconds = greeting_protection_seconds
+        self._greeting_started_at: float | None = None
         self._first_frame_sent = False
         self._first_non_silent_frame_sent = False
-        self._queue: asyncio.Queue[tuple[int, bytes, float, int | None]] = asyncio.Queue(maxsize=50)
+        self._queue: asyncio.Queue[tuple[int, bytes, float, int | None]] = asyncio.Queue(
+            maxsize=_MAX_OUTPUT_FRAMES
+        )
         self._generation = 0
         self._lock = asyncio.Lock()
         self._playing_until = 0.0
@@ -307,35 +352,82 @@ class Playback:
         self._progress = asyncio.Event()
         self._sent_end_ms: int | None = None
         self._pending = False
+        self._output_bytes = 0
+        self._untimed_margin_ms = 0
+        self._untimed_audio_seen = False
 
     @property
     def generation(self) -> int:
         return self._generation
 
     async def wait_through(self, end_ms: int, *, generation: int) -> None:
-        """Wait for timed audio through a boundary to be sent and its duration to elapse."""
+        """Wait for audio through a boundary to be sent and its duration to elapse."""
         if type(end_ms) is not int or end_ms < 0 or type(generation) is not int or generation < 0:
             raise ValueError("invalid playback boundary")
         loop = asyncio.get_running_loop()
-        while True:
-            if generation != self._generation:
-                raise PlaybackInterrupted("playback was interrupted")
-            delay: float | None = None
-            if self._sent_end_ms is not None and self._sent_end_ms >= end_ms:
-                delay = self._playing_until - loop.time()
-                if delay <= 0:
-                    return
-            self._progress.clear()
-            try:
-                if delay is None:
-                    await self._progress.wait()
-                else:
-                    await asyncio.wait_for(self._progress.wait(), timeout=delay)
-            except TimeoutError:
-                continue
+        started = loop.time()
+        outcome = "cancelled"
+        boundary_playing_until: float | None = None
+        try:
+            while True:
+                if generation != self._generation:
+                    outcome = "interrupted"
+                    raise PlaybackInterrupted("playback was interrupted")
+                delay: float | None = None
+                # Untimed PCM needs one native chunk beyond the approximate token boundary.
+                if (
+                    boundary_playing_until is None
+                    and self._sent_end_ms is not None
+                    and self._sent_end_ms >= end_ms + self._untimed_margin_ms
+                ):
+                    # Later continuous output must not extend the requested boundary's drain.
+                    boundary_playing_until = self._playing_until
+                if boundary_playing_until is not None:
+                    delay = boundary_playing_until - loop.time()
+                    if delay <= 0:
+                        outcome = "completed"
+                        return
+                self._progress.clear()
+                try:
+                    if delay is None:
+                        await self._progress.wait()
+                    else:
+                        await asyncio.wait_for(self._progress.wait(), timeout=delay)
+                except TimeoutError:
+                    continue
+        finally:
+            logger.log(
+                logging.WARNING if outcome == "cancelled" else logging.DEBUG,
+                "Playback drain progress: call=%s outcome=%s clock_mode=%s target_end_ms=%d "
+                "trailing_margin_ms=%d received_end_ms=%s sent_end_ms=%s "
+                "boundary_shortfall_ms=%s queued_frames=%d pending_frame=%s "
+                "playback_remaining_ms=%.1f boundary_playback_remaining_ms=%s "
+                "elapsed_ms=%.1f generation=%d expected_generation=%d",
+                self._diagnostic_id, outcome,
+                "sample_count" if self._untimed_margin_ms else "native",
+                end_ms, self._untimed_margin_ms, self._last_end_ms, self._sent_end_ms,
+                (
+                    max(0, end_ms + self._untimed_margin_ms - self._sent_end_ms)
+                    if self._sent_end_ms is not None else None
+                ),
+                self._queue.qsize(), self._pending,
+                max(0, self._playing_until - loop.time()) * 1000,
+                (
+                    round(max(0, boundary_playing_until - loop.time()) * 1000, 1)
+                    if boundary_playing_until is not None else None
+                ),
+                (loop.time() - started) * 1000, self._generation, generation,
+            )
 
     def append(self, data: bytes, start_ms: object, end_ms: object) -> None:
         if start_ms is None and end_ms is None:
+            # Managed Live emits continuous PCM from the session origin, including silence.
+            output_bytes = self._output_bytes + len(data)
+            end_ms = output_bytes // _PCM_BYTES_PER_MS
+            untimed_margin_ms = max(
+                self._untimed_margin_ms,
+                (len(data) + _PCM_BYTES_PER_MS - 1) // _PCM_BYTES_PER_MS,
+            )
             gap = 0.0
         else:
             if (
@@ -351,17 +443,41 @@ class Playback:
                 if self._last_end_ms is not None
                 else 0.0
             )
+            output_bytes = end_ms * _PCM_BYTES_PER_MS
+            untimed_margin_ms = 0
         chunks = [
             data[offset : offset + _FRAME_BYTES] for offset in range(0, len(data), _FRAME_BYTES)
         ]
         if self._queue.qsize() + len(chunks) > self._queue.maxsize:
-            raise RuntimeError("Output audio queue overflow")
+            raise RuntimeError(
+                f"Output audio queue overflow: queued={self._queue.qsize()} "
+                f"incoming={len(chunks)} limit={self._queue.maxsize} frames"
+            )
         for index, chunk in enumerate(chunks):
             boundary = end_ms if index == len(chunks) - 1 and type(end_ms) is int else None
             self._queue.put_nowait((self._generation, chunk, gap if index == 0 else 0.0, boundary))
-        self._last_end_ms = end_ms if type(end_ms) is int else None
+        self._last_end_ms = end_ms
+        self._output_bytes = output_bytes
+        self._untimed_margin_ms = untimed_margin_ms
+        if untimed_margin_ms and not self._untimed_audio_seen:
+            self._untimed_audio_seen = True
+            logger.info(
+                "Untimed Live output uses continuous PCM sample clock: call=%s chunk_ms=%d",
+                self._diagnostic_id, untimed_margin_ms,
+            )
+
+    def _greeting_protected(self) -> bool:
+        if self._greeting_protection_seconds <= 0:
+            return False
+        # Also protect the queued greeting before its first audible frame is sent.
+        if self._greeting_started_at is None:
+            return True
+        elapsed = asyncio.get_running_loop().time() - self._greeting_started_at
+        return elapsed < self._greeting_protection_seconds
 
     async def interrupt(self) -> None:
+        if self._greeting_protected():
+            return
         async with self._lock:
             idle = (
                 self._queue.empty()
@@ -415,12 +531,14 @@ class Playback:
                         logger.debug("First audio frame sent: call=%s", self._diagnostic_id)
                     if not self._first_non_silent_frame_sent and any(data):
                         self._first_non_silent_frame_sent = True
+                        self._greeting_started_at = loop.time()
                         logger.debug(
                             "First non-silent audio frame sent: call=%s", self._diagnostic_id
                         )
                     duration = len(data) / 48000
-                    self._playing_until = loop.time() + duration
-                    next_frame = self._playing_until
+                    self._playing_until = max(self._playing_until, loop.time()) + duration
+                    # Preserve cadence instead of adding each send's overhead to the next frame.
+                    next_frame = max(next_frame + gap + duration, loop.time())
                     if boundary is not None:
                         self._sent_end_ms = boundary
                     self._progress.set()
@@ -437,13 +555,17 @@ class LiveMediaRelay:
         workflow_observer_factory: Callable[
             [Call, GuardedSend, Playback], TranscriptObserver
         ] | None = None,
+        greeting_protection_seconds: float = 0,
+        telemetry: GatewayTelemetry | None = None,
     ) -> None:
         if transcript_observer_factory is not None and workflow_observer_factory is not None:
             raise ValueError("only one transcript observer factory may be configured")
         self.connector = connector
+        self.telemetry = telemetry or GatewayTelemetry()
         self.delegation_factory = delegation_factory
         self.transcript_observer_factory = transcript_observer_factory
         self.workflow_observer_factory = workflow_observer_factory
+        self.greeting_protection_seconds = greeting_protection_seconds
 
     async def __call__(self, websocket: WebSocket, call: Call) -> None:
         _check_metadata(_json_object(await asyncio.wait_for(websocket.receive_text(), timeout=10)))
@@ -484,7 +606,7 @@ class LiveMediaRelay:
                     personalized,
                 )
                 context = (
-                    self.connector.open(f"How can I help you {name}?")
+                    self.connector.open(spoken("greeting_personalized", name=name))
                     if personalized
                     else self.connector.open()
                 )
@@ -520,11 +642,27 @@ class LiveMediaRelay:
                             continue
                         buffered = pending
                     ready.set()
-                    await self._run(websocket, live, input_queue, buffered, call)
+                    cancelled: asyncio.CancelledError | None = None
+                    with self.telemetry.call(
+                        call_id=call.diagnostic_id,
+                        conversation_id=session.get("id") if isinstance(session, dict) else None,
+                    ) as span:
+                        ended = "error"
+                        try:
+                            ended = await self._run(websocket, live, input_queue, buffered, call)
+                        except asyncio.CancelledError as error:
+                            # Cancellation is how a normal hangup stops this task.
+                            cancelled = error
+                            ended = _cancel_reason(call, acs_reader)
+                        finally:
+                            _record_end(span, call, ended)
+                    if cancelled is not None:
+                        raise cancelled
                     return
 
+        acs_reader = asyncio.create_task(read_acs())
         tasks = {
-            asyncio.create_task(read_acs()),
+            acs_reader,
             asyncio.create_task(run_live()),
             asyncio.create_task(call.closed.wait()),
         }
@@ -533,8 +671,8 @@ class LiveMediaRelay:
             for task in done:
                 try:
                     task.result()
-                except (WebSocketDisconnect, ConnectionClosed):
-                    logger.info("Call media disconnected")
+                except (WebSocketDisconnect, ConnectionClosed) as error:
+                    _log_disconnect(error, call.diagnostic_id)
         finally:
             for task in tasks:
                 task.cancel()
@@ -547,11 +685,12 @@ class LiveMediaRelay:
         input_queue: asyncio.Queue[bytes],
         buffered: list[dict[str, Any]],
         call: Call,
-    ) -> None:
+    ) -> str:
+        """Bridge audio until one side stops, returning which side ended the call."""
         diagnostic_id = call.diagnostic_id
         sender = LiveEventSender(live)
         send = sender.send
-        playback = Playback(websocket, diagnostic_id)
+        playback = Playback(websocket, diagnostic_id, self.greeting_protection_seconds)
         observer: TranscriptObserver | None = None
         if self.workflow_observer_factory is not None:
             observer = self.workflow_observer_factory(call, sender.send_if, playback)
@@ -610,7 +749,11 @@ class LiveMediaRelay:
                     if observer is not None:
                         observer.feed(event)
                     await playback.interrupt()
-                elif kind in {"session.thinking.appended", "session.output_transcript.delta"}:
+                elif kind in {
+                    "session.thinking.appended",
+                    "session.commentary.appended",
+                    "session.output_transcript.delta",
+                }:
                     if isinstance(observer, OutputTranscriptObserver):
                         observer.feed_output(event)
                 elif kind == "session.delegation.created":
@@ -623,20 +766,26 @@ class LiveMediaRelay:
                 elif kind == "error":
                     raise RuntimeError("Foundry Live reported an error")
 
+        live_side = asyncio.create_task(read_live())
         tasks = {
             asyncio.create_task(send_input()),
-            asyncio.create_task(read_live()),
+            live_side,
             asyncio.create_task(playback.run()),
         }
         if observer is not None:
             tasks.add(asyncio.create_task(observer.run()))
+        ended = "remote_disconnect"
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 try:
                     task.result()
-                except (WebSocketDisconnect, ConnectionClosed):
-                    logger.info("Call media disconnected")
+                    if task is live_side:
+                        ended = "live_closed"
+                except (WebSocketDisconnect, ConnectionClosed) as error:
+                    if isinstance(error, ConnectionClosed):
+                        ended = "live_closed"
+                    _log_disconnect(error, diagnostic_id)
         finally:
             for task in tasks:
                 task.cancel()
@@ -654,3 +803,4 @@ class LiveMediaRelay:
                             pass
                 except (ConnectionClosed, TimeoutError):
                     logger.warning("Foundry session close was not confirmed")
+        return ended

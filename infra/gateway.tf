@@ -65,10 +65,6 @@ resource "terraform_data" "gateway_workflow_guard" {
       error_message = "Enable the gateway and configure its semantic model before enabling the workflow."
     }
     precondition {
-      condition     = var.gateway_workflow_validation_acknowledged
-      error_message = "Separately validate the exact deployed workflow contracts before enabling the workflow."
-    }
-    precondition {
       condition     = var.gateway_transfer_number != null
       error_message = "Configure an explicit E.164 transfer destination before enabling the workflow."
     }
@@ -242,19 +238,21 @@ resource "azurerm_container_app" "gateway" {
           FOUNDRY_PROJECT_ENDPOINT    = local.foundry_project_endpoint
           FOUNDRY_VOICE_AGENT_NAME    = azapi_data_plane_resource.gateway_voice_agent[0].name
           FOUNDRY_VOICE_AGENT_VERSION = tostring(azapi_data_plane_resource.gateway_voice_agent[0].output.versions.latest.version)
+
+          GATEWAY_GREETING_PROTECTION_SECONDS = tostring(var.gateway_greeting_protection_seconds)
           }, local.semantic_agent_enabled ? {
-          FOUNDRY_POLICY_AGENT_NAME    = azapi_data_plane_resource.gateway_semantic_agent[0].name
-          FOUNDRY_POLICY_AGENT_VERSION = tostring(azapi_data_plane_resource.gateway_semantic_agent[0].output.versions.latest.version)
-          FOUNDRY_POLICY_MODEL         = azurerm_cognitive_deployment.semantic[0].name
+          FOUNDRY_POLICY_AGENT_NAME       = azapi_data_plane_resource.gateway_semantic_agent[0].name
+          FOUNDRY_POLICY_AGENT_VERSION    = tostring(azapi_data_plane_resource.gateway_semantic_agent[0].output.versions.latest.version)
+          FOUNDRY_POLICY_MODEL            = azurerm_cognitive_deployment.semantic[0].name
+          FOUNDRY_POLICY_REASONING_EFFORT = var.semantic_reasoning_effort
           } : {}, local.semantic_agent_enabled ? {
           FOUNDRY_ORDER_MATCHER_NAME    = azapi_data_plane_resource.gateway_order_matcher[0].name
           FOUNDRY_ORDER_MATCHER_VERSION = tostring(azapi_data_plane_resource.gateway_order_matcher[0].output.versions.latest.version)
           } : {}, local.workflow_enabled ? {
-          GATEWAY_ENABLE_WORKFLOW                  = "true"
-          GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED = "true"
-          GATEWAY_TRANSFER_NUMBER                  = var.gateway_transfer_number
-          GATEWAY_WORKFLOW_VOICE_AGENT_NAME        = azapi_data_plane_resource.gateway_workflow_voice_agent[0].name
-          GATEWAY_WORKFLOW_VOICE_AGENT_VERSION     = tostring(azapi_data_plane_resource.gateway_workflow_voice_agent[0].output.versions.latest.version)
+          GATEWAY_ENABLE_WORKFLOW              = "true"
+          GATEWAY_TRANSFER_NUMBER              = var.gateway_transfer_number
+          GATEWAY_WORKFLOW_VOICE_AGENT_NAME    = azapi_data_plane_resource.gateway_workflow_voice_agent[0].name
+          GATEWAY_WORKFLOW_VOICE_AGENT_VERSION = tostring(azapi_data_plane_resource.gateway_workflow_voice_agent[0].output.versions.latest.version)
         } : {})
         content {
           name  = env.key

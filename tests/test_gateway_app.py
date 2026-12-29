@@ -198,12 +198,45 @@ class GatewayAppTests(unittest.TestCase):
         ) as websocket:
             websocket.send_text("done")
         self.assertEqual(self.acs.hangups, ["connection-1"])
-        self.assertEqual(
-            self.client.post(
-                callback_path, json=event, headers={"authorization": "Bearer acs"}
-            ).status_code,
-            404,
-        )
+        with self.assertLogs("surecall.gateway", level="INFO") as logs:
+            self.assertEqual(
+                self.client.post(
+                    callback_path,
+                    json=[{
+                        "type": "Microsoft.Communication.CallDisconnected",
+                        "data": {"callConnectionId": "connection-1"},
+                    }],
+                    headers={"authorization": "Bearer acs"},
+                ).status_code,
+                404,
+            )
+        self.assertIn("ACS disconnect callback observed: call=already_closed", logs.output[0])
+
+    def test_disconnect_before_media_teardown_logs_closed_state_not_unresolved_transfer(self):
+        self.assertEqual(self.incoming().status_code, 200)
+        _, callback, media = self.acs.answers[0]
+        with self.assertLogs("surecall.gateway", level="WARNING") as logs:
+            with self.client.websocket_connect(
+                urlsplit(media).path,
+                headers={"authorization": "Bearer acs", "x-ms-call-connection-id": "connection-1"},
+            ) as websocket:
+                response = self.client.post(
+                    urlsplit(callback).path,
+                    json=[{
+                        "type": "Microsoft.Communication.CallDisconnected",
+                        "data": {"callConnectionId": "connection-1"},
+                    }],
+                    headers={"authorization": "Bearer acs"},
+                )
+                self.assertEqual(response.status_code, 200)
+                websocket.send_text("done")
+        self.assertEqual(self.acs.hangups, [])
+        logged = "\n".join(logs.output)
+        self.assertIn("Call cleanup hangup deferred: call=", logged)
+        self.assertIn("state=ready closed=True error_type=ValueError", logged)
+        self.assertIn("reason=call_closed", logged)
+        self.assertNotIn("transfer outcome is unresolved", logged)
+        self.assertNotIn("connection-1", logged)
 
     def test_transfer_callback_prevents_media_cleanup_from_hanging_up(self):
         acs = FakeCallControl()

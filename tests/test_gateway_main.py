@@ -1,10 +1,13 @@
 import json
+import logging
+import logging.handlers
 import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 from azure.ai.projects.aio import AIProjectClient
+from azure.ai.projects.models import AgentVersionDetails, PromptAgentDefinition, Reasoning
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -12,7 +15,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from surecall_gateway.call_control import CallControlState
 from surecall_gateway.calls import Call
-from surecall_gateway.main import app_from_environment
+from surecall_gateway.main import _configure_logging, app_from_environment
 from surecall_gateway.order_matcher import OrderMatcher
 from surecall_gateway.semantic import ObservationInput, SemanticInterpreter
 from surecall_gateway.telemetry import GatewayTelemetry
@@ -39,13 +42,71 @@ ENVIRONMENT = {
 
 
 class GatewayMainTests(unittest.TestCase):
+    def setUp(self):
+        # Composed apps use real project clients; keep startup free of inference.
+        patcher = patch.object(SemanticInterpreter, "warm_up", AsyncMock())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_debug_logging_reaches_workflow_modules_without_http_request_noise(self):
+        names = ("surecall.gateway", "surecall_gateway", "httpx", "httpx2", "azure",
+                 "websockets.client")
+        root = logging.getLogger()
+        self.addCleanup(root.setLevel, root.level)
+        for name in names:
+            logger = logging.getLogger(name)
+            self.addCleanup(logger.setLevel, logger.level)
+        root.setLevel(logging.INFO)
+        handler = logging.handlers.BufferingHandler(100)
+        root.addHandler(handler)
+        self.addCleanup(root.removeHandler, handler)
+        with patch.dict(os.environ, {"GATEWAY_LOG_LEVEL": "DEBUG"}):
+            _configure_logging()
+            logging.getLogger("surecall_gateway.workflow_runtime").debug("workflow diagnostic")
+            logging.getLogger("surecall.gateway").debug("media diagnostic")
+            logging.getLogger("httpx2").info("HTTP request noise")
+        self.assertEqual(
+            [record.getMessage() for record in handler.buffer],
+            ["workflow diagnostic", "media diagnostic"],
+        )
+        handler.buffer.clear()
+        with patch.dict(os.environ, {"GATEWAY_LOG_LEVEL": "INFO"}):
+            _configure_logging()
+            logging.getLogger("surecall_gateway.workflow_runtime").debug("hidden diagnostic")
+        self.assertEqual(handler.buffer, [])
+
+    def test_workflow_can_use_existing_unauthenticated_loopback_backend(self):
+        values = {
+            **ENVIRONMENT,
+            "GATEWAY_ENABLE_WORKFLOW": "true",
+            "GATEWAY_TRANSFER_NUMBER": "+12045550100",
+            "FOUNDRY_POLICY_AGENT_NAME": "policy",
+            "FOUNDRY_POLICY_AGENT_VERSION": "1",
+            "FOUNDRY_ORDER_MATCHER_NAME": "matcher",
+            "FOUNDRY_ORDER_MATCHER_VERSION": "1",
+            "GATEWAY_WORKFLOW_VOICE_AGENT_NAME": "workflow-voice",
+            "GATEWAY_WORKFLOW_VOICE_AGENT_VERSION": "2",
+            "MCP_AUTH_MODE": "disabled",
+            "MCP_ENDPOINT": "http://127.0.0.1:8002/mcp",
+        }
+        with (
+            patch.dict(os.environ, values, clear=True),
+            patch("surecall_gateway.main.create_gateway_telemetry"),
+            patch("surecall_gateway.main.LiveMediaRelay") as relay,
+        ):
+            app_from_environment()
+            self.assertIsNotNone(relay.call_args.kwargs["workflow_observer_factory"])
+            self.assertIn("/agents/workflow-voice/", relay.call_args.args[0].url)
+        with patch.dict(os.environ, {**values, "CONTAINER_APP_NAME": "demo"}, clear=True):
+            with self.assertRaises(ValueError):
+                app_from_environment()
+
     def test_workflow_enablement_requires_agents_authenticated_backend_and_destination(self):
         examples = (
             {"GATEWAY_ENABLE_WORKFLOW": "maybe"},
             {"GATEWAY_ENABLE_WORKFLOW": "true"},
             {
                 "GATEWAY_ENABLE_WORKFLOW": "true",
-                "GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED": "true",
                 "FOUNDRY_POLICY_AGENT_NAME": "policy",
                 "FOUNDRY_POLICY_AGENT_VERSION": "7",
                 "FOUNDRY_ORDER_MATCHER_NAME": "matcher",
@@ -56,7 +117,6 @@ class GatewayMainTests(unittest.TestCase):
             },
             {
                 "GATEWAY_ENABLE_WORKFLOW": "true",
-                "GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED": "true",
                 "FOUNDRY_POLICY_AGENT_NAME": "policy",
                 "FOUNDRY_POLICY_AGENT_VERSION": "7",
                 "FOUNDRY_ORDER_MATCHER_NAME": "matcher",
@@ -68,7 +128,6 @@ class GatewayMainTests(unittest.TestCase):
             },
             {
                 "GATEWAY_ENABLE_WORKFLOW": "true",
-                "GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED": "true",
                 "FOUNDRY_POLICY_AGENT_NAME": "policy",
                 "FOUNDRY_POLICY_AGENT_VERSION": "7",
                 "FOUNDRY_ORDER_MATCHER_NAME": "matcher",
@@ -89,7 +148,6 @@ class GatewayMainTests(unittest.TestCase):
         values = {
             **ENVIRONMENT,
             "GATEWAY_ENABLE_WORKFLOW": "true",
-            "GATEWAY_WORKFLOW_VALIDATION_ACKNOWLEDGED": "true",
             "GATEWAY_TRANSFER_NUMBER": "+12045550100",
             "FOUNDRY_POLICY_AGENT_NAME": "policy",
             "FOUNDRY_POLICY_AGENT_VERSION": "7",
@@ -110,6 +168,12 @@ class GatewayMainTests(unittest.TestCase):
             patch("surecall_gateway.main.AcsCallControl", return_value=acs),
             patch("surecall_gateway.main.create_gateway_telemetry", return_value=telemetry),
             patch("surecall_gateway.main.LiveMediaRelay") as relay,
+            patch(
+                "azure.ai.projects.aio.operations.AgentsOperations.get_version",
+                AsyncMock(return_value=AgentVersionDetails(definition=PromptAgentDefinition(
+                    model="synthetic", reasoning=Reasoning(effort="low"),
+                ))),
+            ),
         ):
             app = app_from_environment()
             factory = relay.call_args.kwargs["workflow_observer_factory"]
@@ -165,6 +229,7 @@ class GatewayMainTests(unittest.TestCase):
         project.__aenter__ = AsyncMock(return_value=project)
         project.__aexit__ = AsyncMock(return_value=False)
         interpreter = MagicMock()
+        interpreter.warm_up = AsyncMock()
         context = MagicMock()
         context.__aenter__ = AsyncMock(return_value=interpreter)
         context.__aexit__ = AsyncMock(return_value=False)
@@ -189,10 +254,12 @@ class GatewayMainTests(unittest.TestCase):
                     endpoint=values["FOUNDRY_PROJECT_ENDPOINT"], credential=credential
                 )
                 make_model.assert_called_once_with(
-                    project, agent_name="policy", agent_version="7", telemetry=telemetry
+                    project, agent_name="policy", agent_version="7", telemetry=telemetry,
+                    reasoning_effort="low",
                 )
                 interpreter.interpret.assert_not_called()
             self.assertIsNone(app.state.semantic_interpreter)
+        interpreter.warm_up.assert_called_once_with()
         context.__aexit__.assert_awaited_once()
         project.__aexit__.assert_awaited_once()
         credential.close.assert_awaited_once()
@@ -204,6 +271,30 @@ class GatewayMainTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "must be configured together"):
                 app_from_environment()
+
+    def test_invalid_reasoning_effort_is_rejected_before_startup(self):
+        for value in ("", "LOW", " low", "fast"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {
+                    **ENVIRONMENT, "FOUNDRY_POLICY_REASONING_EFFORT": value,
+                }, clear=True),
+                patch("surecall_gateway.main.create_gateway_telemetry"),
+            ):
+                with self.assertRaisesRegex(ValueError, "reasoning effort"):
+                    app_from_environment()
+
+    def test_invalid_greeting_protection_is_rejected_before_startup(self):
+        for value in ("", "-1", "31", "nan", "five"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {
+                    **ENVIRONMENT, "GATEWAY_GREETING_PROTECTION_SECONDS": value,
+                }, clear=True),
+                patch("surecall_gateway.main.create_gateway_telemetry"),
+            ):
+                with self.assertRaises(ValueError):
+                    app_from_environment()
 
     def test_matcher_requires_complete_configuration_and_semantic_agent(self):
         examples = (
@@ -242,6 +333,12 @@ class GatewayMainTests(unittest.TestCase):
             ),
             patch("surecall_gateway.main.AcsCallControl", return_value=acs),
             patch("surecall_gateway.main.create_gateway_telemetry", return_value=telemetry),
+            patch(
+                "azure.ai.projects.aio.operations.AgentsOperations.get_version",
+                AsyncMock(return_value=AgentVersionDetails(definition=PromptAgentDefinition(
+                    model="synthetic", reasoning=Reasoning(effort="low"),
+                ))),
+            ),
         ):
             app = app_from_environment()
             with TestClient(app):
@@ -269,6 +366,12 @@ class GatewayMainTests(unittest.TestCase):
             ),
             patch("surecall_gateway.main.AcsCallControl", return_value=acs),
             patch("surecall_gateway.main.create_gateway_telemetry", return_value=telemetry),
+            patch(
+                "azure.ai.projects.aio.operations.AgentsOperations.get_version",
+                AsyncMock(return_value=AgentVersionDetails(definition=PromptAgentDefinition(
+                    model="synthetic", reasoning=Reasoning(effort="low"),
+                ))),
+            ),
         ):
             app = app_from_environment()
             with TestClient(app):
@@ -300,6 +403,7 @@ class GatewayMainTests(unittest.TestCase):
             **ENVIRONMENT,
             "FOUNDRY_POLICY_AGENT_NAME": "policy",
             "FOUNDRY_POLICY_AGENT_VERSION": "7",
+            "FOUNDRY_POLICY_REASONING_EFFORT": "high",
         }
         try:
             with (
@@ -311,6 +415,12 @@ class GatewayMainTests(unittest.TestCase):
                 patch("surecall_gateway.main.AcsCallControl", return_value=acs),
                 patch("surecall_gateway.main.create_gateway_telemetry", return_value=telemetry),
                 patch.object(AIProjectClient, "get_openai_client", mock_client),
+                patch(
+                    "azure.ai.projects.aio.operations.AgentsOperations.get_version",
+                    AsyncMock(return_value=AgentVersionDetails(definition=PromptAgentDefinition(
+                        model="synthetic", reasoning=Reasoning(effort="high"),
+                    ))),
+                ) as get_version,
             ):
                 app = app_from_environment()
 
@@ -332,6 +442,8 @@ class GatewayMainTests(unittest.TestCase):
                     self.assertEqual(client.get("/synthetic-inference").status_code, 200)
             self.assertEqual(requests[0]["agent_reference"]["name"], "policy")
             self.assertEqual(requests[0]["agent_reference"]["version"], "7")
+            self.assertNotIn("reasoning", requests[0])
+            get_version.assert_awaited_once_with(agent_name="policy", agent_version="7")
             self.assertFalse(requests[0]["store"])
             spans = exporter.get_finished_spans()
             self.assertEqual(len(spans), 1)

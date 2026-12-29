@@ -34,6 +34,7 @@ CALLER_ADDRESS_LIMITS = {
     "municipality": 80,
 }
 _E164 = re.compile(r"^\+[1-9][0-9]{6,14}$")
+_ORDER_ID = re.compile(r"[1-9][0-9]{7}")
 _BOUND_REVIEW_FIELDS = (
     "review_sequence",
     "approval_sequence",
@@ -81,6 +82,32 @@ def _order_id(value: str) -> str:
     return value
 
 
+def _new_order_id(seed: str) -> str:
+    """Eight digits, easy to say and hear; derived so that a retried creation reuses it."""
+    number = int.from_bytes(sha256(seed.encode("utf-8")).digest()[:8])
+    return str(10_000_000 + number % 90_000_000)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _notes(value: str) -> str:
+    value = value.strip()
+    if len(value) > 512:
+        raise ValueError("notes must contain at most 512 characters")
+    return value
+
+
+def _order_history(order: Any) -> dict[str, object]:
+    # Orders stored before these fields existed have no dates or notes.
+    return {
+        "createdAt": order.get("createdAt"),
+        "updatedAt": order.get("updatedAt"),
+        "notes": order.get("notes", ""),
+    }
+
+
 def _order_record(order: Any) -> dict[str, object]:
     return {
         "woId": order["woId"],
@@ -88,6 +115,7 @@ def _order_record(order: Any) -> dict[str, object]:
         "unit": order["unit"],
         "callerPhone": order["callerPhone"],
         "description": order["description"],
+        **_order_history(order),
     }
 
 
@@ -752,6 +780,39 @@ class TableStore:
             raise Conflict("call context revision changed or hazard is latched")
         return context
 
+    def reference_call_address(
+        self, context_id: str, provider_connection_id: str, expected_revision: int
+    ) -> dict[str, str]:
+        """Read only the address bound to this active gateway call."""
+        context = self._routine_call_context(context_id, provider_connection_id, expected_revision)
+        caller = self._caller(context["caller_phone"])
+        if (
+            caller.get("record_version") != context["customer_version"]
+            or caller.get("unit") != context["unit"]
+        ):
+            raise Conflict("call context caller binding changed")
+        result: dict[str, str] = {}
+        for source, target, limit in (
+            ("streetNumber", "streetNumber", 20),
+            ("streetName", "streetName", 80),
+            ("municipality", "city", 80),
+        ):
+            value = caller.get(source, "")
+            if (
+                not isinstance(value, str)
+                or len(value) > limit
+                or any(ord(character) < 32 or ord(character) == 127 for character in value)
+            ):
+                raise Conflict("caller address is invalid")
+            result[target] = value
+        address = Address(result["streetNumber"], result["streetName"], result["city"])
+        if not address_matches(address, address):
+            raise Conflict("caller address is unavailable")
+        if datetime.fromisoformat(context["expires"]) <= datetime.now(UTC):
+            raise Conflict("call context is expired")
+        self._transaction([_conditional_update(caller), _conditional_update(context)])
+        return result
+
     def verify_call_address(
         self,
         context_id: str,
@@ -970,8 +1031,11 @@ class TableStore:
                         "woId": order["woId"],
                         "description": order["description"],
                         "status": order["status"],
+                        **_order_history(order),
                     }
                 )
+        # Newest first: the first order is the call's default.
+        result.sort(key=lambda item: str(item["createdAt"] or ""), reverse=True)
         return result
 
     def verified_open_orders(
@@ -1154,7 +1218,7 @@ class TableStore:
         caller = self._verified_call(context)
         if context.get("hazard") is not False or context["issue_revision"] != issue_revision:
             raise Conflict("current issue is unavailable")
-        order_id = f"DEMO-{context_id}-{issue_revision}"
+        order_id = _new_order_id(f"{context_id}-{issue_revision}")
         if context.get("created_order_id") == order_id:
             if (
                 expected_revision not in {context["revision"] - 1, context["revision"]}
@@ -1212,6 +1276,9 @@ class TableStore:
             "description": context["issue_description"],
             "status": "RECEPCIONADO",
             "textUpdates": context["text_updates"],
+            "createdAt": (created := _now()),
+            "updatedAt": created,
+            "notes": "",
         }
         context["created_order_id"] = order_id
         context["revision"] += 1
@@ -1229,8 +1296,19 @@ class TableStore:
                 raise Conflict("provider connection does not match call context")
             if type(entity.get("revision")) is not int or entity["revision"] < 1:
                 raise Conflict("call context revision is invalid")
+            created_order_id = entity.get("created_order_id")
+            if created_order_id is not None and (
+                type(entity.get("issue_revision")) is not int
+                or entity["issue_revision"] < 1
+                or created_order_id != _new_order_id(f"{context_id}-{entity['issue_revision']}")
+            ):
+                raise Conflict("call context order receipt is invalid")
             if entity.get("state") == "closed":
-                return {"outcome": "closed", "revision": entity["revision"]}
+                return {
+                    "outcome": "closed",
+                    "revision": entity["revision"],
+                    "createdOrderId": created_order_id,
+                }
             if entity.get("state") != "active":
                 raise Conflict("call context is invalid")
             entity["state"] = "closed"
@@ -1243,14 +1321,17 @@ class TableStore:
                 "issue_description",
                 "safety_question_sequence",
                 "safety_answer_sequence",
-                "created_order_id",
                 *_BOUND_DUPLICATE_FIELDS,
                 *_BOUND_REVIEW_FIELDS,
             ):
                 entity.pop(field, None)
             try:
                 self._replace(entity)
-                return {"outcome": "closed", "revision": entity["revision"]}
+                return {
+                    "outcome": "closed",
+                    "revision": entity["revision"],
+                    "createdOrderId": created_order_id,
+                }
             except Conflict:
                 continue
         raise Conflict("could not close call context; retry")
@@ -1313,12 +1394,12 @@ class TableStore:
         return results
 
     def create_operator_order(
-        self, phone: str, order_id: str, description: str, status: str
+        self, phone: str, order_id: str, description: str, status: str, notes: str = ""
     ) -> dict[str, object]:
         phone = _phone(phone)
         order_id = _order_id(order_id)
-        if not order_id.startswith("OP-"):
-            raise ValueError("operator work-order ID must start with OP-")
+        if not _ORDER_ID.fullmatch(order_id):
+            raise ValueError("operator work-order ID must be 8 digits")
         description = _text(description, "description", 512)
         status = _text(status, "status", 80)
         caller = self._caller(phone)
@@ -1330,19 +1411,26 @@ class TableStore:
             "unit": caller["unit"],
             "description": description,
             "status": status,
+            "createdAt": (created := _now()),
+            "updatedAt": created,
+            "notes": _notes(notes),
         }
         try:
             existing = self._get(order["RowKey"])
         except NotFound:
             self._caller_transaction(caller, [("create", order)])
         else:
-            if existing.get("deleted") or _order_record(existing) != _order_record(order):
+            # A retry is the same request; only the timestamps may differ.
+            if existing.get("deleted") or any(
+                existing.get(field) != order[field]
+                for field in ("callerPhone", "unit", "description", "status", "notes")
+            ):
                 raise Conflict("work-order ID is already in use")
             return _order_record(existing)
         return _order_record(order)
 
     def update_operator_order(
-        self, order_id: str, description: str, status: str
+        self, order_id: str, description: str, status: str, notes: str | None = None
     ) -> dict[str, object]:
         order_id = _order_id(order_id)
         order = self._get(f"order_{order_id}")
@@ -1351,6 +1439,9 @@ class TableStore:
         caller = self._caller(order["callerPhone"])
         order["description"] = _text(description, "description", 512)
         order["status"] = _text(status, "status", 80)
+        if notes is not None:
+            order["notes"] = _notes(notes)
+        order["updatedAt"] = _now()
         self._caller_transaction(
             caller,
             [
@@ -1471,7 +1562,7 @@ class TableStore:
         caller = self._caller(session["phone"])
         if caller["unit"] != session["unit"]:
             raise Conflict("caller or unit changed; record the issue again")
-        order_id = f"DEMO-{session['session_id']}-{issue_revision}"
+        order_id = _new_order_id(f"{session['session_id']}-{issue_revision}")
         try:
             existing = self._get(f"order_{order_id}")
         except NotFound:
@@ -1488,6 +1579,9 @@ class TableStore:
             "unit": session["unit"],
             "description": session["summary"],
             "status": "RECEPCIONADO",
+            "createdAt": (created := _now()),
+            "updatedAt": created,
+            "notes": "",
         }
         session["last_order_id"] = order_id
         self._caller_transaction(

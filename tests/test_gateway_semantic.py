@@ -4,22 +4,28 @@ import unittest
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx2
 from azure.ai.projects.aio import AIProjectClient
+from azure.ai.projects.models import AgentVersionDetails, PromptAgentDefinition, Reasoning
+from openai.lib._pydantic import to_strict_json_schema
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from surecall_gateway.call_context import CustomerAddress
 from surecall_gateway.semantic import (
     ObservationInput,
+    SemanticBatch,
+    SemanticFailureReason,
     SemanticInferenceError,
     SemanticInterpreter,
-    SemanticObservation,
+    WorkflowContext,
     project_interpreter,
 )
 from surecall_gateway.telemetry import GatewayTelemetry
+from surecall_gateway.transcript import ConversationEntry
 from tests.test_foundry_agent_contract import SyntheticCredential, response_with_content
 
 
@@ -46,6 +52,10 @@ def result(content, status="completed"):
 
 
 def text_result(fields):
+    fields = {"observations": [
+        {"turn_id": "turn-1", "question_event_ids": [], "close_basis": None,
+         "close_evidence": None, **fields},
+    ]}
     return result([{"type": "output_text", "text": json.dumps(fields), "annotations": []}])
 
 
@@ -74,9 +84,464 @@ class GatewaySemanticTests(unittest.IsolatedAsyncioTestCase):
             utterance="The light is broken. Nobody is trapped or hurt.",
         )
 
+    async def test_warm_up_uses_the_pinned_agent_and_tolerates_service_failure(self):
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return httpx2.Response(503, json={"error": {"message": "unavailable"}})
+
+        async with interpreter(handler) as client:
+            with self.assertLogs("surecall_gateway.semantic", "WARNING"):
+                await client.warm_up()
+        self.assertEqual(requests[0]["agent_reference"]["name"], "policy")
+        self.assertFalse(requests[0]["store"])
+        self.assertEqual(json.loads(requests[0]["input"])["fresh_episodes"], [])
+
+    async def test_native_request_compares_private_address_in_one_inference(self):
+        text = "Status at one hundred Oak St"
+        source = replace(
+            self.source, event_driven=True, utterance=text,
+            reference_address=CustomerAddress("100", "Oak Street", "Chicago"),
+            workflow_context=WorkflowContext("status", False, False, False, False),
+            conversation=(ConversationEntry(
+                "caller", "native-stream", self.source.transcript_event_ids,
+                text, 1, 3, 2, 0, 100,
+            ),),
+        )
+        requests = []
+
+        def handler(request):
+            body = json.loads(request.content)
+            payload = json.loads(body["input"])
+            requests.append(payload)
+            self.assertEqual(len(payload["fresh_episodes"]), 1)
+            self.assertEqual(payload["conversation"][0]["text"], text)
+            self.assertEqual(payload["private_reference_address"], {
+                "street_number": "100", "street_name": "Oak Street", "city": "Chicago",
+            })
+            self.assertEqual(payload["workflow_context"], {
+                "phase": "status", "address_verified": False, "safety_cleared": False,
+                "issue_approved": False, "text_updates_decided": False,
+                "pending_operation": None, "last_completed_operation": None,
+            })
+            return text_result(observation(
+                intent="status", issue_description=None, consecutive_off_topic_turns=0,
+                street_number=[{"state": "provided", "value": "one hundred",
+                                "evidence": "one hundred", "match": "matched"}],
+                street_name=[{"state": "provided", "value": "Oak St",
+                              "evidence": "Oak St", "match": "matched"}],
+            ))
+
+        async with interpreter(handler) as client:
+            observed = await client.interpret(source)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(observed.observation.street_number[0].value, "100")
+        self.assertEqual(observed.observation.street_name[0].value, "Oak Street")
+        self.assertEqual(observed.observation.city, [])
+
+    async def test_native_answer_cites_actual_reply_not_an_inferred_packet_start(self):
+        source = replace(
+            self.source, event_driven=True, utterance="Thanks.No thanks",
+            conversation=(
+                ConversationEntry("caller", "earlier", ("event-1",), "Thanks.", 1, 3, 2, 0, 20),
+                ConversationEntry("assistant", "q", ("question",), "Anything else?",
+                                  1, 3, 2, 50, 90),
+                ConversationEntry("caller", "reply", ("event-2",), "No thanks", 1, 3, 2, 120, 130),
+            ),
+        )
+        for answer_ids, valid in ((["event-2"], True), (["event-1"], False)):
+            with self.subTest(answer_ids=answer_ids):
+                fields = observation(
+                    intent=None, issue_description=None, close_decision="finish",
+                    consecutive_off_topic_turns=0, question_event_ids=["question"],
+                    close_basis="question", close_evidence="No thanks",
+                    answer_event_ids=answer_ids,
+                )
+                async with interpreter(lambda _, fields=fields: text_result(fields)) as client:
+                    if valid:
+                        result = await client.interpret(source)
+                        self.assertEqual(result.answer_start_ms, 120)
+                        self.assertEqual(result.question_end_ms, 90)
+                    else:
+                        with self.assertRaises(SemanticInferenceError):
+                            await client.interpret(source)
+
+    async def test_batch_validates_fresh_coverage_and_question_provenance(self):
+        conversation = (
+            ConversationEntry("assistant", "q", ("question",), "Anything else?", 1, 3, 2, 0, 50),
+            ConversationEntry("caller", "turn-1", ("event-1",), "No thanks", 1, 3, 2, 100, 150),
+            ConversationEntry("caller", "turn-2", ("event-2",), "Chicago", 1, 3, 2, 200, 250),
+        )
+        sources = (
+            replace(self.source, utterance="No thanks", conversation=conversation,
+                    transcript_event_ids=("event-1",)),
+            replace(self.source, turn_id="turn-2", utterance="Chicago", conversation=conversation,
+                    transcript_event_ids=("event-2",)),
+        )
+        items = [
+            {**observation(intent=None, issue_description=None, close_decision="finish"),
+             "turn_id": "turn-1", "question_event_ids": ["question"],
+             "close_basis": "question", "close_evidence": "No thanks"},
+            {**observation(intent=None, issue_description=None,
+                           city=[{"state": "provided", "value": "Chicago", "evidence": "Chicago"}]),
+             "turn_id": "turn-2", "question_event_ids": [], "close_basis": None,
+             "close_evidence": None},
+        ]
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(json.loads(request.content)["input"]))
+            return result([{"type": "output_text", "text": json.dumps({"observations": items}),
+                           "annotations": []}])
+
+        async with interpreter(handler) as client:
+            values = await client.interpret_batch(sources)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual([item.source for item in values], list(sources))
+        self.assertEqual(values[0].question_event_ids, ("question",))
+        self.assertEqual(values[1].observation.city[0].value, "Chicago")
+        self.assertEqual(len(requests[0]["fresh_episodes"]), 2)
+        for invalid, reason in (
+            (items[:1], SemanticFailureReason.COVERAGE),
+            ([items[0], items[0]], SemanticFailureReason.COVERAGE),
+            ([{**items[0], "question_event_ids": ["invented"]}, items[1]],
+             SemanticFailureReason.QUESTION_PROVENANCE),
+        ):
+            with self.subTest(invalid=invalid):
+                async with interpreter(lambda request, invalid=invalid: result([
+                    {"type": "output_text", "text": json.dumps({"observations": invalid}),
+                     "annotations": []},
+                ])) as client:
+                    with self.assertRaises(SemanticInferenceError) as error:
+                        await client.interpret_batch(sources)
+                    self.assertEqual(error.exception.reason, reason)
+
+    async def test_model_sees_one_short_id_per_entry_and_citations_are_restored(self):
+        question = ConversationEntry(
+            "assistant", "q", ("question-1", "question-2"), "Anything else?", 1, 3, 2, 0, 50,
+        )
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "No thanks", 1, 3, 2, 100, 150,
+        )
+        source = replace(
+            self.source, event_driven=True, utterance=reply.text, conversation=(question, reply),
+        )
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(json.loads(request.content)["input"]))
+            return text_result(observation(
+                intent=None, issue_description=None, close_decision="finish",
+                consecutive_off_topic_turns=0, question_event_ids=["e1"],
+                close_basis="question", close_evidence="No thanks", answer_event_ids=["e2"],
+            ))
+
+        async with interpreter(handler) as client:
+            result = await client.interpret(source)
+        self.assertEqual(
+            [entry["event_ids"] for entry in requests[0]["conversation"]], [["e1"], ["e2"]],
+        )
+        self.assertEqual(requests[0]["fresh_episodes"][0]["event_ids"], ["e2"])
+        self.assertEqual(result.question_event_ids, ("question-1",))
+        self.assertEqual(result.answer_start_ms, 100)
+
+    async def test_close_ignores_replayed_address_and_wrapped_quote_but_not_invented_evidence(self):
+        earlier = ConversationEntry(
+            "caller", "earlier", ("earlier-1",), "I'm at 100 Oak Street", 1, 3, 2, 0, 50,
+        )
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "No, I'm done", 1, 3, 2, 100, 150,
+        )
+        source = replace(
+            self.source, event_driven=True, utterance=reply.text, conversation=(earlier, reply),
+        )
+
+        def close(address_evidence):
+            return text_result(observation(
+                intent=None, issue_description=None, close_decision="finish",
+                consecutive_off_topic_turns=0, question_event_ids=[],
+                close_basis="explicit", close_evidence="\u201cI'm done\u201d",
+                answer_event_ids=["e2"],
+                city=[], street_name=[], street_number=[
+                    {"value": "100", "state": "provided", "match": "matched",
+                     "evidence": address_evidence},
+                ],
+            ))
+
+        async with interpreter(lambda request: close('"100 Oak Street"')) as client:
+            result = await client.interpret(source)
+        self.assertEqual(result.observation.close_decision, "finish")
+        self.assertEqual(result.observation.street_number, [])
+        async with interpreter(lambda request: close("100 Elm Street")) as client:
+            with self.assertRaises(SemanticInferenceError):
+                await client.interpret(source)
+
+    async def test_native_close_accepts_partial_question_citations_but_preserves_provenance(self):
+        question = ConversationEntry(
+            "assistant", "status-and-question", tuple(f"question-{i}" for i in range(31)),
+            "Your order is received. Is there anything else I can help you with?",
+            1, 3, 2, 25600, 39000,
+        )
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "No, thank you",
+            1, 3, 2, 42200, 43200,
+        )
+        fields = observation(
+            intent=None, issue_description=None, close_decision="finish",
+            consecutive_off_topic_turns=0, question_event_ids=["question-29", "question-30"],
+            close_basis="question", close_evidence=reply.text,
+            answer_event_ids=list(reply.event_ids),
+        )
+        cases = (
+            (question, fields["question_event_ids"], True),
+            (question, ["question-29", "invented"], False),
+            (question, ["question-29", "question-29"], False),
+            (question, ["event-1"], False),
+            (replace(question, generation=0), fields["question_event_ids"], False),
+            (replace(question, issue_revision=1), fields["question_event_ids"], False),
+            (replace(question, workflow_revision=2), fields["question_event_ids"], False),
+            (replace(question, end_ms=42200), fields["question_event_ids"], False),
+        )
+        for entry, citations, valid in cases:
+            with self.subTest(entry=entry, citations=citations):
+                source = replace(
+                    self.source, event_driven=True, utterance=reply.text,
+                    request_revision=3, conversation=(entry, reply),
+                )
+                async with interpreter(lambda _, citations=citations: text_result({
+                    **fields, "question_event_ids": citations,
+                })) as client:
+                    if valid:
+                        result = await client.interpret(source)
+                        self.assertEqual(result.observation.close_decision, "finish")
+                        self.assertEqual(result.question_end_ms, 39000)
+                        self.assertEqual(result.answer_start_ms, 42200)
+                    else:
+                        with self.assertRaises(SemanticInferenceError) as error:
+                            await client.interpret(source)
+                        self.assertEqual(
+                            error.exception.reason, SemanticFailureReason.QUESTION_PROVENANCE,
+                        )
+
+    async def test_closing_quote_allows_punctuation_spacing_without_changing_words(self):
+        for text, valid in (
+            (" No , thank you", True),
+            ("No,\nthank you", True),
+            ("Yes, thank you", False),
+            ("No, thankyou", False),
+            ("No one, thank you", False),
+        ):
+            with self.subTest(text=text):
+                source = replace(
+                    self.source, event_driven=True, utterance=text,
+                    conversation=(
+                        ConversationEntry(
+                            "assistant", "question", ("question",),
+                            "Is there anything else I can help you with?", 1, 3, 2, 0, 100,
+                        ),
+                        ConversationEntry(
+                            "caller", "reply", self.source.transcript_event_ids, text,
+                            1, 3, 2, 200, 300,
+                        ),
+                    ),
+                )
+                fields = observation(
+                    intent=None, issue_description=None, close_decision="finish",
+                    consecutive_off_topic_turns=0, question_event_ids=["question"],
+                    close_basis="question", close_evidence="No, thank you",
+                    answer_event_ids=list(source.transcript_event_ids),
+                )
+                async with interpreter(lambda _, fields=fields: text_result(fields)) as client:
+                    if valid:
+                        result = await client.interpret(source)
+                        self.assertEqual(result.observation.close_decision, "finish")
+                    else:
+                        with self.assertRaises(SemanticInferenceError) as error:
+                            await client.interpret(source)
+                        self.assertEqual(
+                            error.exception.reason, SemanticFailureReason.CLOSING_PROVENANCE,
+                        )
+
+    async def test_close_context_does_not_replace_missing_question_citations(self):
+        source = replace(
+            self.source, event_driven=True, utterance="No, thank you", expected_answer="close",
+            checkpoint="close",
+            workflow_context=WorkflowContext(
+                "call_close", True, False, False, False,
+                last_completed_operation="status_result_supplied",
+            ),
+            conversation=(
+                ConversationEntry(
+                    "assistant", "question", ("question",), "Anything else?",
+                    1, 3, 2, 0, 100,
+                ),
+                ConversationEntry(
+                    "caller", "reply", self.source.transcript_event_ids, "No, thank you",
+                    1, 3, 2, 200, 300,
+                ),
+            ),
+        )
+        fields = observation(
+            intent=None, issue_description=None, close_decision="finish",
+            consecutive_off_topic_turns=0, question_event_ids=[],
+            answer_event_ids=list(source.transcript_event_ids),
+            close_basis="question", close_evidence=source.utterance,
+        )
+        async with interpreter(lambda _: text_result(fields)) as client:
+            with self.assertRaises(SemanticInferenceError) as error:
+                await client.interpret(source)
+        self.assertEqual(error.exception.reason, SemanticFailureReason.CLOSING_PROVENANCE)
+
+    async def test_question_rejection_logs_timing_boundaries_without_speech(self):
+        source = replace(
+            self.source, utterance="Private caller words", transcript_event_ids=("event-1",),
+            conversation=(
+                ConversationEntry(
+                    "assistant", "q", ("question",), "Private question words", 1, 3, 2, 0, 100,
+                ),
+                ConversationEntry(
+                    "caller", "turn-1", ("event-1",), "Private caller words", 1, 3, 2, 100, 150,
+                ),
+            ),
+        )
+        payload = {"observations": [{
+            **observation(intent=None, issue_description=None),
+            "turn_id": "turn-1", "question_event_ids": ["question"],
+            "close_basis": None, "close_evidence": None,
+        }]}
+        async with interpreter(lambda request: result([
+            {"type": "output_text", "text": json.dumps(payload), "annotations": []},
+        ])) as client:
+            with (
+                self.assertLogs("surecall_gateway.semantic", level="DEBUG") as logs,
+                self.assertRaises(SemanticInferenceError) as error,
+            ):
+                await client.interpret(source)
+        self.assertEqual(error.exception.reason, SemanticFailureReason.QUESTION_PROVENANCE)
+        logged = "\n".join(logs.output)
+        self.assertIn("question_count=1 matched_question_ids=1", logged)
+        self.assertIn("caller_start_ms=100 latest_question_end_ms=100", logged)
+        self.assertNotIn("Private caller words", logged)
+        self.assertNotIn("Private question words", logged)
+
+    async def test_unavailable_full_context_prevents_routine_api_start(self):
+        async with interpreter(lambda request: self.fail("unexpected request")) as client:
+            with self.assertRaisesRegex(SemanticInferenceError, "context is unavailable"):
+                await client.interpret(replace(self.source, context_available=False))
+
+    async def test_incomplete_batch_preserves_danger_but_never_routine_success(self):
+        other = replace(self.source, turn_id="turn-2", utterance="There is smoke")
+        fields = {"observations": [
+            {"turn_id": "turn-2", "safety": "danger", "safety_evidence": "smoke"},
+        ]}
+        async with interpreter(lambda request: result([
+            {"type": "output_text", "text": json.dumps(fields), "annotations": []},
+        ])) as client:
+            values = await client.interpret_batch((self.source, other))
+        self.assertTrue(all(item.observation is None for item in values))
+        self.assertEqual(values[1].hazard_evidence, "smoke")
+
+    async def test_capacity_timeout_and_cancellation_record_no_model_request(self):
+        for outcome in ("timeout", "cancelled"):
+            with self.subTest(outcome=outcome):
+                exporter = InMemorySpanExporter()
+                provider = TracerProvider()
+                provider.add_span_processor(SimpleSpanProcessor(exporter))
+                telemetry = GatewayTelemetry(provider.get_tracer("test.gateway"))
+                requests = []
+
+                def handler(request, requests=requests):
+                    requests.append(request)
+                    return text_result(observation())
+
+                try:
+                    async with interpreter(
+                        handler,
+                        telemetry=telemetry,
+                        max_concurrency=1,
+                        timeout=0.01 if outcome == "timeout" else 30,
+                    ) as client:
+                        await client._semaphore.acquire()
+                        task = asyncio.create_task(
+                            client.interpret(replace(self.source, call_id="0123456789abcdef"))
+                        )
+                        try:
+                            if outcome == "cancelled":
+                                async with asyncio.timeout(1):
+                                    while not client._semaphore._waiters:
+                                        await asyncio.sleep(0)
+                                task.cancel()
+                                with self.assertRaises(asyncio.CancelledError):
+                                    await task
+                            else:
+                                with self.assertRaisesRegex(SemanticInferenceError, "timed out"):
+                                    await task
+                        finally:
+                            client._semaphore.release()
+                    span = exporter.get_finished_spans()[0]
+                    self.assertEqual(requests, [])
+                    self.assertEqual(
+                        span.attributes.get("surecall.inference.request_started"), False
+                    )
+                    self.assertEqual(
+                        span.attributes.get("surecall.inference.capacity_wait_outcome"), outcome
+                    )
+                    self.assertGreater(span.attributes["surecall.inference.capacity_wait_ms"], 0)
+                    self.assertNotIn("surecall.inference.request_ms", span.attributes)
+                finally:
+                    provider.shutdown()
+
+    async def test_failed_started_request_has_distinct_local_and_optional_span_attribution(self):
+        for enabled in (False, True):
+            with self.subTest(telemetry=enabled):
+                exporter = InMemorySpanExporter()
+                provider = TracerProvider()
+                provider.add_span_processor(SimpleSpanProcessor(exporter))
+                telemetry = (
+                    GatewayTelemetry(provider.get_tracer("test.gateway")) if enabled else None
+                )
+                requests = []
+
+                def handler(request, requests=requests):
+                    requests.append(request)
+                    return httpx2.Response(
+                        429, json={"error": {"message": "synthetic limit", "type": "rate_limit"}}
+                    )
+
+                try:
+                    with self.assertLogs("surecall_gateway.semantic", level="DEBUG") as logs:
+                        async with interpreter(handler, telemetry=telemetry) as client:
+                            with self.assertRaisesRegex(
+                                SemanticInferenceError, "service request failed"
+                            ):
+                                await client.interpret(
+                                    replace(self.source, call_id="0123456789abcdef")
+                                )
+                    self.assertEqual(len(requests), 1)
+                    output = "\n".join(logs.output)
+                    self.assertEqual(output.count("Semantic model request started:"), 1)
+                    self.assertIn("outcome=acquired", output)
+                    self.assertIn("request_started=True", output)
+                    self.assertIn("request_ms=", output)
+                    self.assertNotIn("request_ms=None", output)
+                    self.assertNotIn(self.source.utterance, output)
+                    spans = exporter.get_finished_spans()
+                    if enabled:
+                        self.assertEqual(len(spans), 1)
+                        self.assertTrue(spans[0].attributes["surecall.inference.request_started"])
+                        self.assertEqual(spans[0].attributes["surecall.outcome"], "error")
+                        self.assertGreaterEqual(
+                            spans[0].attributes["surecall.inference.request_ms"], 0
+                        )
+                    else:
+                        self.assertEqual(spans, ())
+                finally:
+                    provider.shutdown()
+
     async def test_runtime_schema_matches_versioned_agent_definition(self):
         path = Path(__file__).resolve().parents[1] / "voice/semantic-observer-schema.json"
-        self.assertEqual(json.loads(path.read_text()), SemanticObservation.model_json_schema())
+        self.assertEqual(json.loads(path.read_text()), to_strict_json_schema(SemanticBatch))
 
     def test_contextual_short_answer_rules_are_explicit(self):
         path = Path(__file__).resolve().parents[1] / "voice/semantic-observer.yaml"
@@ -85,9 +550,32 @@ class GatewaySemanticTests(unittest.IsolatedAsyncioTestCase):
             'safety: "No" or "No." means no_danger',
             'review: "No" or "No." means the description is approved',
             'sms: "Yes" or "Yes." means accept text updates',
-            'close: "No" or "No." means finish',
+            "A clear refusal of further help",
         ):
             self.assertIn(phrase, instructions)
+
+    async def test_checkpoint_is_context_not_caller_evidence(self):
+        payloads = []
+
+        def handler(request):
+            payloads.append(json.loads(request.content))
+            return text_result(observation(safety="no_danger", safety_evidence="No"))
+
+        async with interpreter(handler) as client:
+            response = await client.interpret(
+                replace(
+                    self.source,
+                    utterance="No",
+                    expected_answer="safety",
+                    checkpoint="safety",
+                    question_sequence=100,
+                )
+            )
+        supplied = json.loads(payloads[0]["input"])
+        self.assertEqual(supplied["fresh_episodes"][0]["expected_response"], "safety")
+        self.assertEqual(supplied["fresh_episodes"][0]["caller_utterance"], "No")
+        self.assertEqual(supplied["fresh_episodes"][0]["checkpoint"], "safety")
+        self.assertEqual(response.observation.safety_evidence, "No")
 
     async def test_address_negation_conflict_and_uncertainty_remain_distinct(self):
         utterance = "Not 101; it is 100. Maybe the city is Chicago."
@@ -182,9 +670,13 @@ class GatewaySemanticTests(unittest.IsolatedAsyncioTestCase):
     async def test_result_preserves_source_and_uses_pinned_project_request(self):
         def handle(request):
             body = json.loads(request.content)
-            self.assertEqual(body["input"], self.source.utterance)
+            self.assertEqual(
+                json.loads(body["input"])["fresh_episodes"][0]["caller_utterance"],
+                self.source.utterance,
+            )
             self.assertFalse(body["store"])
             self.assertEqual(body["max_output_tokens"], 4096)
+            self.assertNotIn("reasoning", body)
             self.assertNotIn("text", body)
             self.assertEqual(
                 body["agent_reference"],
@@ -207,10 +699,8 @@ class GatewaySemanticTests(unittest.IsolatedAsyncioTestCase):
 
         def handle(request):
             payload = json.loads(json.loads(request.content)["input"])
-            self.assertEqual(
-                payload,
-                {"expected_response": "safety", "caller_utterance": source.utterance},
-            )
+            self.assertEqual(payload["fresh_episodes"][0]["expected_response"], "safety")
+            self.assertEqual(payload["fresh_episodes"][0]["caller_utterance"], source.utterance)
             return text_result(observation(safety="no_danger", safety_evidence="No"))
 
         async with interpreter(handle) as client:
@@ -232,9 +722,13 @@ class GatewaySemanticTests(unittest.IsolatedAsyncioTestCase):
                 replace(self.source, expected_answer=invalid)
 
     async def test_project_interpreter_owns_client_and_disables_retries(self):
+        def handler(request):
+            self.assertNotIn("reasoning", json.loads(request.content))
+            return text_result(observation())
+
         async with (
             httpx2.AsyncClient(
-                transport=httpx2.MockTransport(lambda request: text_result(observation()))
+                transport=httpx2.MockTransport(handler)
             ) as http,
             AIProjectClient(
                 endpoint="https://example.services.ai.azure.com/api/projects/demo",
@@ -242,37 +736,115 @@ class GatewaySemanticTests(unittest.IsolatedAsyncioTestCase):
             ) as project,
         ):
             get_client = project.get_openai_client
-            with patch.object(
-                project,
-                "get_openai_client",
-                side_effect=lambda **kwargs: get_client(http_client=http, **kwargs),
-            ) as create:
+            with (
+                patch.object(
+                    project.agents, "get_version",
+                    AsyncMock(return_value=AgentVersionDetails(definition=PromptAgentDefinition(
+                        model="synthetic", reasoning=Reasoning(effort="none"),
+                    ))),
+                ) as get_version,
+                patch.object(
+                    project,
+                    "get_openai_client",
+                    side_effect=lambda **kwargs: get_client(http_client=http, **kwargs),
+                ) as create,
+            ):
                 async with project_interpreter(
-                    project, agent_name="policy", agent_version="6"
+                    project, agent_name="policy", agent_version="6", reasoning_effort="none"
                 ) as client:
                     result = await client.interpret(self.source)
                 create.assert_called_once_with(max_retries=0)
+                get_version.assert_awaited_once_with(agent_name="policy", agent_version="6")
         self.assertEqual(result.observation.intent, "new_issue")
+
+    async def test_project_interpreter_rejects_unpublished_or_mismatched_reasoning(self):
+        definitions = (
+            PromptAgentDefinition(model="synthetic"),
+            PromptAgentDefinition(model="synthetic", reasoning=Reasoning(effort="high")),
+        )
+        for definition in definitions:
+            with self.subTest(definition=definition):
+                async with AIProjectClient(
+                    endpoint="https://example.services.ai.azure.com/api/projects/demo",
+                    credential=SyntheticCredential(),
+                ) as project:
+                    with (
+                        patch.object(
+                            project.agents, "get_version",
+                            AsyncMock(return_value=AgentVersionDetails(definition=definition)),
+                        ),
+                        patch.object(project, "get_openai_client") as create,
+                    ):
+                        with self.assertRaisesRegex(ValueError, "published reasoning effort"):
+                            async with project_interpreter(
+                                project, agent_name="policy", agent_version="6",
+                                reasoning_effort="low",
+                            ):
+                                self.fail("mismatched configuration must fail before inference")
+                        create.assert_not_called()
+
+    async def test_service_rejection_logs_metadata_without_response_content(self):
+        def handler(request):
+            return httpx2.Response(400, json={"error": {
+                "code": "invalid_payload", "param": "reasoning",
+                "message": "private-response-content",
+            }})
+
+        async with interpreter(handler) as client:
+            with (
+                self.assertLogs("surecall_gateway.semantic", level="WARNING") as logs,
+                self.assertRaises(SemanticInferenceError),
+            ):
+                await client.interpret(self.source)
+        diagnostic = "\n".join(logs.output)
+        self.assertIn("status=400", diagnostic)
+        self.assertIn("code=invalid_payload", diagnostic)
+        self.assertIn("param=reasoning", diagnostic)
+        self.assertNotIn("private-response-content", diagnostic)
 
     async def test_synthetic_trace_omits_transcript_and_observation(self):
         exporter = InMemorySpanExporter()
         provider = TracerProvider()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         telemetry = GatewayTelemetry(provider.get_tracer("test.gateway"))
-        test_source = replace(self.source, call_id="0123456789abcdef")
+        test_source = replace(
+            self.source, call_id="0123456789abcdef", checkpoint="safety", question_sequence=100
+        )
+
+        def handler(request):
+            payload = text_result(observation()).json()
+            payload["usage"] = {
+                "input_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 90},
+                "output_tokens": 20,
+                "output_tokens_details": {"reasoning_tokens": 10},
+                "total_tokens": 120,
+            }
+            return httpx2.Response(200, json=payload)
+
         try:
-            async with interpreter(
-                lambda request: text_result(observation()), telemetry=telemetry
-            ) as client:
+            async with interpreter(handler, telemetry=telemetry) as client:
                 await client.interpret(test_source)
             spans = exporter.get_finished_spans()
             self.assertEqual(len(spans), 1)
             self.assertEqual(spans[0].attributes["surecall.outcome"], "success")
             self.assertEqual(
-                spans[0].attributes["surecall.schema.version"], "semantic-observation/v2"
+                spans[0].attributes["surecall.schema.version"], "semantic-observation/v4"
             )
             self.assertNotIn(test_source.utterance, str(spans[0].attributes))
             self.assertNotIn("Wacker", str(spans[0].attributes))
+            self.assertEqual(spans[0].attributes["surecall.checkpoint"], "safety")
+            self.assertEqual(spans[0].attributes["surecall.question.sequence_ms"], 100)
+            self.assertEqual(spans[0].attributes["gen_ai.usage.input_tokens"], 100)
+            self.assertEqual(spans[0].attributes["gen_ai.usage.cache_read.input_tokens"], 90)
+            self.assertEqual(spans[0].attributes["gen_ai.usage.output_tokens"], 20)
+            self.assertEqual(spans[0].attributes["surecall.inference.reasoning_tokens"], 10)
+            self.assertEqual(spans[0].attributes["gen_ai.request.reasoning_effort"], "low")
+            self.assertGreaterEqual(spans[0].attributes["surecall.inference.capacity_wait_ms"], 0)
+            self.assertTrue(spans[0].attributes["surecall.inference.request_started"])
+            self.assertEqual(
+                spans[0].attributes["surecall.inference.capacity_wait_outcome"], "acquired"
+            )
         finally:
             provider.shutdown()
 

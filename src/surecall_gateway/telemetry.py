@@ -6,9 +6,11 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from azure.monitor.opentelemetry.exporter import AzureMonitorTraceExporter
 from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import Span, Status, StatusCode, Tracer
@@ -18,8 +20,11 @@ SCHEMA_VERSION = "gateway-telemetry/v1"
 _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
 _SAFE_SPAN_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _CALL_ID = re.compile(r"^[0-9a-f]{16}$")
-_TURN_ID = re.compile(r"^turn-[1-9][0-9]{0,7}$")
+_TURN_ID = re.compile(r"^(?:turn-[1-9][0-9]{0,7}|checkpoint-[0-9a-f]{24})$")
 _OUTCOMES = frozenset({"success", "error", "cancelled", "timeout", "not_found", "pending"})
+_CHECKPOINTS = frozenset(
+    {"intent", "address", "description", "safety", "review", "sms", "order", "close", "handoff"}
+)
 
 
 def _safe_version(value: str | None, attribute: str) -> str | None:
@@ -28,6 +33,30 @@ def _safe_version(value: str | None, attribute: str) -> str | None:
     if not _SAFE_TOKEN.fullmatch(value):
         raise ValueError(f"{attribute} must be a bounded opaque version token")
     return value
+
+
+# Follows the call into every task it starts.
+_CALL_SCOPE: ContextVar[tuple[GatewayTelemetry, str | None] | None] = ContextVar(
+    "surecall_call_scope", default=None
+)
+
+
+@contextmanager
+def scoped_span(
+    name: str, *, delegation_id: str | None = None, directive: str | None = None
+) -> Iterator[Span]:
+    """Record a span within the current call; a no-op outside one."""
+    scope = _CALL_SCOPE.get()
+    if scope is None:
+        yield trace.INVALID_SPAN
+        return
+    with scope[0].span(name) as span:
+        # Provider values are omitted rather than failing the call.
+        if delegation_id is not None and _SAFE_TOKEN.fullmatch(delegation_id):
+            span.set_attribute("surecall.delegation.id", delegation_id)
+        if directive is not None and _SAFE_TOKEN.fullmatch(directive):
+            span.set_attribute("surecall.directive", directive)
+        yield span
 
 
 class GatewayTelemetry:
@@ -49,6 +78,18 @@ class GatewayTelemetry:
         return self._tracer is not None
 
     @contextmanager
+    def call(self, *, call_id: str, conversation_id: object) -> Iterator[Span]:
+        """Root one trace for a call and tag its spans with the Live session ID."""
+        if not isinstance(conversation_id, str) or not _SAFE_TOKEN.fullmatch(conversation_id):
+            conversation_id = None
+        token = _CALL_SCOPE.set((self, conversation_id))
+        try:
+            with self.span("gateway.call", call_id=call_id) as span:
+                yield span
+        finally:
+            _CALL_SCOPE.reset(token)
+
+    @contextmanager
     def span(
         self,
         name: str,
@@ -61,6 +102,8 @@ class GatewayTelemetry:
         agent_version: str | None = None,
         model_version: str | None = None,
         schema_version: str = SCHEMA_VERSION,
+        checkpoint: str | None = None,
+        question_sequence: int | None = None,
     ) -> Iterator[Span]:
         if not _SAFE_SPAN_NAME.fullmatch(name):
             raise ValueError("span name must be a bounded telemetry name")
@@ -72,6 +115,12 @@ class GatewayTelemetry:
             raise ValueError("call_id must be a generated diagnostic ID")
         if turn_id is not None and not _TURN_ID.fullmatch(turn_id):
             raise ValueError("turn_id must be a generated turn ID")
+        if checkpoint is not None and checkpoint not in _CHECKPOINTS:
+            raise ValueError("checkpoint must be a known workflow checkpoint")
+        if question_sequence is not None and (
+            type(question_sequence) is not int or question_sequence < 0
+        ):
+            raise ValueError("question_sequence must be a non-negative integer")
 
         if self._tracer is None:
             yield trace.INVALID_SPAN
@@ -84,10 +133,17 @@ class GatewayTelemetry:
         }
         if call_id is not None:
             attributes["surecall.call.id"] = call_id
+        scope = _CALL_SCOPE.get()
+        if scope is not None and scope[1] is not None:
+            attributes["gen_ai.conversation.id"] = scope[1]
         if turn_id is not None:
             attributes["surecall.turn.id"] = turn_id
         if turn_index is not None:
             attributes["surecall.turn.index"] = turn_index
+        if checkpoint is not None:
+            attributes["surecall.checkpoint"] = checkpoint
+        if question_sequence is not None:
+            attributes["surecall.question.sequence_ms"] = question_sequence
         if outcome is not None:
             attributes["surecall.outcome"] = outcome
         if agent_name is not None:
@@ -146,9 +202,12 @@ def create_gateway_telemetry(
         return GatewayTelemetry()
 
     if provider is None:
-        provider = TracerProvider()
+        provider = TracerProvider(resource=Resource.create({"service.name": "surecall-gateway"}))
         exporter = AzureMonitorTraceExporter.from_connection_string(
-            connection_string.strip(), disable_offline_storage=True
+            connection_string.strip(),
+            disable_offline_storage=True,
+            # The exporter otherwise reads the resource from the unset global provider.
+            tracer_provider=provider,
         )
         provider.add_span_processor(BatchSpanProcessor(exporter))
         owns_provider = True

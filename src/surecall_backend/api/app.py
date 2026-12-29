@@ -118,6 +118,7 @@ class OperatorOrderInput(BaseModel):
     woId: str = Field(max_length=100)
     description: str = Field(max_length=512)
     status: str = Field(max_length=80)
+    notes: str = Field(default="", max_length=512)
 
 
 class OperatorOrderUpdate(BaseModel):
@@ -125,6 +126,7 @@ class OperatorOrderUpdate(BaseModel):
 
     description: str = Field(max_length=512)
     status: str = Field(max_length=80)
+    notes: str | None = Field(default=None, max_length=512)
 
 
 def create_app(
@@ -158,10 +160,6 @@ def create_app(
             ):
                 return await call_next(request)
             if authorizer is None:
-                if is_call_context:
-                    return JSONResponse(
-                        {"detail": "Authenticated gateway access required"}, status_code=403
-                    )
                 try:
                     loopback = bool(
                         request.client and ipaddress.ip_address(request.client.host).is_loopback
@@ -173,6 +171,12 @@ def create_app(
                     for header in ("forwarded", "x-forwarded-for", "x-forwarded-proto", "x-real-ip")
                 )
                 if not loopback or forwarded:
+                    return JSONResponse({"detail": "Local access only"}, status_code=403)
+                if is_call_context and (
+                    request.url.hostname != "127.0.0.1"
+                    or "origin" in request.headers
+                    or "referer" in request.headers
+                ):
                     return JSONResponse({"detail": "Local access only"}, status_code=403)
             else:
                 header = request.headers.get("authorization", "")
@@ -313,6 +317,12 @@ def create_app(
         revision = store.latch_call_hazard(str(payload.callContextId), payload.providerConnectionId)
         return {"outcome": "latched", "revision": revision}
 
+    @app.post("/api/call-context/reference-address")
+    def reference_call_address(payload: CallStatusInput) -> dict[str, str]:
+        return store.reference_call_address(
+            str(payload.callContextId), payload.providerConnectionId, payload.revision
+        )
+
     @app.post("/api/call-context/verify-address")
     def verify_call_address(payload: CallAddressInput) -> dict[str, object]:
         return store.verify_call_address(
@@ -442,7 +452,9 @@ def create_app(
 
     @app.post("/api/callers/{phone}/work-orders", status_code=201)
     def create_operator_order(phone: str, payload: OperatorOrderInput) -> dict[str, object]:
-        return store.create_operator_order(phone, payload.woId, payload.description, payload.status)
+        return store.create_operator_order(
+            phone, payload.woId, payload.description, payload.status, payload.notes
+        )
 
     @app.get("/api/work-orders")
     def list_orders() -> list[dict[str, object]]:
@@ -461,7 +473,9 @@ def create_app(
 
     @app.put("/api/work-orders/{order_id}")
     def update_operator_order(order_id: str, payload: OperatorOrderUpdate) -> dict[str, object]:
-        return store.update_operator_order(order_id, payload.description, payload.status)
+        return store.update_operator_order(
+            order_id, payload.description, payload.status, payload.notes
+        )
 
     @app.delete("/api/work-orders/{order_id}", status_code=204)
     def delete_operator_order(order_id: str) -> Response:
