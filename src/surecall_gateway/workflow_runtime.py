@@ -137,6 +137,8 @@ class WorkflowRuntime:
         self._pending_checkpoint_id: str | None = None
         self._request_revision = 0
         self._last_completed_operation: str | None = None
+        # Open orders that already cover an issue the caller tried to report.
+        self._existing_order_ids: tuple[str, ...] = ()
         self._order_matcher = order_matcher
         self._call_context = call_context
         self._address_changed = asyncio.Event()
@@ -613,7 +615,10 @@ class WorkflowRuntime:
             logger.debug(
                 "Status selection completed: call=%s outcome=default_order", expected.call_id,
             )
-            return orders[0]
+            return next(
+                (order for order in orders if order.order_id in self._existing_order_ids),
+                orders[0],
+            )
         if 1 <= len(selected.strip()) <= 100:
             # A spoken ID can arrive as "4827 3190" or "4827-3190".
             wanted = "".join(filter(str.isalnum, selected)).casefold()
@@ -674,6 +679,9 @@ class WorkflowRuntime:
             await self._directives.status(
                 expected, allowed=lambda: context.status_available, order=selected,
                 orders=self._status_orders,
+                already_open=(
+                    selected is not None and selected.order_id in self._existing_order_ids
+                ),
             ),
             True,
         )
@@ -1585,6 +1593,14 @@ class WorkflowRuntime:
                     if snapshot.intake.description and not snapshot.intake.safety_cleared:
                         directive = Directive.SAFETY_QUESTION
                     elif snapshot.intake.duplicate is DuplicateResult.DUPLICATE:
+                        if self._automatic_status and self._intake_coordinator is not None:
+                            self._existing_order_ids = self._intake_coordinator.matched_order_ids
+                            try:
+                                await self.workflow.show_existing_order(snapshot.revision)
+                            except ValueError:
+                                if self.workflow.snapshot == snapshot:
+                                    raise
+                            continue
                         directive = Directive.DUPLICATE
                     elif (
                         self._intake_coordinator is not None
@@ -1729,6 +1745,7 @@ class WorkflowRuntime:
                                     )
                                 if sent:
                                     last_created_change = snapshot.change_number
+                                    self._existing_order_ids = ()
                                     self._last_completed_operation = "order_creation_reported"
                                     if self._on_normal_close is not None:
                                         try:

@@ -58,6 +58,13 @@ class SafetyQuestionEvidenceTests(unittest.TestCase):
         self.assertTrue(answer_follows_question(question, candidate, 3))
         self.assertFalse(answer_follows_question(question, candidate, 4))
 
+    def test_question_with_a_lead_in_is_recognised(self):
+        question = self.feed({
+            "delta": "For 100 Oak Street, " + SAFETY_QUESTION[0].lower() + SAFETY_QUESTION[1:],
+            "start_ms": 1200, "end_ms": 3000,
+        })
+        self.assertIsNotNone(question)
+
     def test_prior_or_interrupted_question_and_barge_in_do_not_clear_gate(self):
         self.assertIsNone(
             self.feed(

@@ -513,6 +513,19 @@ class CallWorkflow:
             expected, expected.workflow_revision + 1, expected.issue_revision, record
         )
 
+    async def show_existing_order(self, expected: ObservationRevision) -> None:
+        """Leave intake for the status flow when an open order already covers the issue."""
+
+        def show() -> None:
+            self._require_intake()
+            if self._intake.snapshot.duplicate is not DuplicateResult.DUPLICATE:
+                raise ValueError("no existing order covers this issue")
+            self._phase = WorkflowPhase.STATUS
+
+        await self._observations.transition(
+            expected, expected.workflow_revision + 1, expected.issue_revision, show
+        )
+
     async def record_review_prompt(
         self, expected: ObservationRevision, evidence: QuestionEvidence
     ) -> None:

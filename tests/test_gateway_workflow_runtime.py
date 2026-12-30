@@ -1881,6 +1881,89 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self.stop(runtime, task)
 
+    async def test_duplicate_issue_reports_matched_order_then_closes(self):
+        store = TableStore(FakeTable())
+        store.create_caller(
+            "12045550100", "TEST-1", "Demo Caller",
+            streetNumber="100", streetName="Wacker Drive", municipality="Chicago",
+        )
+        store.create_operator_order("12045550100", "20000001", "Running slowly", "OPEN")
+        store.create_operator_order("12045550100", "20000002", "Lights broken", "OPEN")
+        app = create_app(store, authorizer=FakeAuthorizer())
+        mcp = McpConnectivityClient(
+            "https://backend.example/mcp", "api://backend/.default", Credential(),
+            transport=httpx.ASGITransport(app=app),
+        )
+        self.call.greeting_outcome = "matched"
+        self.call.trusted_caller_phone = "+12045550100"
+        matcher = AsyncMock(spec=OrderMatcher)
+        matcher.match.return_value = OrderMatch(outcome="match", matched_order_ids=["20000001"])
+        closed = asyncio.Event()
+
+        async def finish(snapshot):
+            closed.set()
+
+        text = "100 Chicago elevator slow"
+        runtime = WorkflowRuntime(
+            self.call,
+            FixtureInterpreter({
+                text: observation(
+                    intent="new_issue", issue_description="Elevator running slowly",
+                    street_number=[{"state": "provided", "value": "100", "evidence": "100"}],
+                    city=[{"state": "provided", "value": "Chicago", "evidence": "Chicago"}],
+                ),
+                "Nobody is hurt": observation(
+                    intent=None, issue_description=None,
+                    safety="no_danger", safety_evidence="Nobody is hurt",
+                ),
+                "No thanks": observation(
+                    intent=None, issue_description=None, close_decision="finish",
+                ),
+            }),
+            self.send, on_hazard=self.on_hazard, on_off_topic_close=self.on_off_topic,
+            settle_seconds=0.01, call_context=CallContextSession(
+                self.call, CallContextBackend(mcp),
+            ),
+            order_matcher=matcher, automatic_intake=True, automatic_status=True,
+            on_normal_close=finish,
+        )
+
+        def output(directive, text, before):
+            runtime.feed_output({
+                "type": "session.thinking.appended",
+                "client_event_id": directive["event_id"], "end_ms": before,
+            })
+            runtime.feed_output({
+                "type": "session.output_transcript.delta", "delta": text,
+                "start_ms": before + 100, "end_ms": before + 200,
+            })
+
+        task = asyncio.create_task(runtime.run())
+        try:
+            await asyncio.wait_for(self.events.get(), 1)
+            self.feed(runtime, text, start=100)
+            safety = await asyncio.wait_for(self.events.get(), 1)
+            output(safety, SAFETY_QUESTION, 1000)
+            async with asyncio.timeout(1):
+                while runtime.workflow.snapshot.intake.safety_question_sequence is None:
+                    await asyncio.sleep(0)
+            self.feed(runtime, "Nobody is hurt", start=1300)
+            report = await asyncio.wait_for(self.events.get(), 1)
+            self.assertIn("no new one was created", report["content"])
+            self.assertIn("2 0 0 0, 0 0 0 1", report["content"])
+            closing = await asyncio.wait_for(self.events.get(), 1)
+            while CLOSE_QUESTION not in closing["content"]:
+                closing = await asyncio.wait_for(self.events.get(), 1)
+            output(closing, CLOSE_QUESTION, 2000)
+            async with asyncio.timeout(1):
+                while runtime.workflow.snapshot.close_question_sequence is None:
+                    await asyncio.sleep(0)
+            self.feed(runtime, "No thanks", start=2300)
+            await asyncio.wait_for(closed.wait(), 1)
+            self.assertEqual(len(store.list_orders()), 2)
+        finally:
+            await self.stop(runtime, task)
+
     async def test_closing_question_routes_multifact_followup_to_fresh_issue(self):
         self.call.greeting_outcome = "matched"
         self.call.trusted_caller_phone = "+12045550100"

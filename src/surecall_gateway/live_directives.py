@@ -317,12 +317,13 @@ class LiveDirectives:
         order: OpenOrder | None = None,
         choices: tuple[OpenOrder, ...] = (),
         orders: tuple[OpenOrder, ...] = (),
+        already_open: bool = False,
     ) -> bool:
         if order is not None and choices:
             raise ValueError("status cannot contain both a result and choices")
         line = None
         if order is not None:
-            instruction = "status_report"
+            instruction = "status_existing" if already_open else "status_report"
             data = self._order_details(order)
             data["today"] = datetime.now(self._order_context.timezone).date().isoformat()
             if self._street is not None:

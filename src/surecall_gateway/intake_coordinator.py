@@ -38,6 +38,7 @@ class IntakeCoordinator:
         self._text_choice: tuple[int, int, int, bool] | None = None
         self._created: tuple[int, CreatedOrder] | None = None
         self._checkpoint_matcher: Callable[[OrderMatchInput], Awaitable[OrderMatch]] | None = None
+        self.matched_order_ids: tuple[str, ...] = ()
 
     def set_checkpoint_matcher(
         self, matcher: Callable[[OrderMatchInput], Awaitable[OrderMatch]]
@@ -127,6 +128,7 @@ class IntakeCoordinator:
         }[match.outcome]
         await self._context.duplicate_result(issue, snapshot.snapshot_id, duplicate.value)
         self._require(expected)
+        self.matched_order_ids = tuple(match.matched_order_ids)
         self._bound_issue = BoundIssue(expected.intake.issue_revision, issue)
         await self._workflow.record_duplicate(expected.revision, duplicate)
         return duplicate

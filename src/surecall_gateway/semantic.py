@@ -112,7 +112,8 @@ class SemanticObservation(BaseModel):
     )
     issue_description: str | None = Field(
         description=(
-            "Specific issue details supplied in this utterance. "
+            "Concise paraphrase of the specific issue details supplied in this utterance, "
+            "without fillers or added facts. "
             "A reference to or approval of an existing description is not itself a description."
         )
     )
