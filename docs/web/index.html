@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sample calls: GPT-Live voice agent</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 1rem/1.6 system-ui, sans-serif; max-width: 44rem; margin: 0 auto; padding: 1.5rem; }
+    section { margin-top: 2.5rem; }
+    audio { width: 100%; }
+  </style>
+</head>
+<body>
+  <h1>Sample calls</h1>
+  <p>
+    Recorded calls to a demo work-order line built with GPT-Live, Microsoft Teams Phone and
+    Azure Communication Services. The agent's voice is AI-generated, and all names, addresses
+    and work orders are made up.
+  </p>
+  <p><a href="https://github.com/travisnielsen/surecall-gptlive">Source code and documentation</a></p>
+
+  <section>
+    <h2>Report a new issue</h2>
+    <p>Address check, safety question, read-back and order creation.</p>
+    <audio controls preload="metadata" src="new-issue.mp3" aria-label="Report a new issue"></audio>
+  </section>
+
+  <section>
+    <h2>Check a work order</h2>
+    <p>Status report followed by natural follow-up questions.</p>
+    <audio controls preload="metadata" src="order-status.mp3" aria-label="Check a work order"></audio>
+  </section>
+
+  <section>
+    <h2>Change your mind</h2>
+    <p>Interrupting and correcting an address or issue description.</p>
+    <audio controls preload="metadata" src="correction.mp3" aria-label="Change your mind"></audio>
+  </section>
+
+  <section>
+    <h2>Go off topic</h2>
+    <p>Redirection back to work orders.</p>
+    <audio controls preload="metadata" src="off-topic.mp3" aria-label="Go off topic"></audio>
+  </section>
+</body>
+</html>
