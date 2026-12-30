@@ -1,8 +1,9 @@
 ---
 id: "0001"
 title: Use an application-owned Teams media bridge
-status: proposed
+status: accepted
 proposed_date: "2026-12-24"
+accepted_date: "2026-12-30"
 deciders:
   - Repository Owner
 affected_components:

@@ -1,8 +1,9 @@
 ---
 id: "0002"
 title: Own GPT-Live client delegation in the application gateway
-status: proposed
+status: accepted
 proposed_date: "2026-12-24"
+accepted_date: "2026-12-30"
 deciders:
   - Repository Owner
 affected_components:
@@ -13,6 +14,9 @@ related:
   - path: docs/planning/adrs/0001-teams-media-bridge.md
     relation: informational
     note: The media bridge connects the calling path to the live session.
+  - path: docs/planning/adrs/0003-gateway-owned-call-workflow.md
+    relation: influences
+    note: Records how delegated work is interpreted and controlled.
 asr_triggers:
   - kind: security
     evidence: docs/architecture.md
@@ -62,8 +66,19 @@ Choose **GPT-Live client delegation managed by the application gateway**,
 rather than Foundry-managed agent delegation. The gateway controls call-scoped
 context and decides which authorized backend interactions are supported.
 Caller lookup is initiated from a validated telephony event, independently of
-model-requested work. The backend remains authoritative for its records; the
-gateway supplies only the minimal relevant greeting fact to the voice session.
+model-requested work. The backend remains authoritative for its records, and
+the gateway selects which facts reach the voice session and when:
+
+- **At the start of the call:** the greeting name, when the caller lookup finds
+  a single match.
+- **After the address check passes:** the verified address and, for status
+  requests, the caller's open work orders: description, status, work-order
+  number, dates and notes. Several orders are all supplied so the assistant can
+  answer follow-up questions, with less detail when they exceed a size limit.
+- **After an order is created:** its status and number.
+
+Workflow state and rules are covered by
+[ADR 0003](0003-gateway-owned-call-workflow.md).
 
 | Driver | Application-owned delegation | Foundry-managed agent |
 |---|---|---|
@@ -89,8 +104,12 @@ flowchart LR
   acknowledgment does not prove model use or caller playback, and client
   delegation does not guarantee truthful speech.
 
-A separate policy agent and enterprise workflow implementation are deferred,
-not rejected or implied by this decision.
+- **Negative:** Work-order details become model-visible after the address check,
+  which does not prove the caller's identity.
+
+A separate policy agent was not adopted for the current call workflow; see
+[ADR 0003](0003-gateway-owned-call-workflow.md). Broader enterprise policy and
+authorization remain undefined.
 
 ## Risks and Mitigations
 
