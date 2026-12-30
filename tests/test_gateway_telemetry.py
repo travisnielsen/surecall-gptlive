@@ -14,7 +14,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
-from surecall_gateway.telemetry import (
+from gateway.telemetry import (
     GatewayTelemetry,
     create_gateway_telemetry,
     scoped_span,
@@ -55,17 +55,17 @@ class GatewayTelemetryTests(unittest.TestCase):
         spans = exporter.get_finished_spans()
         self.assertEqual(len(spans), 1)
         attributes = cast(dict[str, object], spans[0].attributes)
-        self.assertEqual(attributes["surecall.call.id"], "0123456789abcdef")
-        self.assertEqual(attributes["surecall.turn.id"], "turn-456")
-        self.assertEqual(attributes["surecall.turn.index"], 2)
-        self.assertEqual(attributes["surecall.outcome"], "success")
-        self.assertEqual(attributes["surecall.agent.name"], "delegation-agent")
-        self.assertEqual(attributes["surecall.agent.version"], "2026-12")
-        self.assertEqual(attributes["surecall.model.version"], "gpt-live-v1")
-        self.assertEqual(attributes["surecall.checkpoint"], "safety")
-        self.assertEqual(attributes["surecall.question.sequence_ms"], 100)
-        self.assertEqual(attributes["surecall.schema.version"], "gateway-telemetry/v1")
-        self.assertIsInstance(attributes["surecall.latency_ms"], float)
+        self.assertEqual(attributes["app.call.id"], "0123456789abcdef")
+        self.assertEqual(attributes["app.turn.id"], "turn-456")
+        self.assertEqual(attributes["app.turn.index"], 2)
+        self.assertEqual(attributes["app.outcome"], "success")
+        self.assertEqual(attributes["app.agent.name"], "delegation-agent")
+        self.assertEqual(attributes["app.agent.version"], "2026-12")
+        self.assertEqual(attributes["app.model.version"], "gpt-live-v1")
+        self.assertEqual(attributes["app.checkpoint"], "safety")
+        self.assertEqual(attributes["app.question.sequence_ms"], 100)
+        self.assertEqual(attributes["app.schema.version"], "gateway-telemetry/v1")
+        self.assertIsInstance(attributes["app.latency_ms"], float)
         provider.shutdown()
 
     def test_call_scope_links_spans_across_tasks_in_one_trace(self):
@@ -78,7 +78,7 @@ class GatewayTelemetryTests(unittest.TestCase):
             async def delegation() -> None:
                 with scoped_span("gateway.delegation", delegation_id="item_1"):
                     with telemetry.span(
-                        "gateway.semantic.observe",
+                        "gateway.call_observer.observe",
                         turn_id="checkpoint-" + "a" * 24,
                     ):
                         pass
@@ -92,7 +92,7 @@ class GatewayTelemetryTests(unittest.TestCase):
 
         spans = {span.name: span for span in exporter.get_finished_spans()}
         self.assertEqual(
-            set(spans), {"gateway.call", "gateway.delegation", "gateway.semantic.observe"}
+            set(spans), {"gateway.call", "gateway.delegation", "gateway.call_observer.observe"}
         )
         self.assertEqual(len({span.context.trace_id for span in spans.values()}), 1)
         for span in spans.values():
@@ -102,10 +102,10 @@ class GatewayTelemetryTests(unittest.TestCase):
         provider.shutdown()
 
     def test_log_export_is_opt_in(self):
-        exporter = "surecall_gateway.telemetry.AzureMonitorLogExporter.from_connection_string"
+        exporter = "gateway.telemetry.AzureMonitorLogExporter.from_connection_string"
         with (
-            patch("surecall_gateway.telemetry.AzureMonitorTraceExporter.from_connection_string"),
-            patch("surecall_gateway.telemetry.BatchSpanProcessor"),
+            patch("gateway.telemetry.AzureMonitorTraceExporter.from_connection_string"),
+            patch("gateway.telemetry.BatchSpanProcessor"),
             patch(exporter) as make,
         ):
             create_gateway_telemetry("InstrumentationKey=synthetic").shutdown()
@@ -119,7 +119,7 @@ class GatewayTelemetryTests(unittest.TestCase):
         telemetry = create_gateway_telemetry(
             "InstrumentationKey=synthetic", provider=provider, log_provider=log_provider
         )
-        logger = logging.getLogger("surecall.gateway")
+        logger = logging.getLogger("gateway")
         self.addCleanup(telemetry.shutdown)
 
         with self.assertLogs(logger, level="INFO") as local:
@@ -144,7 +144,7 @@ class GatewayTelemetryTests(unittest.TestCase):
     def test_checkpoint_cannot_contain_caller_data(self):
         telemetry = GatewayTelemetry()
         with self.assertRaises(ValueError):
-            with telemetry.span("gateway.semantic.observe", checkpoint="100 Oak Street"):
+            with telemetry.span("gateway.call_observer.observe", checkpoint="100 Oak Street"):
                 pass
 
     def test_exception_sets_error_without_recording_exception_details(self):
@@ -159,7 +159,7 @@ class GatewayTelemetryTests(unittest.TestCase):
 
         span = exporter.get_finished_spans()[0]
         attributes = cast(dict[str, object], span.attributes)
-        self.assertEqual(attributes["surecall.outcome"], "error")
+        self.assertEqual(attributes["app.outcome"], "error")
         self.assertEqual(span.status.status_code, StatusCode.ERROR)
         self.assertFalse(span.events)
         provider.shutdown()
@@ -184,12 +184,12 @@ class GatewayTelemetryTests(unittest.TestCase):
         exporter = InMemorySpanExporter()
         connection_string = "InstrumentationKey=synthetic"
         with patch(
-            "surecall_gateway.telemetry.AzureMonitorTraceExporter.from_connection_string",
+            "gateway.telemetry.AzureMonitorTraceExporter.from_connection_string",
             return_value=exporter,
         ) as make_exporter:
             telemetry = create_gateway_telemetry(connection_string)
             with telemetry.span(
-                "gateway.semantic.observe",
+                "gateway.call_observer.observe",
                 call_id="0123456789abcdef",
                 turn_id="turn-1",
                 agent_name="intake-agent",
@@ -207,13 +207,13 @@ class GatewayTelemetryTests(unittest.TestCase):
         self.assertEqual(
             set(attributes),
             {
-                "surecall.schema.version",
-                "surecall.call.id",
-                "surecall.turn.id",
-                "surecall.agent.name",
-                "surecall.agent.version",
-                "surecall.outcome",
-                "surecall.latency_ms",
+                "app.schema.version",
+                "app.call.id",
+                "app.turn.id",
+                "app.agent.name",
+                "app.agent.version",
+                "app.outcome",
+                "app.latency_ms",
             },
         )
 

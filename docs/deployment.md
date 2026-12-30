@@ -1,28 +1,27 @@
-# Deploy and test the SureCall demo
+# Deploy and test the voice demo
 
 This guide covers Terraform-managed infrastructure and Foundry agents, Teams
-Phone, and an optional local MCP server. Run commands from the repository root.
+Phone, and local debugging. Run commands from the repository root.
 The Azure setup is a candidate and has not been validated end to end.
 
 **Demo only:** Use isolated resources, a dedicated test number, and synthetic
-data. By default the gateway provides only a narrow caller lookup and
-connectivity check. Its experimental, separately gated work-order and call
-control workflow has not been validated end to end. Prompts cannot guarantee
-safety detection, truthful speech, or that a transfer announcement is heard.
-Do not use this for real callers or emergencies.
+data. The call workflow has been exercised through a local gateway, not end to
+end in Azure. Prompts cannot guarantee safety detection, truthful speech, or
+that a transfer announcement is heard. Do not use this for real callers or
+emergencies.
 
 ## 1. Prepare
 
 - Obtain approval for the target tenant, subscription, region, costs, and each
   cloud change. A phone binding and a live test call need separate approval.
-- Install Terraform 1.11+, Azure CLI, `uv`, and Node.js. Local MCP debugging also
+- Install Terraform 1.11+, Azure CLI, `uv`, and Node.js. Local debugging also
   needs Docker or WSL 2.9.3+ with `wslc.exe`, plus the dev tunnels CLI. Install PowerShell and the
   MicrosoftTeams and Microsoft Graph modules for Teams setup; see
   [Teams prerequisites](teams-phone.md#prerequisites). Before deploying,
   complete [Teams licensing and service-number preparation](teams-phone.md#1-prepare-licensing-and-a-service-number).
 - Confirm GPT-Live model version, deployment SKU, capacity,
-  regional availability, and quota. Confirm the same for the text model shared
-  by the semantic observer and order matcher.
+  regional availability, and quota. Confirm the same for the call observer's
+  text model.
 - Confirm permissions to create Azure resources, custom role definitions and
   role assignments, Entra app registrations, Foundry connections, and ACR
   Tasks builds and image reads. The
@@ -56,30 +55,30 @@ It selects `gpt-live-1.2` version `2026-12-18` while retaining `gpt-live-1`
 as the deployment name used by the voice agent.
 The default GPT-Live capacity is `6`, corresponding to 6,000 tokens per minute
 for the verified deployment; units and limits can differ by model and SKU.
-Configure the `semantic_model_*` values as well: the gateway deployment
-creates the semantic observer, order matcher, and workflow voice agent together.
-Deploying them does not enable the experimental call workflow.
+Configure the `call_observer_model_*` values as well, and set
+`gateway_transfer_number` to the E.164 number that reported danger is
+transferred to; the gateway deployment requires it.
 
 The current example selects `gpt-5.4-mini` version `2026-03-17` and
-`semantic_reasoning_effort = "low"`. Terraform applies the effort to the
-observer definition and the gateway's `FOUNDRY_POLICY_REASONING_EFFORT`.
-The shared model change also affects the legacy order matcher, whose reasoning
-configuration is unchanged. For local startup, set
-`FOUNDRY_POLICY_REASONING_EFFORT=low` in the gateway environment file.
+`call_observer_reasoning_effort = "low"`. Terraform applies the effort to the
+call observer definition and the gateway's
+`FOUNDRY_CALL_OBSERVER_REASONING_EFFORT`. For local startup, set
+`FOUNDRY_CALL_OBSERVER_REASONING_EFFORT=low` in the gateway environment file.
 Omission defaults to `low`; invalid values fail startup. Accepted configuration
 values are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`, but the
 selected model must support the chosen value; this is not a compatibility
 matrix. Unsupported model/effort combinations fail rather than retrying with a
 different effort. An effort change does not require changing the strict schema.
 Foundry rejects request-level `reasoning` overrides when `agent_reference` is
-specified. The published observer definition supplies the reasoning level.
+specified. The published call observer definition supplies the reasoning level.
 The gateway checks the pinned definition once at startup and rejects a missing
 or mismatched effort; the local environment is an expectation, not an override.
-To change the level, publish `semantic_reasoning_effort` through Terraform and
+To change the level, publish `call_observer_reasoning_effort` through Terraform and
 update the local environment and version pin together.
-After Terraform publication, refresh local agent-version pins from
-`gateway_workflow_agents`; editing the local environment does not switch the
-model behind a previously deployed agent version.
+After Terraform publication, refresh local agent-version pins from the
+`gateway_call_observer` output and the Foundry portal; editing the local
+environment does not switch the model behind a previously deployed agent
+version.
 
 To protect the initial greeting from being cut off, for example by echo of the
 greeting on the caller's line, the gateway ignores caller interruptions for the
@@ -91,7 +90,7 @@ but it does not stop playback. This is not echo cancellation.
 Set `backend_operator_user_object_id` to the Microsoft Entra **user object ID**
 of the person who will operate the demo. This user must exist in the Azure
 workload tenant, not just the separate Teams tenant. Terraform assigns this
-user the backend's `Surecall.Operator` application role; it is not an
+user the backend's `Operator.Manage` application role; it is not an
 application (client) ID or a tenant ID.
 
 To find the ID, select the Azure workload tenant in the Microsoft Entra admin
@@ -121,18 +120,19 @@ registration, its Azure-tenant service principal, the single-tenant Azure Bot,
 and its Teams channel. It does not create a Teams resource account or Foundry
 phone binding.
 
-## 3. MCP endpoint
+## 3. Backend access
 
-The deployed gateway calls the Azure backend MCP endpoint directly using its
-managed identity. Local gateway debugging uses a loopback-only backend, as
+The deployed gateway calls the Azure backend directly using its managed
+identity: the call-context API for the workflow and the MCP endpoint for the
+greeting-name lookup. Local gateway debugging uses a loopback-only backend, as
 described below.
 
 ## 4. Plan and deploy
 
 Terraform creates a Basic Azure Container Registry, a VNet-integrated Container
 App, private-only Table Storage with private DNS, a Foundry resource and
-project, the GPT-Live deployment, an ACS resource, telemetry, and the voice
-assistant. The registry uses a public endpoint and
+project, the GPT-Live and call observer deployments and agents, an ACS
+resource and telemetry. The registry uses a public endpoint and
 Entra authentication; its admin account is disabled.
 `backend_mcp_endpoint` reports the backend URL. Foundry also has an inbound
 private endpoint.
@@ -159,46 +159,38 @@ other image to already exist in state. The registry bootstrap uses Terraform
 targeting only to resolve the image-build dependency; the subsequent full
 plan reconciles the complete configuration, including other app changes.
 
-The experimental workflow's close receipt is not compatible between older and
-newer gateway and backend images. Before upgrading or rolling back either
-component, disable the workflow and drain active workflow calls. Deploy both
-compatible images, verify the running revisions and configuration, and keep
-the workflow disabled until the required controlled validation is authorized.
-The previous backend cannot supply the newer reconciliation receipt, including
-for calls already closed by that backend. Avoid single-image upgrades while
-workflow calls are active.
+The close receipt is not compatible between older and newer gateway and
+backend images. Before upgrading or rolling back either component, drain
+active calls, deploy both compatible images, and verify the running revisions
+and configuration. The previous backend cannot supply the newer
+reconciliation receipt, including for calls already closed by that backend.
+Avoid single-image upgrades while calls are active.
 
-### Workflow agent/runtime version alignment
+### Agent/runtime version alignment
 
-The voice-led checkpoint runtime requires the updated
-[`voice/voice-assistant-workflow.yaml`](../voice/voice-assistant-workflow.yaml)
-and the observer's
-[`voice/semantic-observer.yaml`](../voice/semantic-observer.yaml) /
-[`voice/semantic-observer-schema.json`](../voice/semantic-observer-schema.json).
-The observer wire contract is `semantic-observation/v4`: a strict envelope
-with one native-delegation packet, per-component address comparison, native
-answer provenance, model-derived topic budget and optional order comparisons.
-The production workflow no longer starts periodic/idle policy observers or
-the safety fallback timer. The unchanged demo voice agent and legacy order
-matcher are separate from this native path.
+The gateway requires matching
+[`voice/voice-assistant.yaml`](../voice/voice-assistant.yaml),
+[`voice/call-observer.yaml`](../voice/call-observer.yaml) and
+[`voice/call-observer-schema.json`](../voice/call-observer-schema.json)
+versions. The observer wire contract is `call-observation/v4`: a strict
+envelope with one native-delegation packet, per-component address comparison,
+native answer provenance, model-derived topic budget and optional order
+comparisons.
 
-Deploy the backend and gateway together: the gateway now requires the private
-`/api/call-context/reference-address` endpoint before ordinary address matching.
-The existing greeting lookup remains unchanged. Verified addresses reach
-GPT-Live only after the backend gate passes, for informational readback and
-reuse during the current call. No environment setting restores old policing.
+The gateway also requires the backend's private
+`/api/call-context/reference-address` endpoint before ordinary address
+matching. Verified addresses reach GPT-Live only after the backend gate passes,
+for informational readback and reuse during the current call.
 
-Disable the workflow and drain active calls before separately approved rollout.
 `bash scripts/deploy.sh --build` rebuilds both applications and applies the full
 Terraform configuration, including authored agents/schema; it is not an
-agent-only publication command. Review its full plan and exported
-`gateway_workflow_agents` versions before activation.
-Do not use a gateway-only build for this coordinated backend contract change.
+agent-only publication command. Review its full plan before approval. Do not
+use a gateway-only build for a coordinated backend contract change.
 
 Terraform configures the deployed gateway's agent pins. It does not edit the
 local gateway environment. For local testing, separately update
-`GATEWAY_WORKFLOW_VOICE_AGENT_VERSION` and `FOUNDRY_POLICY_AGENT_VERSION` to the published
-workflow/observer versions and restart the local gateway. Keep credentials out
+`FOUNDRY_VOICE_AGENT_VERSION` and `FOUNDRY_CALL_OBSERVER_AGENT_VERSION` to the
+published versions and restart the local gateway. Keep credentials out
 of logs and shared artifacts. Publishing agents, applying Terraform, restarting
 services and making calls require separate authorization; local tests do not
 verify actual voice adherence, latency, ACS transfer or disconnect.
@@ -232,7 +224,7 @@ deployment. Before any separately approved deployment:
   permissions on the Event Grid topic. See Microsoft's
   [secure webhook guidance](https://learn.microsoft.com/azure/event-grid/secure-webhook-delivery).
 - The gateway's managed identity receives `Communication and Email Service
-  Owner` at the ACS resource scope, matching the peer SureCall application.
+  Owner` at the ACS resource scope, matching the peer application.
   This broad role also permits deleting the ACS resource and listing or
   regenerating its access keys; it is not a verified least-privilege role.
   The gateway's Call Automation access still requires a separately approved
@@ -256,7 +248,7 @@ deployment. Before any separately approved deployment:
   reviewed plan. For one service, use `--build-gateway` or `--build-backend`;
   the other retains its Terraform-recorded image. Without any build switch it
   selects the latest tagged images for both services. Review both printed
-  digests. The deployed gateway contacts the Azure MCP endpoint.
+  digests. The deployed gateway contacts the Azure backend.
 - After the gateway and identity are deployed, role assignments have
   propagated, and the authenticated webhook is ready, inspect existing call
   routes for overlap. With separate route-change approval, persist
@@ -273,9 +265,9 @@ deployment. Before any separately approved deployment:
   routing and the target independently rather than treating silence as proof.
 
 The gateway identity gets registry pull, the Foundry Agent Consumer role at
-project scope, the ACS-scoped role described above, and the backend MCP
-application role. Its agent is a separate
-client-delegation agent pinned by version with storage disabled. A successful
+project scope, the ACS-scoped role described above, and the backend
+`Mcp.Invoke` application role. Its agents are pinned by version, with storage
+disabled. A successful
 `/health` response is liveness only; it does not verify ACS, Event Grid,
 Foundry, MCP authorization, or call readiness. Confirm the generated public
 gateway URL matches the Container App ingress hostname before using it. See
@@ -289,7 +281,7 @@ Record `foundry_project_endpoint`, `foundry_project_id`,
 Confirm the Container App is healthy, `/ready` succeeds, Table Storage public
 access is disabled, and the Table private endpoint and DNS work from the
 Container App network. Verify the Foundry private endpoint and DNS from an
-authorized VNet client. Confirm an unauthenticated MCP request is rejected.
+authorized VNet client. Confirm an unauthenticated backend request is rejected.
 Stop and resolve failures before proceeding.
 
 For the optional operator page, have an administrator consent to the
@@ -301,7 +293,7 @@ For the optional operator page, have an administrator consent to the
 Start Azurite using Docker:
 
 ```sh
-docker run --rm -d --name surecall-demo-azurite \
+docker run --rm -d --name demo-azurite \
   -p 127.0.0.1:11002:10002 mcr.microsoft.com/azure-storage/azurite:3.37.0 \
   azurite-table --skipApiVersionCheck --tableHost 0.0.0.0
 ```
@@ -310,11 +302,11 @@ Alternatively, on WSL with mirrored networking use
 `bash scripts/azurite_wsl.sh up`. The backend creates its configured table at
 startup for both Azurite and Azure Table Storage.
 
-Copy the [backend environment template](../src/surecall_backend/.env.example)
+Copy the [backend environment template](../src/backend/.env.example)
 without overwriting an existing file:
 
 ```sh
-(umask 077; cp -n src/surecall_backend/.env.example src/surecall_backend/.env)
+(umask 077; cp -n src/backend/.env.example src/backend/.env)
 terraform -chdir=infra output backend_api_audience
 terraform -chdir=infra output backend_operator_browser_client_id
 ```
@@ -328,12 +320,12 @@ approved source. The operator page needs no separate environment file.
 In a separate terminal, start the local backend:
 
 ```sh
-uv run --locked surecall-mcp
+uv run --locked backend
 ```
 
 Run this from the repository root. The command loads
-`src/surecall_backend/.env` and listens on loopback. It clears inherited
-SureCall application settings before loading the file; unrelated environment
+`src/backend/.env` and listens on loopback. It clears inherited
+application settings before loading the file; unrelated environment
 variables, such as `PATH` and Azure CLI configuration, remain available.
 Keep the server running. With `AUTH_MODE=entra`, open `http://localhost:8000/operator` or
 `http://127.0.0.1:8000/operator` and sign in as the assigned operator. The
@@ -351,7 +343,7 @@ the caller API with the original stored number.
 Set `LOG_LEVEL=DEBUG` in the backend environment file and restart the server to investigate
 MCP request metadata. Supported levels are `DEBUG`, `INFO` (the default),
 `WARNING`, `ERROR`, and `CRITICAL`. Set it back to `INFO` after debugging.
-DEBUG enables SureCall's curated diagnostics, not the MCP SDK's potentially
+DEBUG enables the application's curated diagnostics, not the MCP SDK's potentially
 verbose DEBUG logging.
 
 For the Azure backend, set `backend_log_level` in `infra/terraform.tfvars`
@@ -372,25 +364,26 @@ The MCP receives delegated requests rather than the phone call itself.
 ### Gateway local configuration
 
 To debug the gateway locally, the gateway listens on port 8000, and a local
-MCP backend listens on port 8002. The tunnel exposes only the gateway. Event
+backend listens on port 8002. The tunnel exposes only the gateway. Event
 Grid and ACS requests still require their normal provider tokens; only the
 loopback backend connection, including call-context requests, runs without
 authentication. Other processes on the same machine can access it.
 
 1. Start Azurite as described above. Copy the
-   [backend template](../src/surecall_backend/.env.example) and set
+   [backend template](../src/backend/.env.example) and set
    `AUTH_MODE=disabled`.
 
 2. Sign in with `az login` if necessary. The signed-in identity needs access
    to Foundry and the ACS resource. Copy the
-   [gateway template](../src/surecall_gateway/.env.example):
+   [gateway template](../src/gateway/.env.example):
 
 ```sh
-(umask 077; cp -n src/surecall_gateway/.env.example src/surecall_gateway/.env)
+(umask 077; cp -n src/gateway/.env.example src/gateway/.env)
 ```
 
-   Set the public URL to the dev tunnel origin, and fill in the ACS,
-   Event Grid, and Foundry values from the deployed gateway. The CLI mode
+   Set the public URL to the dev tunnel origin, fill in the ACS,
+   Event Grid, and Foundry values from the deployed environment, and set
+   `GATEWAY_TRANSFER_NUMBER`. The CLI mode
    uses `GATEWAY_AZURE_AUTH_MODE=azure_cli`, while `MCP_AUTH_MODE=disabled`
    requires an HTTP `127.0.0.1` MCP endpoint with an explicit port.
    `ACS_AUTH_AUDIENCE` is the ACS immutable resource ID, not its ARM ID.
@@ -403,7 +396,7 @@ uv run --locked bash scripts/run-local.sh
 
    The command uses Honcho to label logs `backend.1` and `gateway.1`, loads
    each service's `.env`, and stops both services on Ctrl+C. Each process
-   clears inherited SureCall application settings before loading its own
+   clears inherited application settings before loading its own
    file, while retaining unrelated environment variables. It requires Azurite
    and the tunnel to be running separately. The Azure gateway container
    retains port 8001.
@@ -412,7 +405,7 @@ uv run --locked bash scripts/run-local.sh
    environment file and restart the services. Gateway DEBUG logs include an
    ephemeral per-call diagnostic ID, caller-source type and validation,
    lookup outcome, context acknowledgment, and initial audio stages. The same
-   level also enables the `surecall_gateway.*` workflow modules; successful HTTP
+   level also enables the `gateway.*` workflow modules; successful HTTP
    responses alone do not establish accepted observations or completed lookups.
    Workflow diagnostics include:
 
@@ -467,11 +460,13 @@ the tunnel. Do not route real callers to this demo.
 
 ## 6. Verify the managed configuration
 
-Terraform manages `surecall-voice-assistant` from
-[`voice/voice-assistant.yaml`](../voice/voice-assistant.yaml). Update that file
-and review a Terraform plan to deploy instruction and configuration changes;
-do not independently deploy the agent with another tool. The gateway uses the
-version Terraform observes. Confirm it in Foundry before testing.
+Terraform manages `voice-assistant` from
+[`voice/voice-assistant.yaml`](../voice/voice-assistant.yaml) and
+`call-observer` from [`voice/call-observer.yaml`](../voice/call-observer.yaml).
+Update those files and review a Terraform plan to deploy instruction and
+configuration changes; do not independently deploy the agents with another
+tool. The gateway uses the versions Terraform observes. Confirm them in Foundry
+before testing.
 
 The voice endpoint uses `/endpoint/protocols/voice/live/sessions`. Existing
 deployments may show replacement and removal of retired resources in the plan;
@@ -530,40 +525,17 @@ audio. Catch-up was exercised with synthetic input in a Foundry session, but
 real speech during catch-up remains to be verified. Test interruption and early
 caller speech separately; do not infer safety behavior from these checks.
 
-For a connectivity check, use a synthetic call through the gateway and ask
-**"Check the backend connection."** The gateway invokes `check_connectivity`
-and supplies the confirmed result to the voice assistant. The model may
-paraphrase. A spoken success alone is not proof of a tool call.
-
-Check the corresponding Foundry delegation trace and, in workspace-based
-Application Insights / Log Analytics, the backend operation span:
-
-```kusto
-AppDependencies
-| where TimeGenerated > ago(1h)
-| where Name in ("mcp_request", "check_connectivity", "report_hazard")
-| project TimeGenerated, Name, OperationId, Id, ParentId, Properties
-| order by TimeGenerated asc
-```
-
-The request span records selected header **presence**, not raw headers or tool
-arguments. Missing spans or metadata are inconclusive; they do not prove call
-identity. `report_hazard` means an attempted
-hazard report; `surecall.transfer=not_attempted` means no transfer occurred.
-Foundry traces and provider call records are separate sources; inspect their
-access and privacy settings before use.
-
-**Expected result:** a confirmed `check_connectivity` span demonstrates that
-the MCP server handled the data-free tool call. Correlate it with the Foundry
-delegation trace and spoken response; a span alone does not prove what the
-caller heard. This connectivity test does not check storage health. Caller-history,
-order, and safety tools remain blocked, and no transfer, hangup, or work-order
-workflow is demonstrated.
+For a workflow check, verify the service address, then report a test issue or
+ask for a work-order status. A spoken success alone is not proof of a saved or
+retrieved order: confirm it on the operator page and in the call timeline from
+the [call-analysis skill](../.github/skills/call-analysis/SKILL.md). Foundry
+traces and provider call records are separate sources; inspect their access and
+privacy settings before use.
 
 ## Troubleshooting and cleanup
 
-- **MCP 401/403:** Check the API audience, gateway identity object and
-  client IDs, `Surecall.Mcp` assignment, and token propagation.
+- **Backend 401/403:** Check the API audience, gateway identity object and
+  client IDs, `Mcp.Invoke` assignment, and token propagation.
   Do not disable auth to make the test pass.
 - **Unhealthy backend:** Check the image pull, Table private DNS/endpoint, and
   Container App logs without exposing secrets.
@@ -573,7 +545,7 @@ workflow is demonstrated.
 - Stop any local server and tunnel after the test. Review costs and arrange
   resource cleanup separately; do not destroy shared resources.
 
-The experimental workflow and its required compatibility checks are described
-in the [Terraform guide](../infra/README.md#infrastructure-and-dependencies).
+Compatibility checks are described in the
+[Terraform guide](../infra/README.md#infrastructure-and-dependencies).
 This guide does not establish production readiness or guarantee platform
 behavior.

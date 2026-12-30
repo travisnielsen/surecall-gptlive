@@ -1,6 +1,6 @@
 # Synthetic workflow scenarios
 
-The experimental workflow is not validated for live use. Run local tests with
+The workflow has not been validated end to end in Azure. Run local tests with
 synthetic data first; deployment, billable model probes and test calls require
 separate approval. Do not use real callers or emergencies.
 
@@ -19,110 +19,19 @@ question and a best-effort off-topic count, but segmentation and semantic
 inference are not guaranteed. Identifiable late overlaps mark affected turns
 uncertain and invalidate associated local safety clearance; non-overlapping
 continuations may be missed, and submitted actions cannot always be undone.
-The retained legacy runtime tests include a 60-second safety fallback deadline;
-the current native workflow does not start it. Danger detection now depends on
-GPT-Live requesting delegation, not an independent observer or timer. A pending
-native delegation prevents ordinary terminal hangup until its result is settled.
-Provider behavior and the transfer path still require live validation; keep
-the workflow disabled outside controlled synthetic testing.
+Danger detection depends on GPT-Live requesting delegation, not an independent
+observer or timer. A pending delegation prevents ordinary terminal hangup until
+its result is settled. Provider behavior and the transfer path still require
+live validation.
 
-## Historical observer scheduling replay
+Logs and telemetry attributes must not contain speech, addresses, customer
+records or fingerprints of those values.
 
-This section describes retained legacy test helpers, not the current production
-workflow. The native workflow no longer starts their idle/periodic scheduler.
+## Delegation regression
 
-```sh
-uv run --no-sync python -m unittest tests.test_gateway_transcript_observer tests.test_gateway_observation_dispatch tests.test_gateway_observation_state tests.test_gateway_observation_fence tests.test_gateway_observation_integration tests.test_gateway_workflow_runtime tests.test_gateway_workflow_actions tests.test_gateway_media tests.test_gateway_semantic tests.test_gateway_live_directives tests.test_gateway_telemetry
-```
-
-The reconstructed fragment replay uses eight invented caller episodes, each
-with two fragments 50 milliseconds apart, followed by the unchanged 0.75-second
-idle checkpoint. It includes cumulative address/issue speech and repeated short
-safety/review/SMS answers under distinct question identities. The reference
-harness reproduces eager fragment submission and disables exact-source reuse,
-as in the former scheduling design; it is not an original-provider recording.
-Both schedulers use the same immediate fake interpreter and inferred finals.
-
-| Local reconstructed replay | Total interpreter invocations | Final observations |
-|---|---:|---:|
-| Legacy scheduling reference | 24 | 8 |
-| Buffered shared scheduling | 8 | 8 |
-
-The replay asserts identical final texts, stage context and extraction results,
-with no failed invocation. Every invocation is counted, not just final or
-successful requests. Separate tests exercise one-second continuous-speech
-hazard checks, concurrent capacity, changed-source retries, explicit failures,
-and identical in-flight/completed partial-final sharing. A matching final
-does not occupy the second worker waiting for the same request. Existing
-workflow/media fakes independently cover authorization and call-control gates.
-Reverse-completion coverage also verifies that an older result cannot evict
-the matching newer extraction before finalization. Controlled test timing
-checks newest input at successive one-second deadlines and the independent
-0.75-second stable idle without retuning production settings.
-
-This establishes the initial at-most-12 objective for this reconstructed
-fixture, not a hard per-call budget or a measured live improvement. Fakes
-return no token usage and simulate no model/service delay; no token saving or
-end-to-end latency is inferred. Long speech, pauses, failures and corrections
-can require additional requests. Local debug summaries remain available without
-Entra or Application Insights; optional inference spans include bounded
-call/episode/checkpoint/question attributes, available input/cached/output
-usage and capacity wait. Dispatch logs record queue delay separately.
-Scheduling summaries label interpreter work as `attempts`; actual
-`responses.create` starts have a distinct local debug event and optional
-`surecall.inference.request_started` span flag. Capacity timeout/cancellation
-tests verify zero model starts and a recorded failed wait. Started service
-failure tests distinguish one API request from capacity-only attempts.
-The API request elapsed metric is not inner model time or proof of acceptance.
-Full request spans are not inner model spans. Logs and attributes must not
-contain speech, addresses, customer records or fingerprints of those values.
-
-For these legacy helpers, segmentation is inferred and positive danger requires
-semantic interpretation, and actual announcement, transfer callbacks and
-disconnect need separately authorized synthetic calls. Verify deployed agent
-versions and count all observer requests, including hazards/failures, before
-claiming live savings.
-
-## Historical voice-led checkpoint regression
-
-The previous gated workflow collected address/details before routine delegation,
-validates fresh episodes using bounded conversation context, and gives closing
-one owner. Tests use the existing runtime and fake model/provider interfaces,
-not an archived provider replay or a special execution mode.
-
-| Identical short status script | Total fake interpreter calls | Outcome |
-|---|---:|---|
-| Application-directed reference | 2 | Status supplied; natural question/finish lacks required application acknowledgment, so no hangup |
-| Voice-led checkpoints | 4 (2 routine, 2 policy) | Status supplied; natural question or explicit finish yields one farewell and one hangup submission |
-
-The invented caller script supplies status intent and two address facts in one
-episode, then declines further help. The natural-question comparison uses the
-same assistant wording and caller answer. The reference records two successful
-extractions but does not complete closure; it is not an equivalent successful
-call. This fixture increases work by two calls because independent policy
-settlement cannot authorize routine facts. It proves checkpoint ownership and
-closing behavior, **not a total inference saving**. Fewer premature delegations
-and caller retries may reduce real-call work; measure all requests before
-claiming improvement. These fakes expose no model token usage or actual API starts.
-
-Focused coverage includes current-issue safety output without append acknowledgment,
-address mismatch, a context-free No, mixed new requests, three unrelated episodes
-without routine delegation, and danger while routine validation is delayed.
-Strict schema/coverage/question-provenance failures remain unavailable while quoted
-danger can retain precedence. Batch tests check no intermediate action and no policy
-recount; reverse-completion tests protect the newest context's cache. Large
-instruction tests check bounded correlated parts and stop on stale state.
-
-Debug summaries report `routine_attempts`, `policy_attempts` and their combined
-`attempts`, in addition to scheduled checks, failures and reuse. API-start/capacity
-events remain separate. Neither this short fixture nor the historical 24-versus-8
-scheduling replay establishes a deployed-call request ceiling.
-
-## Native delegation regression
-
-The production factory now uses native delegation checkpoints. Focused tests
-accumulate address fragments separated by long gaps and wait longer than the
-former periodic interval: no interpretation occurs until a native delegation.
+The gateway interprets speech only at native delegation checkpoints. Focused
+tests accumulate address fragments separated by long gaps and wait: no
+interpretation occurs until a delegation.
 One status checkpoint semantically matches two caller components against a
 private reference, passes the backend gate, sends the full address as quiet
 session context and supplies the order. A subsequent issue reuses the address;
@@ -131,8 +40,8 @@ replaying a delegation ID does not invoke the interpreter again.
 Tests separately cover unspoken/mismatched components, actual transfer and
 hangup submissions, a complete four-checkpoint intake with all safety,
 readback and SMS gates, and a hazard delegation while another inference is
-pending. Order selection/duplicate comparison use the same checkpoint result,
-not an additional order-matcher call. Native answer citations allow an actual
+pending. Order selection and duplicate comparison use the same checkpoint
+result, not an additional model call. Native answer citations allow an actual
 reply after a question without treating the entire packet as a caller turn.
 Regression cases also cover a delegation arriving during an unconfirmed
 farewell, recovery from current and superseded checkpoint failures, and
@@ -140,7 +49,7 @@ review/SMS output processed after notification-only state changes.
 All three two-component address pairs are covered, as are address correction
 revocation, relevant-speech budget reset, and transcript fragments received
 during private context retrieval. The composed relay fixture creates an order
-and submits hangup with five native interpretations and no matcher inference.
+and submits hangup with five native interpretations.
 
 These fakes establish invocation counts and backend/action ordering, not
 semantic model accuracy, token savings, actual GPT-Live speech adherence,
@@ -166,9 +75,9 @@ The resource catalog checked on 2026-12-28 listed:
 | GPT-6 Luna, Sol and Astra | Available families, but no GPT-6 model named mini, nano or small was listed. No measured latency/cost advantage is established for this task. |
 | Claude Haiku 5.5, Grok fast and DeepSeek | Non-GPT catalog candidates; their exact strict-schema, reasoning controls and agent-reference compatibility remain unverified. They are not selected drop-in replacements for the current OpenAI-format Terraform deployment. |
 
-`FOUNDRY_POLICY_REASONING_EFFORT` specifies the expected published observer
+`FOUNDRY_CALL_OBSERVER_REASONING_EFFORT` specifies the expected published observer
 reasoning effort; omission defaults to `low`. Terraform's
-`semantic_reasoning_effort` configures the published observer definition and
+`call_observer_reasoning_effort` configures the published observer definition and
 the Container App environment consistently. At startup, the gateway retrieves
 the pinned definition once and rejects a missing or mismatched effort.
 Foundry rejects request-level reasoning overrides with `agent_reference`, so
@@ -183,7 +92,7 @@ The soft goal is observer inference **well under 10 seconds**, not a new
 measure representative status, closing, multi-fact, ambiguous-address and hazard
 checkpoints, including longer transcripts. Record median, p95 and failures,
 input/output/reasoning tokens, and queue/request durations alongside correctness
-results. The debug usage log and `surecall.inference.reasoning_tokens` span
+results. The debug usage log and `app.inference.reasoning_tokens` span
 attribute record the API's reasoning-token count when available; absence is
 unknown, not zero. `gen_ai.request.reasoning_effort` records the verified
 published level. API failures log status, exception type, error code and
@@ -224,7 +133,7 @@ and any missing evidence without recording real personal information.
 
 ## Future Foundry evaluation
 
-The versioned observer and order-matcher schemas and synthetic fixtures can
+The versioned call-observer schema and synthetic fixtures can
 seed a separately scoped evaluation dataset. Assign stable scenario IDs and
 capture expected structured observations and gate outcomes without real
 caller data. Evaluation, optimization, dataset registration and destructive

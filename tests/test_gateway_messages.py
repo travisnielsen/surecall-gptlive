@@ -1,6 +1,6 @@
 import unittest
 
-from surecall_gateway.messages import validate_catalog
+from gateway.messages import validate_catalog
 
 
 def catalog(**translated):

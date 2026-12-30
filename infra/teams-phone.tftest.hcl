@@ -51,7 +51,7 @@ run "managed_registry_and_image" {
       !azurerm_container_registry.backend.admin_enabled &&
       azurerm_container_registry.backend.public_network_access_enabled &&
       azurerm_role_assignment.registry_pull.scope == azurerm_container_registry.backend.id &&
-      azurerm_container_app.backend.template[0].container[0].image == "example.azurecr.io/surecall-gptlive@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      azurerm_container_app.backend.template[0].container[0].image == "example.azurecr.io/backend@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     )
     error_message = "The backend must pull the immutable image from its managed registry using RBAC."
   }

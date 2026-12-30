@@ -7,10 +7,9 @@ import subprocess
 import sys
 import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 from azure.core import MatchConditions
@@ -27,18 +26,18 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from surecall_backend.api.app import app_from_environment, create_app
-from surecall_backend.api.local import load_local_environment
-from surecall_backend.api.local import main as start_local_mcp
-from surecall_backend.backend.address import Address
-from surecall_backend.backend.table_store import (
+from backend.api.app import app_from_environment, create_app
+from backend.api.local import load_local_environment
+from backend.api.local import main as start_local_mcp
+from backend.core.address import Address
+from backend.core.table_store import (
     Conflict,
     NotFound,
     TableStore,
     Unavailable,
     _new_order_id,
 )
-from surecall_backend.diagnostics import configure_logging
+from backend.diagnostics import configure_logging
 
 
 class LocalMcpCommandTests(unittest.TestCase):
@@ -50,7 +49,7 @@ class LocalMcpCommandTests(unittest.TestCase):
                 "AUTH_MODE": "entra",
                 "LOG_LEVEL": "INFO",
                 "ENTRA_TENANT_ID": "stale",
-                "GATEWAY_ENABLE_WORKFLOW": "true",
+                "GATEWAY_EXPORT_LOGS": "true",
                 "PATH": "/usr/bin",
                 "CONTAINER_APP_NAME": "keep-guard",
             }
@@ -59,7 +58,7 @@ class LocalMcpCommandTests(unittest.TestCase):
                 self.assertEqual(os.environ["AUTH_MODE"], "disabled")
                 self.assertEqual(os.environ["LOG_LEVEL"], "DEBUG")
                 self.assertNotIn("ENTRA_TENANT_ID", os.environ)
-                self.assertNotIn("GATEWAY_ENABLE_WORKFLOW", os.environ)
+                self.assertNotIn("GATEWAY_EXPORT_LOGS", os.environ)
                 self.assertEqual(os.environ["PATH"], "/usr/bin")
                 self.assertEqual(os.environ["CONTAINER_APP_NAME"], "keep-guard")
 
@@ -75,9 +74,9 @@ class LocalMcpCommandTests(unittest.TestCase):
                     sys.executable,
                     "-c",
                     "import os; print(os.environ['AUTH_MODE']); "
-                    "print(os.environ.get('GATEWAY_ENABLE_WORKFLOW', 'unset'))",
+                    "print(os.environ.get('GATEWAY_EXPORT_LOGS', 'unset'))",
                 ],
-                env={**os.environ, "AUTH_MODE": "entra", "GATEWAY_ENABLE_WORKFLOW": "true"},
+                env={**os.environ, "AUTH_MODE": "entra", "GATEWAY_EXPORT_LOGS": "true"},
                 capture_output=True,
                 text=True,
                 check=True,
@@ -87,26 +86,26 @@ class LocalMcpCommandTests(unittest.TestCase):
     def test_requires_environment_file(self):
         with TemporaryDirectory() as directory:
             missing = Path(directory) / ".env"
-            with patch("surecall_backend.api.local.Path", return_value=missing) as path:
-                with self.assertRaisesRegex(FileNotFoundError, "src/surecall_backend/.env"):
+            with patch("backend.api.local.Path", return_value=missing) as path:
+                with self.assertRaisesRegex(FileNotFoundError, "src/backend/.env"):
                     start_local_mcp()
-                path.assert_called_once_with("src/surecall_backend/.env")
+                path.assert_called_once_with("src/backend/.env")
 
     def test_starts_on_loopback_without_trusting_proxy_headers(self):
         with TemporaryDirectory() as directory:
             env_file = Path(directory) / ".env"
             env_file.touch()
             with (
-                patch("surecall_backend.api.local.Path", return_value=env_file) as path,
-                patch("surecall_backend.api.local.load_local_environment") as load,
-                patch("surecall_backend.api.local.uvicorn.run") as run,
+                patch("backend.api.local.Path", return_value=env_file) as path,
+                patch("backend.api.local.load_local_environment") as load,
+                patch("backend.api.local.uvicorn.run") as run,
             ):
                 start_local_mcp()
-                path.assert_called_once_with("src/surecall_backend/.env")
+                path.assert_called_once_with("src/backend/.env")
                 load.assert_called_once_with(env_file)
 
         run.assert_called_once_with(
-            "surecall_backend.api.app:app_from_environment",
+            "backend.api.app:app_from_environment",
             factory=True,
             host="127.0.0.1",
             port=8000,
@@ -207,47 +206,6 @@ class HostedStoreTests(unittest.TestCase):
         self.table = FakeTable()
         self.store = TableStore(self.table)
         self.store.create_caller("12045550100", "TEST-1", "Demo Caller")
-        self.store.arm(15)
-
-    def ready(self):
-        issue = self.store.set_issue("12045550100", "TEST-1", "Door fault")
-        safety = self.store.record_safety(issue["issue_revision"], True)
-        return issue["issue_revision"], safety["safety_revision"]
-
-    def test_create_requires_current_safety_and_is_idempotent_after_restart(self):
-        issue = self.store.set_issue("12045550100", "TEST-1", "Door fault")
-        with self.assertRaises(Conflict):
-            self.store.create_order(issue["issue_revision"], 1)
-        safety = self.store.record_safety(issue["issue_revision"], True)
-        first = self.store.create_order(issue["issue_revision"], safety["safety_revision"])
-        reopened = TableStore(self.table)
-        again = reopened.create_order(issue["issue_revision"], safety["safety_revision"])
-        self.assertEqual(first, again)
-        order_id = first["order"]["woId"]
-        self.assertEqual(reopened.caller_history("12045550100")[0]["workOrders"], [order_id])
-        self.assertEqual(reopened.get_order(order_id)["status"], "RECEPCIONADO")
-        repeated_issue = reopened.set_issue("12045550100", "TEST-1", "Door fault")
-        self.assertEqual(repeated_issue["issue_revision"], issue["issue_revision"])
-        self.assertEqual(
-            reopened.create_order(issue["issue_revision"], safety["safety_revision"]), first
-        )
-
-    def test_hazard_and_issue_revision_block_creation(self):
-        issue, safety = self.ready()
-        self.store.report_hazard()
-        with self.assertRaises(Conflict):
-            self.store.create_order(issue, safety)
-        self.store.arm(15)
-        self.store.set_issue("12045550100", "TEST-1", "Other fault")
-        with self.assertRaises(Conflict):
-            self.store.create_order(issue, safety)
-
-    def test_unsafe_response_latches_hazard(self):
-        issue = self.store.set_issue("12045550100", "TEST-1", "Door fault")
-        result = self.store.record_safety(issue["issue_revision"], False)
-        self.assertEqual(result["directive"], "request_human_handoff")
-        with self.assertRaises(Conflict):
-            self.store.set_issue("12045550100", "TEST-1", "Another fault")
 
     def test_duplicate_unit_is_rejected(self):
         with self.assertRaises(Conflict):
@@ -301,20 +259,17 @@ class HostedStoreTests(unittest.TestCase):
             self.store.lookup_caller_greeting("+12045550100"), {"outcome": "ambiguous"}
         )
 
-    def test_caller_rekey_updates_orders_and_invalidates_active_issue(self):
-        issue, safety = self.ready()
-        voice = self.store.create_order(issue, safety)
+    def test_caller_rekey_updates_orders(self):
+        self.store.create_operator_order("12045550100", "10000122", "Door", "OPEN")
         self.store.create_operator_order("12045550100", "10000123", "Door", "OPEN")
         self.store.update_caller(
             "12045550100", "12045550101", "TEST-2", "Updated", streetName="Example"
         )
         self.assertEqual(self.store.caller_history("12045550100"), [])
         self.assertEqual(self.store.caller_history("12045550101")[0]["streetName"], "Example")
-        for order_id in (voice["order"]["woId"], "10000123"):
+        for order_id in ("10000122", "10000123"):
             order = self.store.get_operator_order(order_id)
             self.assertEqual((order["callerPhone"], order["unit"]), ("12045550101", "TEST-2"))
-        with self.assertRaises(Conflict):
-            self.store.create_order(issue, safety)
         self.store.update_caller(
             "12045550100", "12045550101", "TEST-2", "Updated", streetName="Example"
         )
@@ -377,51 +332,7 @@ class HostedStoreTests(unittest.TestCase):
             all(o["callerPhone"] == "12045550101" and o["unit"] == "TEST-2" for o in orders)
         )
 
-    def test_deletion_fences_inflight_voice_order(self):
-        issue, safety = self.ready()
-        started = threading.Event()
-        resume = threading.Event()
-        original = self.table.submit_transaction
-
-        def delayed(operations):
-            if any(op[0] == "create" and op[1]["RowKey"].startswith("order_") for op in operations):
-                started.set()
-                self.assertTrue(resume.wait(5))
-            return original(operations)
-
-        with patch.object(self.table, "submit_transaction", side_effect=delayed):
-            with ThreadPoolExecutor() as executor:
-                future = executor.submit(self.store.create_order, issue, safety)
-                self.assertTrue(started.wait(5))
-                self.store.delete_caller("12045550100")
-                resume.set()
-                with self.assertRaises(Conflict):
-                    future.result(5)
-        self.assertEqual(self.store.list_orders(), [])
-
-    def test_rekey_fences_inflight_issue_update(self):
-        started = threading.Event()
-        resume = threading.Event()
-        original = self.table.submit_transaction
-
-        def delayed(operations):
-            if any(op[1]["RowKey"] == "session" for op in operations):
-                started.set()
-                self.assertTrue(resume.wait(5))
-            return original(operations)
-
-        with patch.object(self.table, "submit_transaction", side_effect=delayed):
-            with ThreadPoolExecutor() as executor:
-                future = executor.submit(
-                    self.store.set_issue, "12045550100", "TEST-1", "Door fault"
-                )
-                self.assertTrue(started.wait(5))
-                self.store.update_caller("12045550100", "12045550101", "TEST-2", "Updated")
-                resume.set()
-                with self.assertRaises(Conflict):
-                    future.result(5)
-
-    def test_operator_order_lifecycle_preserves_voice_idempotency(self):
+    def test_operator_order_lifecycle(self):
         with self.assertRaisesRegex(ValueError, "8 digits"):
             self.store.create_operator_order("12045550100", "OP-123", "Door fault", "OPEN")
         order = self.store.create_operator_order(
@@ -437,13 +348,12 @@ class HostedStoreTests(unittest.TestCase):
         )
         with self.assertRaises(Conflict):
             self.store.create_operator_order("12045550100", "10000123", "Other", "RECEPCIONADO")
-        with patch("surecall_backend.backend.table_store._now", return_value="2030-01-01T00:00:00"):
+        with patch("backend.core.table_store._now", return_value="2030-01-01T00:00:00"):
             updated = self.store.update_operator_order("10000123", "Door repaired", "CERRADO")
         self.assertEqual(
             (updated["createdAt"], updated["updatedAt"], updated["notes"]),
             (order["createdAt"], "2030-01-01T00:00:00", "Parts ordered."),
         )
-        self.assertIsNone(self.store.get_order("10000123"))
         self.assertEqual(self.store.get_operator_order("10000123")["status"], "CERRADO")
         self.store.delete_operator_order("10000123")
         self.assertIsNone(self.store.get_operator_order("10000123"))
@@ -453,127 +363,23 @@ class HostedStoreTests(unittest.TestCase):
                 "12045550100", "10000123", "Door fault", "RECEPCIONADO"
             )
 
-    def test_deleted_voice_order_is_not_recreated_by_retry(self):
-        issue, safety = self.ready()
-        order = self.store.create_order(issue, safety)
-        self.store.delete_operator_order(order["order"]["woId"])
-        with self.assertRaises(Conflict):
-            self.store.create_order(issue, safety)
-
-    def test_multiple_orders_remain_linked_to_caller(self):
-        first_issue, first_safety = self.ready()
-        first = self.store.create_order(first_issue, first_safety)
-        next_issue = self.store.set_issue("12045550100", "TEST-1", "Second fault")
-        next_safety = self.store.record_safety(next_issue["issue_revision"], True)
-        second = self.store.create_order(
-            next_issue["issue_revision"], next_safety["safety_revision"]
-        )
-        self.assertEqual(
-            set(self.store.caller_history("12045550100")[0]["workOrders"]),
-            {first["order"]["woId"], second["order"]["woId"]},
-        )
-
-    def test_concurrent_hazard_wins_before_transaction(self):
-        issue, safety = self.ready()
-        started = threading.Event()
-        resume = threading.Event()
-        original = self.table.submit_transaction
-
-        def delayed(operations):
-            started.set()
-            self.assertTrue(resume.wait(5))
-            return original(operations)
-
-        with patch.object(self.table, "submit_transaction", side_effect=delayed):
-            with ThreadPoolExecutor() as executor:
-                future = executor.submit(self.store.create_order, issue, safety)
-                self.assertTrue(started.wait(5))
-                self.store.report_hazard()
-                resume.set()
-                with self.assertRaises(Conflict):
-                    future.result(5)
-        self.assertEqual(self.store.caller_history("12045550100")[0]["workOrders"], [])
-
-    def test_caller_maintenance_wins_before_order_transaction(self):
-        issue, safety = self.ready()
-        started = threading.Event()
-        resume = threading.Event()
-        original = self.table.submit_transaction
-
-        def delayed(operations):
-            started.set()
-            self.assertTrue(resume.wait(5))
-            return original(operations)
-
-        with patch.object(self.table, "submit_transaction", side_effect=delayed):
-            with ThreadPoolExecutor() as executor:
-                future = executor.submit(self.store.create_order, issue, safety)
-                self.assertTrue(started.wait(5))
-                caller = self.table.get_entity("surecall", "caller_12045550100")
-                caller["maintenance"] = "delete"
-                self.table.update_entity(caller, etag=caller.metadata["etag"])
-                resume.set()
-                with self.assertRaises(Conflict):
-                    future.result(5)
-        with self.assertRaises(Conflict):
-            self.store.caller_history("12045550100")
-
-    def test_concurrent_creates_reconcile_to_one_order(self):
-        issue, safety = self.ready()
-        barrier = threading.Barrier(2)
-        original = self.table.submit_transaction
-
-        def concurrent(operations):
-            barrier.wait(5)
-            return original(operations)
-
-        with patch.object(self.table, "submit_transaction", side_effect=concurrent):
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                futures = [
-                    executor.submit(self.store.create_order, issue, safety) for _ in range(2)
-                ]
-                outcomes = []
-                for future in futures:
-                    try:
-                        outcomes.append(future.result(5)["outcome"])
-                    except Conflict:
-                        outcomes.append("conflict")
-        self.assertCountEqual(outcomes, ["confirmed", "conflict"])
-        self.assertEqual(self.store.create_order(issue, safety)["outcome"], "confirmed")
-        self.assertEqual(len(self.store.caller_history("12045550100")[0]["workOrders"]), 1)
-
-    def test_unknown_response_can_be_reconciled_without_duplicate(self):
-        issue, safety = self.ready()
-        original = self.table.submit_transaction
-
-        def commit_then_fail(operations):
-            original(operations)
-            raise ServiceResponseError("simulated lost response")
-
-        with patch.object(self.table, "submit_transaction", side_effect=commit_then_fail):
-            with self.assertRaises(Unavailable):
-                self.store.create_order(issue, safety)
-        result = self.store.create_order(issue, safety)
-        self.assertEqual(result["outcome"], "confirmed")
-        self.assertEqual(len(self.store.caller_history("12045550100")[0]["workOrders"]), 1)
-
     def test_missing_table_is_not_reported_as_missing_order(self):
         error = ResourceNotFoundError()
         error.error_code = TableErrorCode.TABLE_NOT_FOUND
         with patch.object(self.table, "get_entity", side_effect=error):
             with self.assertRaises(Unavailable):
-                self.store.get_order("TEST-1")
+                self.store.get_operator_order("TEST-1")
 
     def test_generic_missing_entity_requires_a_reachable_table(self):
         error = ResourceNotFoundError()
         error.error_code = TableErrorCode.RESOURCE_NOT_FOUND
         with patch.object(self.table, "get_entity", side_effect=error):
-            self.assertIsNone(self.store.get_order("TEST-1"))
+            self.assertIsNone(self.store.get_operator_order("TEST-1"))
             with patch.object(
                 self.table, "query_entities", side_effect=ServiceResponseError("unavailable")
             ):
                 with self.assertRaises(Unavailable):
-                    self.store.get_order("TEST-1")
+                    self.store.get_operator_order("TEST-1")
 
     def test_operator_missing_caller_is_not_reported_as_storage_failure(self):
         error = ResourceNotFoundError()
@@ -586,13 +392,6 @@ class HostedStoreTests(unittest.TestCase):
                 json={"callerPhone": "12045550101", "unit": "TEST-2", "caller": "Demo"},
             )
         self.assertEqual(response.status_code, 404)
-
-    def test_expired_session_fails_closed(self):
-        state = self.table.get_entity("surecall", "session")
-        state["expires"] = "2000-01-01T00:00:00+00:00"
-        self.table.update_entity(state, etag=state.metadata["etag"])
-        with self.assertRaises(Conflict):
-            self.store.set_issue("12045550100", "TEST-1", "Door fault")
 
     def test_sdk_serializes_conditional_batch_update(self):
         table = TableClient(
@@ -921,16 +720,17 @@ class CallContextStoreTests(unittest.TestCase):
         self.assertEqual(first_retry, first)
         self.assertNotEqual(first["call_context_id"], second["call_context_id"])
         self.assertNotIn("caller_phone", first)
-        self.assertEqual(
-            self.store.validate_call_context(first["call_context_id"], self.FIRST_CONNECTION),
-            {"revision": 1, "issue_revision": 0, "safety_revision": 0},
-        )
-        self.assertEqual(
-            self.store.validate_call_context(second["call_context_id"], self.SECOND_CONNECTION),
-            {"revision": 1, "issue_revision": 0, "safety_revision": 0},
-        )
+        for opened, connection in (
+            (first, self.FIRST_CONNECTION),
+            (second, self.SECOND_CONNECTION),
+        ):
+            entity = self.store._active_call_context(opened["call_context_id"], connection)
+            self.assertEqual(
+                (entity["revision"], entity["issue_revision"], entity["safety_revision"]),
+                (1, 0, 0),
+            )
         with self.assertRaises(Conflict):
-            self.store.validate_call_context(first["call_context_id"], self.SECOND_CONNECTION)
+            self.store._active_call_context(first["call_context_id"], self.SECOND_CONNECTION)
         with self.assertRaises(Conflict):
             self.store.open_call_context("+12045550100", first_key, self.SECOND_CONNECTION)
         with self.assertRaises(Conflict):
@@ -973,7 +773,7 @@ class CallContextStoreTests(unittest.TestCase):
         entity["expires"] = "2000-01-01T00:00:00+00:00"
         self.table.update_entity(entity, etag=entity.metadata["etag"])
         with self.assertRaises(Conflict):
-            self.store.validate_call_context(context_id, self.FIRST_CONNECTION)
+            self.store._active_call_context(context_id, self.FIRST_CONNECTION)
         with self.assertRaises(Conflict):
             self.store.close_call_context(context_id, self.SECOND_CONNECTION)
 
@@ -984,7 +784,7 @@ class CallContextStoreTests(unittest.TestCase):
         self.assertNotIn("unit", closed_entity)
         self.assertEqual(self.store.close_call_context(context_id, self.FIRST_CONNECTION), closed)
         with self.assertRaises(Conflict):
-            self.store.validate_call_context(context_id, self.FIRST_CONNECTION)
+            self.store._active_call_context(context_id, self.FIRST_CONNECTION)
 
     def test_concurrent_close_retry_recognizes_an_etag_winner(self):
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
@@ -1075,7 +875,7 @@ class CallContextStoreTests(unittest.TestCase):
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
         self.store.update_caller("12045550100", "12045550102", "TEST-3", "Moved Caller")
         with self.assertRaises((Conflict, NotFound)):
-            self.store.validate_call_context(opened["call_context_id"], self.FIRST_CONNECTION)
+            self.store._active_call_context(opened["call_context_id"], self.FIRST_CONNECTION)
 
     def test_existing_unversioned_customer_is_bound_atomically(self):
         caller = self.table.get_entity("surecall", "caller_12045550100")
@@ -1088,7 +888,7 @@ class CallContextStoreTests(unittest.TestCase):
         )
         self.assertTrue(current["record_version"])
         self.assertEqual(context["customer_version"], current["record_version"])
-        self.store.validate_call_context(opened["call_context_id"], self.FIRST_CONNECTION)
+        self.store._active_call_context(opened["call_context_id"], self.FIRST_CONNECTION)
 
     def test_address_verification_is_revision_bound_and_rejects_conflicting_third_field(self):
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
@@ -1129,7 +929,7 @@ class CallContextStoreTests(unittest.TestCase):
             municipality="Chicago",
         )
         with self.assertRaises(Conflict):
-            self.store.validate_call_context(context_id, self.FIRST_CONNECTION)
+            self.store._active_call_context(context_id, self.FIRST_CONNECTION)
 
     def test_concurrent_customer_change_prevents_address_verification_commit(self):
         opened = self.store.open_call_context("+12045550100", str(uuid4()), self.FIRST_CONNECTION)
@@ -1171,7 +971,7 @@ class CallContextStoreTests(unittest.TestCase):
 
     def test_status_is_call_bound_address_gated_and_does_not_require_safety_answer(self):
         with patch(
-            "surecall_backend.backend.table_store._now",
+            "backend.core.table_store._now",
             return_value="2026-01-01T00:00:00+00:00",
         ):
             self.store.create_operator_order("12045550100", "10000009", "Door", "OPEN")
@@ -1662,32 +1462,6 @@ class CallContextHttpTests(unittest.TestCase):
                 "/api/call-context/verify-address", headers=gateway_headers, json=body
             )
             self.assertEqual(verified.json(), {"outcome": "verified", "revision": 2})
-            protected = client.post(
-                "/mcp",
-                headers={
-                    **gateway_headers,
-                    "x-surecall-call-context": opened["callContextId"],
-                    "x-surecall-provider-connection-id": self.PROVIDER_CONNECTION,
-                    "accept": "application/json, text/event-stream",
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "set_issue",
-                        "arguments": {
-                            "caller_phone": "12045550100",
-                            "unit": "TEST-1",
-                            "summary": "Door fault",
-                        },
-                    },
-                },
-            )
-            self.assertEqual(
-                protected.json()["result"]["structuredContent"],
-                {"outcome": "blocked", "reason": "address_verification_required"},
-            )
             self.assertEqual(
                 client.post(
                     "/api/call-context/verify-address", headers=gateway_headers, json=body
@@ -1695,7 +1469,7 @@ class CallContextHttpTests(unittest.TestCase):
                 409,
             )
 
-    def test_gateway_only_lifecycle_and_protected_mcp_gate(self):
+    def test_gateway_only_lifecycle(self):
         app = create_app(self.store, authorizer=FakeAuthorizer())
         key = str(uuid4())
         body = {
@@ -1743,62 +1517,6 @@ class CallContextHttpTests(unittest.TestCase):
                 ).status_code,
                 422,
             )
-
-            before = copy.deepcopy(self.table.rows)
-            result = client.post(
-                "/mcp",
-                headers={
-                    **headers,
-                    "x-surecall-call-context": context_id,
-                    "x-surecall-provider-connection-id": self.PROVIDER_CONNECTION,
-                    "accept": "application/json, text/event-stream",
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "set_issue",
-                        "arguments": {
-                            "caller_phone": "12045550100",
-                            "unit": "TEST-1",
-                            "summary": "Door fault",
-                        },
-                    },
-                },
-            )
-            self.assertEqual(result.status_code, 200)
-            self.assertEqual(
-                result.json()["result"]["structuredContent"],
-                {"outcome": "blocked", "reason": "address_verification_required"},
-            )
-            mismatched = client.post(
-                "/mcp",
-                headers={
-                    **headers,
-                    "x-surecall-call-context": context_id,
-                    "x-surecall-provider-connection-id": "acs-other-call",
-                    "accept": "application/json, text/event-stream",
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "set_issue",
-                        "arguments": {
-                            "caller_phone": "12045550100",
-                            "unit": "TEST-1",
-                            "summary": "Cross-call attempt",
-                        },
-                    },
-                },
-            )
-            self.assertEqual(
-                mismatched.json()["result"]["structuredContent"],
-                {"outcome": "blocked", "reason": "call_context_unavailable"},
-            )
-            self.assertEqual(self.table.rows, before)
 
             wrong_close = client.post(
                 "/api/call-context/close",
@@ -1869,8 +1587,8 @@ class HostedHttpTests(unittest.TestCase):
             dist.mkdir(parents=True)
             script = dist / "operator.js"
             script.write_text("test bundle", encoding="utf-8")
-            host_file = root / "surecall" / "api" / "app.py"
-            with patch("surecall_backend.api.app.__file__", str(host_file)):
+            host_file = root / "backend" / "api" / "app.py"
+            with patch("backend.api.app.__file__", str(host_file)):
                 app = create_app(
                     TableStore(FakeTable()),
                     authorizer=FakeAuthorizer(),
@@ -2005,7 +1723,7 @@ class HostedHttpTests(unittest.TestCase):
         }
         with (
             patch.dict(os.environ, environment, clear=True),
-            patch("surecall_backend.api.app.azure_tracer", return_value=None),
+            patch("backend.api.app.azure_tracer", return_value=None),
             patch.object(
                 TableServiceClient,
                 "create_table_if_not_exists",
@@ -2049,155 +1767,13 @@ class HostedHttpTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         app_from_environment()
 
-    def test_connectivity_tool_is_authenticated_and_does_not_access_call_data(self):
-        store = Mock(spec=TableStore)
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
-        app = create_app(
-            store,
-            authorizer=FakeAuthorizer(),
-            tracer=provider.get_tracer("test"),
-        )
-        request = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "check_connectivity", "arguments": {}},
-        }
-        with TestClient(app) as client:
-            self.assertEqual(client.post("/mcp", json=request).status_code, 401)
-            self.assertEqual(
-                client.post(
-                    "/mcp", headers={"authorization": "Bearer operator-token"}, json=request
-                ).status_code,
-                403,
-            )
-            response = client.post(
-                "/mcp",
-                headers={
-                    "authorization": "Bearer mcp-token",
-                    "accept": "application/json, text/event-stream",
-                },
-                json=request,
-            )
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(
-                response.json()["result"]["structuredContent"],
-                {"outcome": "confirmed", "message": "SureCall backend connection is working."},
-            )
-        self.assertEqual(store.mock_calls, [])
-        spans = exporter.get_finished_spans()
-        operation = next(span for span in spans if span.name == "check_connectivity")
-        request_span = next(span for span in spans if span.name == "mcp_request")
-        self.assertEqual(operation.attributes["surecall.outcome"], "confirmed")
-        self.assertEqual(operation.parent.span_id, request_span.context.span_id)
-
-    def test_connectivity_rejects_untrusted_correlation_values_in_logs(self):
-        app = create_app(Mock(spec=TableStore), authorizer=FakeAuthorizer())
-        request = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "check_connectivity", "arguments": {}},
-        }
-        with TestClient(app) as client:
-            for value in ("not-a-uuid", "11111111-1111-1111-1111-111111111111"):
-                with self.subTest(value=value):
-                    with self.assertLogs("surecall.mcp.server", level="WARNING") as logs:
-                        response = client.post(
-                            "/mcp",
-                            headers={
-                                "authorization": "Bearer mcp-token",
-                                "accept": "application/json, text/event-stream",
-                                "x-surecall-check-id": value,
-                            },
-                            json=request,
-                        )
-                    self.assertEqual(response.status_code, 200)
-                    self.assertIn("Invalid MCP connectivity correlation ID", logs.output[0])
-                    self.assertNotIn(value, str(logs.output))
-
-    def test_mcp_operations_fail_closed_without_trusted_call_context(self):
-        table = FakeTable()
-        store = TableStore(table)
-        app = create_app(store, authorizer=FakeAuthorizer())
-        operator = {"authorization": "Bearer operator-token"}
-        mcp = {"authorization": "Bearer mcp-token", "accept": "application/json, text/event-stream"}
-        with TestClient(app) as client:
-            created = client.post(
-                "/api/callers",
-                headers=operator,
-                json={
-                    "callerPhone": "12045550100",
-                    "unit": "TEST-1",
-                    "caller": "Demo Caller",
-                    "streetName": "Example Street",
-                    "streetNumber": "12",
-                },
-            )
-            self.assertEqual(created.status_code, 201)
-            arm = client.post("/api/session/arm", headers=operator, json={})
-            self.assertEqual(arm.status_code, 200)
-            self.assertEqual(set(arm.json()), {"expires"})
-
-            def invoke(name, arguments):
-                response = client.post(
-                    "/mcp",
-                    headers=mcp,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "tools/call",
-                        "params": {"name": name, "arguments": arguments},
-                    },
-                )
-                self.assertEqual(response.status_code, 200)
-                return response.json()["result"]["structuredContent"]
-
-            order = store.create_operator_order("12045550100", "10000123", "Door fault", "OPEN")
-            before = copy.deepcopy(table.rows)
-            for name, arguments in (
-                ("get_caller_history", {"caller_phone": "12045550100"}),
-                ("get_open_work_order", {"wo_id": order["woId"]}),
-                (
-                    "set_issue",
-                    {"caller_phone": "12045550100", "unit": "TEST-1", "summary": "Door fault"},
-                ),
-                ("record_safety", {"issue_revision": 1, "safe": True}),
-                ("create_work_order", {"issue_revision": 1, "safety_revision": 1}),
-                ("report_hazard", {}),
-            ):
-                with self.subTest(tool=name):
-                    self.assertEqual(
-                        invoke(name, arguments),
-                        {"outcome": "blocked", "reason": "call_context_unavailable"},
-                    )
-            self.assertEqual(table.rows, before)
-            self.assertEqual(
-                client.get(f"/api/work-orders/{order['woId']}", headers=operator).status_code,
-                200,
-            )
-
-    def test_credentials_are_separate_and_mcp_exposes_no_admin_tools(self):
-        store = TableStore(FakeTable())
+    def test_mcp_exposes_only_the_greeting_lookup_and_separates_credentials(self):
         operator, mcp = "Bearer operator-token", "Bearer mcp-token"
-        app = create_app(store, authorizer=FakeAuthorizer())
+        app = create_app(TableStore(FakeTable()), authorizer=FakeAuthorizer())
         with TestClient(app) as client:
-            self.assertEqual(client.post("/api/session/arm", json={}).status_code, 401)
+            self.assertEqual(client.get("/api/callers").status_code, 401)
             self.assertEqual(
-                client.post(
-                    "/api/session/arm", headers={"authorization": mcp}, json={}
-                ).status_code,
-                403,
-            )
-            self.assertEqual(
-                client.post(
-                    "/api/session/arm",
-                    headers={"authorization": operator},
-                    json={},
-                ).status_code,
-                200,
+                client.get("/api/callers", headers={"authorization": mcp}).status_code, 403
             )
             headers = {"authorization": mcp, "accept": "application/json, text/event-stream"}
             self.assertEqual(
@@ -2219,19 +1795,7 @@ class HostedHttpTests(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 200)
             tools = {item["name"] for item in response.json()["result"]["tools"]}
-            self.assertEqual(
-                tools,
-                {
-                    "check_connectivity",
-                    "get_open_work_order",
-                    "get_caller_history",
-                    "set_issue",
-                    "record_safety",
-                    "report_hazard",
-                    "create_work_order",
-                    "lookup_caller_greeting",
-                },
-            )
+            self.assertEqual(tools, {"lookup_caller_greeting"})
 
     def test_disabled_auth_accepts_only_loopback(self):
         app = create_app(TableStore(FakeTable()), authorizer=None)
@@ -2282,7 +1846,7 @@ class HostedHttpTests(unittest.TestCase):
             response = client.post(
                 "/mcp",
                 headers={
-                    "authorization": "Bearer mcp-token",
+                    "authorization": "Bearer gateway-token",
                     "accept": "application/json, text/event-stream",
                     "traceparent": "SENTINEL-TRACE",
                 },
@@ -2290,21 +1854,25 @@ class HostedHttpTests(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
-                    "params": {"name": "get_open_work_order", "arguments": {"wo_id": "SENTINEL"}},
+                    "params": {
+                        "name": "lookup_caller_greeting",
+                        "arguments": {"caller_phone": "SENTINEL"},
+                    },
                 },
             )
             self.assertEqual(response.status_code, 200)
         spans = exporter.get_finished_spans()
         self.assertEqual(len(spans), 2)
         self.assertNotIn("SENTINEL", str([span.attributes for span in spans]))
-        operation = next(span for span in spans if span.name == "lookup_order")
+        operation = next(span for span in spans if span.name == "lookup_caller_greeting")
         request = next(span for span in spans if span.name == "mcp_request")
-        self.assertEqual(operation.attributes["surecall.outcome"], "blocked")
-        self.assertTrue(request.attributes["surecall.traceparent.present"])
-        self.assertNotIn("surecall.traceparent.fingerprint", request.attributes)
-        self.assertFalse(request.attributes["surecall.traceparent.valid"])
-        self.assertNotIn("surecall.incoming_trace_id.fingerprint", request.attributes)
-        self.assertFalse(request.attributes["surecall.x-ms-client-request-id.present"])
+        self.assertEqual(operation.attributes["app.outcome"], "invalid")
+        self.assertEqual(operation.parent.span_id, request.context.span_id)
+        self.assertTrue(request.attributes["app.traceparent.present"])
+        self.assertNotIn("app.traceparent.fingerprint", request.attributes)
+        self.assertFalse(request.attributes["app.traceparent.valid"])
+        self.assertNotIn("app.incoming_trace_id.fingerprint", request.attributes)
+        self.assertFalse(request.attributes["app.x-ms-client-request-id.present"])
 
     def test_gateway_caller_lookup_is_identity_scoped_and_minimal(self):
         store = TableStore(FakeTable())
@@ -2333,7 +1901,7 @@ class HostedHttpTests(unittest.TestCase):
                 found.json()["result"]["structuredContent"],
                 {"outcome": "matched", "greeting_name": "Demo Caller"},
             )
-            with self.assertLogs("surecall.mcp.server", level="WARNING") as logs:
+            with self.assertLogs("app.mcp.server", level="WARNING") as logs:
                 blocked = client.post(
                     "/mcp",
                     headers={
@@ -2352,25 +1920,6 @@ class HostedHttpTests(unittest.TestCase):
                     json=request,
                 ).status_code,
                 403,
-            )
-            caller_history = {
-                **request,
-                "id": 4,
-                "params": {
-                    "name": "get_caller_history",
-                    "arguments": {"caller_phone": "+12045550100"},
-                },
-            }
-            still_blocked = client.post(
-                "/mcp",
-                headers={
-                    "authorization": "Bearer gateway-token",
-                    "accept": "application/json, text/event-stream",
-                },
-                json=caller_history,
-            )
-            self.assertEqual(
-                still_blocked.json()["result"]["structuredContent"]["outcome"], "blocked"
             )
 
     def test_local_gateway_caller_lookup_requires_unforwarded_loopback(self):
@@ -2406,49 +1955,6 @@ class HostedHttpTests(unittest.TestCase):
             )
             self.assertEqual(forwarded.status_code, 403)
 
-    def test_handoff_diagnostics_do_not_record_trace_or_raw_metadata(self):
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
-        app = create_app(
-            TableStore(FakeTable()),
-            authorizer=FakeAuthorizer(),
-            tracer=provider.get_tracer("test"),
-        )
-        trace_id = "1234567890abcdef1234567890abcdef"
-        with TestClient(app) as client:
-            response = client.post(
-                "/mcp",
-                headers={
-                    "authorization": "Bearer mcp-token",
-                    "accept": "application/json, text/event-stream",
-                    "traceparent": f"00-{trace_id}-1234567890abcdef-01",
-                    "x-ms-foundry-baggage": "SENTINEL-METADATA",
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {"name": "report_hazard", "arguments": {}},
-                },
-            )
-            self.assertEqual(
-                response.json()["result"]["structuredContent"],
-                {"outcome": "blocked", "reason": "call_context_unavailable"},
-            )
-        spans = exporter.get_finished_spans()
-        request = next(span for span in spans if span.name == "mcp_request")
-        handoff = next(span for span in spans if span.name == "report_hazard")
-        self.assertTrue(request.attributes["surecall.traceparent.valid"])
-        self.assertTrue(request.attributes["surecall.x-ms-foundry-baggage.present"])
-        self.assertEqual(request.attributes["http.response.status_code"], 200)
-        self.assertNotIn("surecall.incoming_trace_id.fingerprint", request.attributes)
-        self.assertEqual(handoff.attributes["surecall.reason"], "call_context_unavailable")
-        self.assertEqual(handoff.attributes["surecall.transfer"], "not_attempted")
-        self.assertEqual(handoff.parent.span_id, request.context.span_id)
-        self.assertNotIn(trace_id, str([span.attributes for span in spans]))
-        self.assertNotIn("SENTINEL-METADATA", str([span.attributes for span in spans]))
-
     def test_bad_requests_do_not_put_secrets_or_arguments_in_process_logs(self):
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
@@ -2469,8 +1975,8 @@ class HostedHttpTests(unittest.TestCase):
                         "id": 1,
                         "method": "tools/call",
                         "params": {
-                            "name": "record_safety",
-                            "arguments": {"issue_revision": "SENTINEL-INPUT", "safe": True},
+                            "name": "lookup_caller_greeting",
+                            "arguments": {"caller_phone": ["SENTINEL-INPUT"]},
                         },
                     },
                 )
@@ -2484,7 +1990,7 @@ class HostedHttpTests(unittest.TestCase):
         call_id = "12345678-1234-4234-8234-123456789abc"
         conversation_id = "abcdefab-1234-4234-8234-123456789abc"
         trace_id = "1234567890abcdef1234567890abcdef"
-        with self.assertLogs("surecall", level="DEBUG") as captured, TestClient(app) as client:
+        with self.assertLogs("app", level="DEBUG") as captured, TestClient(app) as client:
             response = client.post(
                 "/mcp",
                 headers={
@@ -2503,8 +2009,8 @@ class HostedHttpTests(unittest.TestCase):
                     "id": 1,
                     "method": "tools/call",
                     "params": {
-                        "name": "get_open_work_order",
-                        "arguments": {"wo_id": "SENTINEL-ARGUMENT"},
+                        "name": "lookup_caller_greeting",
+                        "arguments": {"caller_phone": "SENTINEL-ARGUMENT"},
                         "_meta": {
                             "context": {"conversationId": conversation_id},
                             "callerPhone": "+12045550102",
@@ -2517,7 +2023,7 @@ class HostedHttpTests(unittest.TestCase):
         self.assertEqual(response.json()["result"]["structuredContent"]["outcome"], "blocked")
         events = {}
         for record in captured.records:
-            if record.name == "surecall.diagnostics":
+            if record.name == "app.diagnostics":
                 name, body = record.getMessage().split(" ", 1)
                 events[name] = json.loads(body)
         request = events["mcp_request"]
@@ -2552,7 +2058,7 @@ class HostedHttpTests(unittest.TestCase):
 
     def test_info_logging_excludes_debug_metadata(self):
         app = create_app(TableStore(FakeTable()), authorizer=FakeAuthorizer())
-        with self.assertLogs("surecall", level="INFO") as captured, TestClient(app) as client:
+        with self.assertLogs("app", level="INFO") as captured, TestClient(app) as client:
             client.post(
                 "/mcp",
                 headers={
@@ -2564,14 +2070,17 @@ class HostedHttpTests(unittest.TestCase):
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "tools/call",
-                    "params": {"name": "report_hazard", "arguments": {}},
+                    "params": {
+                        "name": "lookup_caller_greeting",
+                        "arguments": {"caller_phone": "+12045550101"},
+                    },
                 },
             )
         self.assertNotIn("+12045550101", " ".join(captured.output))
         self.assertFalse(any(record.levelno == logging.DEBUG for record in captured.records))
 
     def test_log_level_configuration_validates_values(self):
-        app_logger = logging.getLogger("surecall")
+        app_logger = logging.getLogger("app")
         with (
             patch.object(app_logger, "handlers", [logging.NullHandler()]),
             patch.object(app_logger, "setLevel") as set_level,

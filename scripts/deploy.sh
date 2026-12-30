@@ -27,8 +27,8 @@ for command in terraform az; do
 done
 
 umask 077
-bootstrap_plan="$(mktemp "${TMPDIR:-/tmp}/surecall-bootstrap.XXXXXXXX")"
-full_plan="$(mktemp "${TMPDIR:-/tmp}/surecall-full.XXXXXXXX")"
+bootstrap_plan="$(mktemp "${TMPDIR:-/tmp}/deploy-bootstrap.XXXXXXXX")"
+full_plan="$(mktemp "${TMPDIR:-/tmp}/deploy-full.XXXXXXXX")"
 trap 'rm -f -- "$bootstrap_plan" "$full_plan"' EXIT
 
 confirm() {
@@ -67,20 +67,20 @@ terraform -chdir=infra apply -input=false "$bootstrap_plan"
 registry="$(terraform -chdir=infra output -raw backend_registry_name)"
 subscription="$(terraform -chdir=infra output -raw backend_registry_subscription_id)"
 if "$build_gateway" && ! "$build_backend"; then
-  digest="$(deployed_digest backend azurerm_container_app.backend surecall-gptlive)"
+  digest="$(deployed_digest backend azurerm_container_app.backend backend)"
 elif "$build_backend" && ! "$build_gateway"; then
-  gateway_digest="$(deployed_digest gateway 'azurerm_container_app.gateway[0]' surecall-gateway)"
+  gateway_digest="$(deployed_digest gateway 'azurerm_container_app.gateway[0]' gateway)"
 fi
 
 if "$build_backend"; then
   tag="$(date -u +%Y%m%d%H%M%S)-$$"
   az acr build --subscription "$subscription" --registry "$registry" \
-    --image "surecall-gptlive:$tag" .
+    --image "backend:$tag" .
   digest="$(az acr repository show --subscription "$subscription" --name "$registry" \
-    --image "surecall-gptlive:$tag" --query digest --output tsv)"
+    --image "backend:$tag" --query digest --output tsv)"
 elif ! "$build_gateway"; then
   if ! digest="$(az acr repository show-tags --subscription "$subscription" --name "$registry" \
-    --repository surecall-gptlive --detail --orderby time_desc --top 1 \
+    --repository backend --detail --orderby time_desc --top 1 \
     --query '[0].digest' --output tsv)"; then
     echo "Could not look up the registry image. For the first deployment, run with --build." >&2
     exit 1
@@ -99,12 +99,12 @@ echo "Using backend image digest: $digest"
 if "$build_gateway"; then
   gateway_tag="$(date -u +%Y%m%d%H%M%S)-$$"
   az acr build --subscription "$subscription" --registry "$registry" \
-    --file Dockerfile.gateway --image "surecall-gateway:$gateway_tag" .
+    --file Dockerfile.gateway --image "gateway:$gateway_tag" .
   gateway_digest="$(az acr repository show --subscription "$subscription" --name "$registry" \
-    --image "surecall-gateway:$gateway_tag" --query digest --output tsv)"
+    --image "gateway:$gateway_tag" --query digest --output tsv)"
 elif ! "$build_backend"; then
   if ! gateway_digest="$(az acr repository show-tags --subscription "$subscription" --name "$registry" \
-    --repository surecall-gateway --detail --orderby time_desc --top 1 \
+    --repository gateway --detail --orderby time_desc --top 1 \
     --query '[0].digest' --output tsv)"; then
     echo "Could not look up the gateway image. For the first deployment, use --build." >&2
     exit 1

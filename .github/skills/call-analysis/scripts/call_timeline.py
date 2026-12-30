@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 _REPO = Path(__file__).resolve().parents[4]
-_ENV_FILE = _REPO / "src" / "surecall_gateway" / ".env"
+_ENV_FILE = _REPO / "src" / "gateway" / ".env"
 _SESSION_ID = re.compile(r"live_[A-Za-z0-9_-]{1,59}")
 _TRACE_ID = re.compile(r"[0-9a-f]{32}")
 _CALL_ID = re.compile(r"[0-9a-f]{16}")
@@ -68,7 +68,7 @@ def resolve_session(app_id: str, since: str, identifier: str) -> str | None:
     if _TRACE_ID.fullmatch(identifier):
         condition = f'operation_Id == "{identifier}"'
     elif _CALL_ID.fullmatch(identifier):
-        condition = f'tostring(customDimensions["surecall.call.id"]) == "{identifier}"'
+        condition = f'tostring(customDimensions["app.call.id"]) == "{identifier}"'
     else:
         raise SystemExit("Expected a live_ session ID, 32-hex trace ID or 16-hex gateway call ID")
     rows = query(
@@ -147,7 +147,7 @@ def fetch_timeline(app_id: str, since: str, session: str) -> list[Row]:
             '| where tostring(customDimensions["gen_ai.operation.name"]) '
             'in ("invoke_agent", "chat") '
             '| where tostring(customDimensions["gen_ai.agent.name"]) '
-            f'!startswith "surecall-voice" {projection}',
+            f'!contains "voice" {projection}',
         )
         for row in matched:
             row["time_matched"] = True
@@ -227,14 +227,14 @@ def describe(row: Row) -> tuple[str, str]:
     if name.startswith("gateway."):
         details = [name]
         for key, label in (
-            ("surecall.delegation.id", "delegation"),
-            ("surecall.directive", "directive"),
-            ("surecall.checkpoint", "checkpoint"),
-            ("surecall.inference.purpose", "purpose"),
-            ("surecall.inference.request_ms", "request_ms"),
-            ("surecall.outcome", "outcome"),
-            ("surecall.call.end_reason", "end_reason"),
-            ("surecall.call.control_state", "control_state"),
+            ("app.delegation.id", "delegation"),
+            ("app.directive", "directive"),
+            ("app.checkpoint", "checkpoint"),
+            ("app.inference.purpose", "purpose"),
+            ("app.inference.request_ms", "request_ms"),
+            ("app.outcome", "outcome"),
+            ("app.call.end_reason", "end_reason"),
+            ("app.call.control_state", "control_state"),
             ("gen_ai.response.id", "response"),
         ):
             if key in d:
@@ -312,7 +312,7 @@ def main() -> int:
             for row in rows
             if "gen_ai.conversation.id" in row["customDimensions"]
         }
-        calls = {row["customDimensions"].get("surecall.call.id") for row in rows}
+        calls = {row["customDimensions"].get("app.call.id") for row in rows}
         if not session:
             calls.add(args.identifier)
         calls = {call for call in calls if call and _CALL_ID.fullmatch(call)}

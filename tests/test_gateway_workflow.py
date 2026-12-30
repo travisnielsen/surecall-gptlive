@@ -2,20 +2,20 @@ import asyncio
 import unittest
 from dataclasses import replace
 
-from surecall_gateway.calls import Call
-from surecall_gateway.intake import DuplicateResult
-from surecall_gateway.observation_state import ObservationDisposition, ObservationState
-from surecall_gateway.semantic import ObservationInput, ObservationResult, SemanticObservation
-from surecall_gateway.spoken_evidence import (
+from gateway.call_observer import CallerObservation, ObservationInput, ObservationResult
+from gateway.calls import Call
+from gateway.intake import DuplicateResult
+from gateway.observation_state import ObservationDisposition, ObservationState
+from gateway.spoken_evidence import (
     SAFETY_QUESTION,
     TEXT_UPDATES_QUESTION,
     IntakePromptEvidence,
     SafetyQuestionEvidence,
     issue_review_prompt,
 )
-from surecall_gateway.transcript import TranscriptCandidate
-from surecall_gateway.workflow import CallWorkflow, OperationKind, WorkflowPhase
-from tests.test_gateway_semantic import observation
+from gateway.transcript import TranscriptCandidate
+from gateway.workflow import CallWorkflow, OperationKind, WorkflowPhase
+from tests.test_gateway_call_observer import observation
 
 
 class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
@@ -41,7 +41,7 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
             text,
         )
         result = ObservationResult(
-            source, SemanticObservation.model_validate(observation(**fields))
+            source, CallerObservation.model_validate(observation(**fields))
         )
         await self.observations.observed(candidate, result)
         return candidate, source
@@ -130,7 +130,7 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         result = ObservationResult(
             source,
-            SemanticObservation.model_validate(
+            CallerObservation.model_validate(
                 observation(safety="no_danger", safety_evidence="Nobody is hurt")
             ),
         )
@@ -282,7 +282,7 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
         hazard_source = replace(source, turn_id="4", utterance="Smoke")
         result = ObservationResult(
             hazard_source,
-            SemanticObservation.model_validate(
+            CallerObservation.model_validate(
                 observation(safety="danger", safety_evidence="Smoke")
             ),
         )
@@ -347,8 +347,8 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
             await self.workflow.track_operation(
                 self.workflow.snapshot.revision, OperationKind.STATUS
             )
-        await self.observations.advance(
-            operation.revision, operation.revision.workflow_revision + 1, 0
+        await self.observations.transition(
+            operation.revision, operation.revision.workflow_revision + 1, 0, lambda: None
         )
         with self.assertRaises(ValueError):
             await self.workflow.finish_operation(operation)
@@ -374,7 +374,7 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
         source = ObservationInput(self.call.diagnostic_id, "1", ("event-1",), 2, 0, 0, "Smoke")
         result = ObservationResult(
             source,
-            SemanticObservation.model_validate(
+            CallerObservation.model_validate(
                 observation(safety="danger", safety_evidence="Smoke")
             ),
         )

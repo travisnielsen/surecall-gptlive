@@ -38,9 +38,9 @@ class DeployScriptTests(unittest.TestCase):
                 'if [[ "$2" == console ]]; then\n'
                 '  read -r expression\n'
                 '  if [[ "$expression" == *"azurerm_container_app.backend"* ]]; then\n'
-                '    echo "\\"demoacr.azurecr.io/surecall-gptlive@$DEPLOYED_BACKEND_DIGEST\\""\n'
+                '    echo "\\"demoacr.azurecr.io/backend@$DEPLOYED_BACKEND_DIGEST\\""\n'
                 '  else\n'
-                '    echo "\\"demoacr.azurecr.io/surecall-gateway@$DEPLOYED_GATEWAY_DIGEST\\""\n'
+                '    echo "\\"demoacr.azurecr.io/gateway@$DEPLOYED_GATEWAY_DIGEST\\""\n'
                 '  fi\n'
                 'fi\n'
             )
@@ -50,11 +50,11 @@ class DeployScriptTests(unittest.TestCase):
                 'printf "az %s\\n" "$*" >> "$CALLS"\n'
                 'if [[ "$1 $2 $3" == "acr repository show-tags" && "$LOOKUP_FAILS" == 1 ]]; '
                 "then echo 'Registry lookup failed' >&2; exit 1; fi\n"
-                'if [[ "$*" == *"--repository surecall-gateway"* && '
+                'if [[ "$*" == *"--repository gateway"* && '
                 '"$GATEWAY_LOOKUP_FAILS" == 1 ]]; '
                 "then echo 'Gateway lookup failed' >&2; exit 1; fi\n"
-                'if [[ "$*" == *"--repository surecall-gateway"* || '
-                '"$*" == *"--image surecall-gateway:"* ]]; then '
+                'if [[ "$*" == *"--repository gateway"* || '
+                '"$*" == *"--image gateway:"* ]]; then '
                 'echo "$GATEWAY_DIGEST"; exit 0; fi\n'
                 'if [[ "$1 $2 $3" == "acr repository show" || '
                 '"$1 $2 $3" == "acr repository show-tags" ]]; then echo "$DIGEST"; fi\n'
@@ -82,7 +82,7 @@ class DeployScriptTests(unittest.TestCase):
                 check=False,
             )
             calls = log.read_text().splitlines()
-            remaining_plans = list(path.glob("surecall-*"))
+            remaining_plans = list(path.glob("deploy-*"))
         return result, calls, remaining_plans
 
     def test_build_digest_is_used_in_full_plan(self):
@@ -113,7 +113,7 @@ class DeployScriptTests(unittest.TestCase):
             and f"-var=gateway_image_digest={GATEWAY_DIGEST}" in call
             for call in calls
         ))
-        self.assertFalse(any("--repository surecall-gptlive" in call for call in calls))
+        self.assertFalse(any("--repository backend" in call for call in calls))
         self.assertEqual(remaining, [])
 
     def test_backend_only_build_preserves_deployed_gateway_image(self):
@@ -127,7 +127,7 @@ class DeployScriptTests(unittest.TestCase):
             and f"-var=gateway_image_digest={DEPLOYED_GATEWAY_DIGEST}" in call
             for call in calls
         ))
-        self.assertFalse(any("--repository surecall-gateway" in call for call in calls))
+        self.assertFalse(any("--repository gateway" in call for call in calls))
         self.assertEqual(remaining, [])
 
     def test_selective_build_rejects_missing_deployed_other_image(self):
@@ -162,7 +162,7 @@ class DeployScriptTests(unittest.TestCase):
             )
         )
         self.assertTrue(any(f"-var=backend_image_digest={DIGEST}" in c for c in calls))
-        self.assertTrue(any("--repository surecall-gateway" in c for c in calls))
+        self.assertTrue(any("--repository gateway" in c for c in calls))
         self.assertTrue(any(
             f"-var=gateway_image_digest={GATEWAY_DIGEST}" in c
             and "-var=enable_gateway=true" in c

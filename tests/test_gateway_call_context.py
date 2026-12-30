@@ -12,9 +12,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from surecall_backend.api.app import create_app
-from surecall_backend.backend.table_store import TableStore
-from surecall_gateway.call_context import (
+from backend.api.app import create_app
+from backend.core.table_store import TableStore
+from gateway.call_context import (
     CallContext,
     CallContextBackend,
     CallContextSession,
@@ -23,9 +23,9 @@ from surecall_gateway.call_context import (
     DuplicateSnapshot,
     OpenOrder,
 )
-from surecall_gateway.calls import Call
-from surecall_gateway.mcp_client import McpConnectivityClient
-from surecall_gateway.telemetry import GatewayTelemetry
+from gateway.calls import Call
+from gateway.mcp_client import McpConnectivityClient
+from gateway.telemetry import GatewayTelemetry
 from tests.test_hosted_backend import FakeAuthorizer, FakeTable
 
 
@@ -122,7 +122,7 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         backend.reference_address.assert_awaited_once_with(contexts[0], "provider-call")
         self.assertTrue(await session.verify_address(street_number="100", city="Chicago"))
         self.assertIs(session.verified_address, reference)
-        with patch("surecall_gateway.call_context.datetime") as clock:
+        with patch("gateway.call_context.datetime") as clock:
             clock.now.return_value = expiry + timedelta(seconds=1)
             self.assertIsNone(session.verified_address)
             with self.assertRaises(ValueError):
@@ -1028,7 +1028,7 @@ class CallContextBackendTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(entered.wait(), 1)
         closing = asyncio.create_task(session.close())
         await asyncio.sleep(0)
-        with self.assertLogs("surecall.gateway", level="WARNING") as captured:
+        with self.assertLogs("gateway", level="WARNING") as captured:
             release.set()
             with self.assertRaises(ValueError):
                 await creation

@@ -64,7 +64,7 @@ resource "azuread_application" "backend" {
       id                         = random_uuid.operator_scope.result
       value                      = "Operator.Access"
       type                       = "Admin"
-      admin_consent_display_name = "Operate the demo SureCall demo"
+      admin_consent_display_name = "Operate the demo"
       admin_consent_description  = "Allow the signed-in operator to use the demo backend."
       enabled                    = true
     }
@@ -75,7 +75,7 @@ resource "azuread_application" "backend" {
     allowed_member_types = ["Application"]
     display_name         = "MCP access"
     description          = "Allow an assigned service identity to use the MCP endpoint."
-    value                = "Surecall.Mcp"
+    value                = "Mcp.Invoke"
     enabled              = true
   }
 
@@ -84,7 +84,7 @@ resource "azuread_application" "backend" {
     allowed_member_types = ["User"]
     display_name         = "Demo operator"
     description          = "Allow an assigned operator to use the demo backend."
-    value                = "Surecall.Operator"
+    value                = "Operator.Manage"
     enabled              = true
   }
 }

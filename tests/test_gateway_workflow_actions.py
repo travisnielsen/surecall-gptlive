@@ -5,16 +5,13 @@ from unittest.mock import AsyncMock
 
 from websockets.exceptions import ConnectionClosed
 
-from surecall_gateway.call_control import CallControlState, ControlState
-from surecall_gateway.calls import Call
-from surecall_gateway.live_directives import Directive
-from surecall_gateway.media import Playback, PlaybackInterrupted
-from surecall_gateway.observation_state import ObservationDisposition
-from surecall_gateway.workflow import WorkflowPhase
-from surecall_gateway.workflow_actions import WorkflowActions
-from surecall_gateway.workflow_runtime import WorkflowRuntime
-from tests.test_gateway_semantic import observation
-from tests.test_gateway_workflow_runtime import FixtureInterpreter
+from gateway.call_control import CallControlState, ControlState
+from gateway.calls import Call
+from gateway.live_directives import Directive
+from gateway.media import Playback, PlaybackInterrupted
+from gateway.observation_state import ObservationDisposition
+from gateway.workflow import WorkflowPhase
+from gateway.workflow_actions import WorkflowActions
 
 
 class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
@@ -173,48 +170,6 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.announce_terminal.await_count, 2)
         self.provider.hang_up.assert_awaited_once()
 
-    async def test_failed_transfer_waits_for_pending_observation_before_hangup(self):
-        requested = SimpleNamespace(
-            phase=WorkflowPhase.TRANSFERRING,
-            disposition=ObservationDisposition.CONTINUE,
-            change_number=0,
-        )
-        pending = SimpleNamespace(
-            phase=WorkflowPhase.TRANSFERRING,
-            disposition=ObservationDisposition.OBSERVING,
-            change_number=1,
-        )
-        hazard = SimpleNamespace(
-            phase=WorkflowPhase.TRANSFERRING,
-            disposition=ObservationDisposition.ESCALATE,
-            change_number=2,
-        )
-        self.runtime.workflow.snapshot = requested
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def submit(connection, target, operation):
-            self.runtime.workflow.snapshot = pending
-            await self.call.control.transfer_event(connection, operation, accepted=False)
-
-        async def wait_for_change(_):
-            entered.set()
-            await release.wait()
-            self.runtime.workflow.snapshot = hazard
-
-        self.runtime.observer = SimpleNamespace(
-            state=SimpleNamespace(wait_for_change=wait_for_change)
-        )
-        self.provider.submit_transfer.side_effect = submit
-        task = asyncio.create_task(self.actions.requested_transfer(requested))
-        await asyncio.wait_for(entered.wait(), 1)
-        self.provider.hang_up.assert_not_awaited()
-        release.set()
-        await task
-        self.runtime.announce_terminal.assert_awaited_once_with(
-            Directive.TRANSFER_FAILURE, hazard, timeout=0.03
-        )
-        self.provider.hang_up.assert_awaited_once()
-
     async def test_unknown_transfer_never_hangs_up(self):
         await self.actions.hazard(self.snapshot)
         self.assertEqual(self.call.control.state, ControlState.TRANSFER_UNKNOWN)
@@ -264,112 +219,6 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         await requested_task
         self.provider.submit_transfer.assert_awaited_once()
         self.provider.hang_up.assert_not_awaited()
-
-    async def test_safety_fallback_submits_once_when_hazard_interrupts_announcement(self):
-        events = asyncio.Queue()
-        submitted = asyncio.Event()
-
-        async def send(event, guard):
-            if not guard():
-                return False
-            events.put_nowait(event)
-            return True
-
-        async def submit(connection, target, operation):
-            await self.call.control.transfer_event(connection, operation, accepted=True)
-            submitted.set()
-
-        self.provider.submit_transfer.side_effect = submit
-        self.actions._announcement_timeout = 0.1
-        self.actions._provider_timeout = 0.2
-        runtime = WorkflowRuntime(
-            self.call,
-            FixtureInterpreter(
-                {
-                    "Broken light": observation(
-                        intent="new_issue", issue_description="Broken light"
-                    ),
-                    "Smoke": observation(
-                        issue_description=None, safety="danger", safety_evidence="Smoke"
-                    ),
-                }
-            ),
-            send,
-            on_hazard=self.actions.hazard,
-            on_off_topic_close=self.actions.off_topic,
-            on_requested_transfer=self.actions.requested_transfer,
-            settle_seconds=0.01,
-            safety_fallback_seconds=0.05,
-        )
-        self.actions.runtime = runtime
-        task = asyncio.create_task(runtime.run())
-        try:
-            await asyncio.wait_for(events.get(), 1)
-            runtime.feed({"delta": "Broken light", "start_ms": 100, "end_ms": 110})
-            await asyncio.wait_for(events.get(), 1)
-            announcement = await asyncio.wait_for(events.get(), 1)
-            self.assertIn("transfer you to a live agent", announcement["content"])
-            runtime.feed({"delta": "Smoke", "start_ms": 2000, "end_ms": 2010})
-            await asyncio.wait_for(submitted.wait(), 1)
-            self.assertEqual(self.call.control.state, ControlState.TRANSFER_ACCEPTED)
-            self.provider.submit_transfer.assert_awaited_once()
-            self.provider.hang_up.assert_not_awaited()
-            self.assertFalse(runtime.workflow.snapshot.intake.safety_cleared)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            await runtime.close()
-
-    async def test_safety_fallback_transfers_when_directive_send_stalls(self):
-        lock = asyncio.Lock()
-        started = asyncio.Event()
-        release = asyncio.Event()
-        submitted = asyncio.Event()
-
-        async def send(event, guard):
-            async with lock:
-                if not guard():
-                    return False
-                if "Before we continue" in event["content"]:
-                    started.set()
-                    await release.wait()
-                return True
-
-        async def submit(connection, target, operation):
-            await self.call.control.transfer_event(connection, operation, accepted=True)
-            submitted.set()
-
-        self.provider.submit_transfer.side_effect = submit
-        runtime = WorkflowRuntime(
-            self.call,
-            FixtureInterpreter(
-                {
-                    "Broken light": observation(
-                        intent="new_issue", issue_description="Broken light"
-                    )
-                }
-            ),
-            send,
-            on_hazard=self.actions.hazard,
-            on_off_topic_close=self.actions.off_topic,
-            on_requested_transfer=self.actions.requested_transfer,
-            settle_seconds=0.01,
-            safety_fallback_seconds=0.05,
-        )
-        self.actions.runtime = runtime
-        task = asyncio.create_task(runtime.run())
-        try:
-            runtime.feed({"delta": "Broken light", "start_ms": 100, "end_ms": 110})
-            await asyncio.wait_for(started.wait(), 1)
-            await asyncio.wait_for(submitted.wait(), 1)
-            self.provider.submit_transfer.assert_awaited_once()
-            self.provider.hang_up.assert_not_awaited()
-            self.assertFalse(runtime.workflow.snapshot.intake.safety_cleared)
-        finally:
-            release.set()
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            await runtime.close()
 
     async def test_new_hazard_preempts_normal_goodbye_hangup(self):
         self.snapshot = SimpleNamespace(
@@ -430,7 +279,7 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         player = asyncio.create_task(playback.run())
         closing = asyncio.create_task(actions.normal_close(self.snapshot))
         try:
-            with self.assertLogs("surecall.gateway", level="DEBUG") as logs:
+            with self.assertLogs("gateway", level="DEBUG") as logs:
                 playback.append(bytes(4800), None, None)
                 async with asyncio.timeout(1):
                     while websocket.send_json.await_count < 5:

@@ -7,7 +7,7 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.exceptions import PyJWKClientConnectionError
 
-from surecall_backend.auth import EntraAuthorizer
+from backend.auth import EntraAuthorizer
 
 TENANT = "11111111-1111-1111-1111-111111111111"
 AUDIENCE = "22222222-2222-2222-2222-222222222222"
@@ -46,7 +46,7 @@ class EntraAuthorizationTests(unittest.TestCase):
             "exp": now + 300,
             "oid": GATEWAY_PRINCIPAL if mcp else USER,
             "azp": GATEWAY_CLIENT if mcp else CLIENT,
-            "roles": ["Surecall.Mcp" if mcp else "Surecall.Operator"],
+            "roles": ["Mcp.Invoke" if mcp else "Operator.Manage"],
         }
         if not mcp:
             claims["scp"] = "Operator.Access"

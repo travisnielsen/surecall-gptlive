@@ -1,7 +1,7 @@
 # Demo backend integration
 
-The hosted MCP/API implementation and Terraform are local candidates, not a
-deployed or live-validated service. Use demo data only. This demo is not
+The backend and Terraform have not been validated end to end in Azure. Use demo
+data only. This demo is not
 appropriate for real callers, emergencies, or production.
 
 The store uses the `surecall` Table Storage partition. Switching to this
@@ -17,11 +17,11 @@ bash scripts/azurite_wsl.sh up
 bash scripts/azurite_wsl.sh status
 ```
 
-The `surecall-azurite-wsl` container uses volume `surecall_azurite-data` and
+The `demo-azurite-wsl` container uses volume `demo_azurite-data` and
 loopback ports 11000 (blob), 11001 (queue), and 11002 (table). These do not
 overlap the Chameo emulator's default ports. `down` stops and removes only the
 container, preserving the volume; `logs` shows recent logs. To restart an
-existing stopped container, use `wslc.exe container start surecall-azurite-wsl`.
+existing stopped container, use `wslc.exe container start demo-azurite-wsl`.
 WSL mirrored networking is needed for the loopback endpoint to be reachable
 from the WSL distribution. Use only demo data.
 
@@ -37,7 +37,7 @@ To run the backend locally, set `TABLES_AUTH_MODE=azurite`,
 ```sh
 npm ci --prefix src/web
 npm run build --prefix src/web
-PYTHONPATH=src uv run --locked uvicorn surecall_backend.api.app:app_from_environment \
+PYTHONPATH=src uv run --locked uvicorn backend.api.app:app_from_environment \
   --factory --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers
 ```
 
@@ -55,10 +55,11 @@ put it behind a proxy; disable Uvicorn proxy-header processing as shown.
 
 ## Components and access
 
-One Container App serves authenticated streamable HTTP MCP at `/mcp` and an
-operator API under `/api/`. Both use Entra bearer tokens: MCP requires the
-assigned `Surecall.Mcp` application role and the configured gateway managed
-identity; the operator API requires the `Surecall.Operator` user role
+One Container App serves authenticated streamable HTTP MCP at `/mcp`, the
+gateway's call workflow API under `/api/call-context/`, and an operator API
+under `/api/`. All use Entra bearer tokens: MCP and the call workflow API
+require the assigned `Mcp.Invoke` application role and the configured gateway
+managed identity; the operator API requires the `Operator.Manage` user role
 and delegated `Operator.Access` scope. Neither identity identifies a phone
 call. `/health` is unauthenticated liveness and `/ready` checks Table
 connectivity without returning records.
@@ -82,7 +83,7 @@ does not configure customer-managed keys, queue logging or soft-delete
 settings; check tenant policies before deployment.
 
 Foundry has an inbound private endpoint and private DNS for clients in the
-VNet. The gateway calls the Container App MCP endpoint with Entra authorization.
+VNet. The gateway calls the Container App with Entra authorization.
 Validate DNS, endpoint approval and connectivity after deployment.
 
 The Foundry resource uses an `AIServices` account with project management
@@ -120,9 +121,9 @@ require live verification. Do not enable sensitive-content capture, recording,
 or conversation storage without separate authorization.
 
 The [voice assistant definition](voice-assistant.yaml) is owned by Terraform.
-The data-free `check_connectivity` tool confirms only backend connectivity.
-The gateway may request only a unique caller's greeting name using a phone
-number from the authenticated incoming event. In cloud mode, the lookup
+The only MCP tool is `lookup_caller_greeting`. The gateway may request only a
+unique caller's greeting name using a phone number from the authenticated
+incoming event. In cloud mode, the lookup
 requires the gateway principal and client IDs; the backend trusts that gateway
 to have validated the event. In local disabled-auth mode it is available only
 over direct loopback without forwarding headers. Caller ID is not proof of
@@ -132,9 +133,11 @@ failure, the greeting is generic.
 The greeting name is passed in the Foundry WebSocket URL and can appear in
 external infrastructure logs; use demo names and restrict access and
 retention. The context acknowledgment does not prove speech.
-The operator API remains separately authorized. Work-order and safety tools
-remain fail-closed; the demo cannot transfer calls, dispatch work or send SMS.
-Caller ID is not proof of identity.
+
+The gateway runs address verification, safety questions, status lookup and
+work-order creation through the call workflow API, and performs transfers and
+hangups through ACS itself. The demo cannot dispatch work or send SMS. Caller ID
+is not proof of identity.
 
 ## Operator workflow
 
@@ -149,9 +152,8 @@ Caller ID is not proof of identity.
 3. Use a synthetic caller number that matches the demo record; its stored name
    is used only if the authenticated incoming event provides that number.
    The greeting lookup does not require session arming.
-4. Do not use caller-history, order, or safety tools for a call: they remain blocked
-   until the necessary authorization and address verification are implemented.
-   The store's existing issue and safety state is not an authorization
+4. A voice caller's order details require the address check in the call
+   workflow. The store's issue and safety state is not an authorization
    boundary for a voice caller.
 
 Operator reads: `GET /api/callers` lists demo callers;
@@ -159,8 +161,6 @@ Operator reads: `GET /api/callers` lists demo callers;
 `GET /api/work-orders` lists demo orders, including closed ones, and
 `GET /api/work-orders/{id}` returns a demo order regardless of status.
 The voice-facing open-order lookup still excludes closed and cancelled orders.
-`POST /api/work-orders` accepts `issue_revision` and `safety_revision` and
-uses the store's safety gate; it is an operator-only API, not a voice endpoint.
 Operators can independently create an order through
 `POST /api/callers/{phone}/work-orders` with a caller-provided 8-digit `woId`,
 `description`, `status` and optional `notes`; identical retries
@@ -188,14 +188,14 @@ peer's complete schema.
 
 ## Telemetry and limitations
 
-The application exports only explicitly authored operation spans. Authenticated
-MCP request spans record the presence of selected trace and call-related
-headers and whether `traceparent` is valid, without recording their values.
-Their presence is not a documented identity contract. Request
-spans include the HTTP status, and a `report_hazard` operation span explicitly
-records `surecall.transfer=not_attempted`. The service has no transfer tool,
-so no successful transfer can be observed through it. Raw header values,
-caller information, tool arguments and credentials are not span attributes.
+The application exports only explicitly authored operation spans.
+`call_context_request` spans continue the gateway's trace. Authenticated MCP
+request spans record the presence of selected trace and call-related headers and
+whether `traceparent` is valid, without recording their values. Their presence
+is not a documented identity contract. Request spans include the HTTP status.
+The backend does not transfer calls; look for transfers in gateway telemetry.
+Raw header values, caller information, tool arguments and credentials are not
+span attributes.
 Separately, opt-in `DEBUG` process logs may contain call/session/trace
 identifiers and sanitized MCP metadata, but not caller phone values. See
 [local and Azure logging configuration](../docs/deployment.md#5-start-the-local-backend-local-mode-only);
@@ -211,22 +211,16 @@ spans in Log Analytics:
 ```kusto
 AppDependencies
 | where TimeGenerated > ago(1h)
-| where Name in ("mcp_request", "check_connectivity", "report_hazard")
+| where Name in ("call_context_request", "mcp_request", "lookup_caller_greeting")
 | project TimeGenerated, Name, OperationId, Id, ParentId, Properties
 | order by TimeGenerated asc
 ```
 
-`report_hazard` shows an attempted hazard report, not a transfer request or
-proof that an announcement was heard. A missing span does not prove that no
-handoff was requested; telemetry can be delayed, unavailable, or outside this
-application. Foundry's call record and provider status are separate sources
-for any real transfer lifecycle.
+A missing span does not prove that nothing happened; telemetry can be delayed,
+unavailable, or outside this application. ACS provider status is a separate
+source for the transfer lifecycle.
 
-The model reports the safety answer; the backend cannot prove that the caller
-heard or answered it. GPT-Live can speak independently of backend work, so
-prompting an announcement before transfer or hangup does not guarantee that it
-finishes playing. The candidate instructions request a truthful explanation
-when transfer is unavailable, but the service has no transfer or end-call
-tool. A shared active session cannot bind a request to a phone call. Native
-caller ID, call-control correlation, Azure, voice routing and all spoken
-behavior remain unverified until separately authorized live testing.
+The safety answer is a model interpretation; the backend cannot prove that the
+caller heard or answered the question. GPT-Live can speak independently of
+backend work, so prompting an announcement before transfer or hangup does not
+guarantee that it finishes playing.

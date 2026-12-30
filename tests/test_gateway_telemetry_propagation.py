@@ -6,7 +6,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-from surecall_gateway.telemetry import GatewayTelemetry
+from gateway.telemetry import GatewayTelemetry
 
 
 class GatewayTelemetryPropagationTests(unittest.TestCase):
@@ -19,7 +19,7 @@ class GatewayTelemetryPropagationTests(unittest.TestCase):
         carrier: dict[str, str] = {}
 
         with telemetry.span(
-            "gateway.semantic.observe",
+            "gateway.call_observer.observe",
             call_id="0123456789abcdef",
             turn_id="turn-1",
             agent_name="intake-agent",

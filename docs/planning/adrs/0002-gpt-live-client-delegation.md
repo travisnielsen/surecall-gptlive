@@ -6,7 +6,7 @@ proposed_date: "2026-12-24"
 deciders:
   - Repository Owner
 affected_components:
-  - src/surecall_gateway
+  - src/gateway
   - GPT-Live voice assistant
   - Backend MCP service
 related:
@@ -34,14 +34,14 @@ success_criteria:
 
 ## Context
 
-SureCall needs application control over the context supplied to its voice
+The demo needs application control over the context supplied to its voice
 assistant and the backend work it requests. The current demo also uses a
 caller record to personalize a greeting. Future enterprise workflows need a
 foundation that separates model interaction from authoritative records and
 backend authorization.
 
 > Evidence: [Current architecture](../../architecture.md).
-> Evidence: [Gateway delegation implementation](../../../src/surecall_gateway/delegation.py).
+> Evidence: [Gateway delegation implementation](../../../src/gateway/delegation.py).
 > Evidence: [GPT-Live delegation](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/gpt-live-delegation).
 
 ## Decision drivers

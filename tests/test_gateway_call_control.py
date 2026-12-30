@@ -2,8 +2,8 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock
 
-from surecall_gateway.call_control import CallControlState, ControlState
-from surecall_gateway.calls import Call
+from gateway.call_control import CallControlState, ControlState
+from gateway.calls import Call
 
 
 class CallControlStateTests(unittest.IsolatedAsyncioTestCase):

@@ -1,1 +1,0 @@
-"""SureCall voice-agent application."""

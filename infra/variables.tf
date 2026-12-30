@@ -87,14 +87,8 @@ variable "gpt_live_model_capacity" {
   default     = 6
 }
 
-variable "enable_gateway_workflow" {
-  description = "Enable the experimental call workflow for controlled use."
-  type        = bool
-  default     = false
-}
-
 variable "gateway_transfer_number" {
-  description = "Explicit demo transfer destination in E.164 format; required for the workflow."
+  description = "Explicit demo transfer destination in E.164 format; required for the gateway."
   type        = string
   default     = null
 
@@ -104,44 +98,44 @@ variable "gateway_transfer_number" {
   }
 }
 
-variable "semantic_model_deployment_name" {
-  description = "Deployment name for the semantic interpretation model."
+variable "call_observer_model_deployment_name" {
+  description = "Deployment name for the call observer model."
   type        = string
-  default     = "surecall-semantic"
+  default     = "call-observer"
 }
 
-variable "semantic_model_name" {
-  description = "Text model name verified for semantic interpretation in the target region."
+variable "call_observer_model_name" {
+  description = "Text model name verified for the call observer in the target region."
   type        = string
   default     = null
 }
 
-variable "semantic_model_version" {
+variable "call_observer_model_version" {
   description = "Verified text model version for the target region."
   type        = string
   default     = null
 }
 
-variable "semantic_model_sku" {
-  description = "Verified SKU for the semantic interpretation model."
+variable "call_observer_model_sku" {
+  description = "Verified SKU for the call observer model."
   type        = string
   default     = null
 }
 
-variable "semantic_model_capacity" {
-  description = "Approved capacity for the semantic interpretation model."
+variable "call_observer_model_capacity" {
+  description = "Approved capacity for the call observer model."
   type        = number
   default     = null
 }
 
-variable "semantic_reasoning_effort" {
-  description = "Observer reasoning effort, passed to the prompt agent and gateway requests. Must be supported by the selected model."
+variable "call_observer_reasoning_effort" {
+  description = "Call observer reasoning effort, passed to the prompt agent and gateway requests. Must be supported by the selected model."
   type        = string
   default     = "low"
 
   validation {
-    condition     = contains(["none", "minimal", "low", "medium", "high", "xhigh", "max"], var.semantic_reasoning_effort)
-    error_message = "semantic_reasoning_effort must be none, minimal, low, medium, high, xhigh, or max."
+    condition     = contains(["none", "minimal", "low", "medium", "high", "xhigh", "max"], var.call_observer_reasoning_effort)
+    error_message = "call_observer_reasoning_effort must be none, minimal, low, medium, high, xhigh, or max."
   }
 }
 

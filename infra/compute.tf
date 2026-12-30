@@ -41,7 +41,7 @@ resource "azurerm_container_app" "backend" {
     max_replicas = 1
     container {
       name   = "backend"
-      image  = "${azurerm_container_registry.backend.login_server}/surecall-gptlive@${var.backend_image_digest == null ? "" : var.backend_image_digest}"
+      image  = "${azurerm_container_registry.backend.login_server}/backend@${var.backend_image_digest == null ? "" : var.backend_image_digest}"
       cpu    = 0.5
       memory = "1Gi"
 

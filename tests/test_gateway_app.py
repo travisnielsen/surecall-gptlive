@@ -10,8 +10,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from starlette.websockets import WebSocketDisconnect
 
-from surecall_gateway.app import GatewaySettings, create_app
-from surecall_gateway.telemetry import GatewayTelemetry
+from gateway.app import GatewaySettings, create_app
+from gateway.telemetry import GatewayTelemetry
 
 
 class FakeAuthorizer:
@@ -126,8 +126,8 @@ class GatewayAppTests(unittest.TestCase):
             spans = exporter.get_finished_spans()
             self.assertEqual(len(spans), 1)
             self.assertEqual(spans[0].name, "gateway.call.answer")
-            self.assertEqual(spans[0].attributes["surecall.outcome"], "success")
-            self.assertRegex(spans[0].attributes["surecall.call.id"], r"^[0-9a-f]{16}$")
+            self.assertEqual(spans[0].attributes["app.outcome"], "success")
+            self.assertRegex(spans[0].attributes["app.call.id"], r"^[0-9a-f]{16}$")
             self.assertNotIn("opaque", repr(spans[0].attributes))
         finally:
             provider.shutdown()
@@ -174,12 +174,12 @@ class GatewayAppTests(unittest.TestCase):
             ).status_code,
             200,
         )
-        with self.assertLogs("surecall.gateway", level="WARNING") as logs:
+        with self.assertLogs("gateway", level="WARNING") as logs:
             with self.assertRaises(WebSocketDisconnect):
                 with self.client.websocket_connect(media_path):
                     pass
         self.assertIn("ACS authentication returned 401", logs.output[0])
-        with self.assertLogs("surecall.gateway", level="WARNING") as logs:
+        with self.assertLogs("gateway", level="WARNING") as logs:
             with self.assertRaises(WebSocketDisconnect):
                 with self.client.websocket_connect(
                     media_path, headers={"authorization": "Bearer acs"}
@@ -198,7 +198,7 @@ class GatewayAppTests(unittest.TestCase):
         ) as websocket:
             websocket.send_text("done")
         self.assertEqual(self.acs.hangups, ["connection-1"])
-        with self.assertLogs("surecall.gateway", level="INFO") as logs:
+        with self.assertLogs("gateway", level="INFO") as logs:
             self.assertEqual(
                 self.client.post(
                     callback_path,
@@ -215,7 +215,7 @@ class GatewayAppTests(unittest.TestCase):
     def test_disconnect_before_media_teardown_logs_closed_state_not_unresolved_transfer(self):
         self.assertEqual(self.incoming().status_code, 200)
         _, callback, media = self.acs.answers[0]
-        with self.assertLogs("surecall.gateway", level="WARNING") as logs:
+        with self.assertLogs("gateway", level="WARNING") as logs:
             with self.client.websocket_connect(
                 urlsplit(media).path,
                 headers={"authorization": "Bearer acs", "x-ms-call-connection-id": "connection-1"},
@@ -476,7 +476,7 @@ class GatewayAppTests(unittest.TestCase):
                 },
             },
         }
-        with self.assertLogs("surecall.gateway", level="DEBUG") as logs, TestClient(app) as client:
+        with self.assertLogs("gateway", level="DEBUG") as logs, TestClient(app) as client:
             self.assertEqual(
                 client.post(
                     "/events", json=[event], headers={"authorization": "Bearer event-grid"}
@@ -518,7 +518,7 @@ class GatewayAppTests(unittest.TestCase):
                 },
             },
         }
-        with self.assertLogs("surecall.gateway", level="DEBUG") as logs, TestClient(app) as client:
+        with self.assertLogs("gateway", level="DEBUG") as logs, TestClient(app) as client:
             response = client.post(
                 "/events", json=[event], headers={"authorization": "Bearer event-grid"}
             )
@@ -551,7 +551,7 @@ class GatewayAppTests(unittest.TestCase):
                 },
             },
         }
-        with self.assertLogs("surecall.gateway", level="DEBUG") as logs, TestClient(app) as client:
+        with self.assertLogs("gateway", level="DEBUG") as logs, TestClient(app) as client:
             response = client.post(
                 "/events", json=[event], headers={"authorization": "Bearer event-grid"}
             )

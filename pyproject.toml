@@ -1,7 +1,7 @@
 [project]
-name = "surecall-gptlive"
+name = "voice-assistant"
 version = "0.1.0"
-description = "SureCall GPT-Live voice agent demonstration"
+description = "GPT-Live voice agent demonstration"
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9,<4",
@@ -23,8 +23,8 @@ dependencies = [
 ]
 
 [project.scripts]
-surecall-mcp = "surecall_backend.api.local:main"
-surecall-gateway = "surecall_gateway.main:main"
+backend = "backend.api.local:main"
+gateway = "gateway.main:main"
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14"]
@@ -34,7 +34,7 @@ build-backend = "uv_build"
 package = true
 
 [tool.uv.build-backend]
-module-name = ["surecall_backend", "surecall_gateway"]
+module-name = ["backend", "gateway"]
 
 [tool.ruff]
 target-version = "py311"

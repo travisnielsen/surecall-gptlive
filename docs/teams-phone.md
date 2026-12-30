@@ -41,9 +41,8 @@ use this agent for real callers or emergencies.
 ## Client-delegation bridge cutover
 
 This is a future, separately approved operation, not part of local tests or
-gateway deployment. The bridge only supports a synthetic connectivity check;
-it cannot handle real work orders, emergency handoff, or guaranteed safety
-detection.
+gateway deployment. The demo cannot guarantee safety detection or emergency
+handoff.
 
 1. Inventory both tenants: tenant and subscription IDs, service number,
    resource-account object ID and license, calling application and service
@@ -73,16 +72,11 @@ detection.
    Bot, number or consent unless independently determined necessary and
    approved.
 5. With separate live-test approval, place a synthetic Teams call. Observe
-   bidirectional audio and interruption, say "check backend connection", and
-   correlate the gateway's actual MCP invocation and confirmed backend result.
-   Match the generated `correlation_id` in the gateway's connectivity-check
-   completion log with the backend's connectivity-check execution log. This
-   identifier is diagnostic only, not a call identity or authorization input.
-   Test backend denial/unavailability and observe the response where
-   authorized. A backend response or appended commentary does not prove what
-   was heard, and this test does not establish safety or truthfulness. The
-   current gateway does not propagate a cross-service trace for the check;
-   establish sufficient correlation before relying on this acceptance step.
+   bidirectional audio and interruption, verify the address, ask for a work
+   order status, and confirm the backend result on the operator page and in the
+   call timeline. Test backend denial/unavailability and observe the response
+   where authorized. A backend response or appended commentary does not prove
+   what was heard, and this test does not establish safety or truthfulness.
 6. On ambiguity, overlap, dropped calls, authentication errors or unexpected
    behavior, stop testing and resolve the issue before continuing. Static
    route configuration and in-memory deduplication do not guarantee
@@ -134,7 +128,7 @@ establishing that the integration needs it.
 ## 3. Prepare the account and number
 
 The setup script discovers the **Teams tenant's verified initial domain**
-through Microsoft Graph and uses `surecall-voice@<initial-domain>` as the
+through Microsoft Graph and uses `voice-assistant@<initial-domain>` as the
 resource-account UPN. It prints the UPN before making changes and uses the
 same rule for each phase and rerun. Terraform does not output the UPN.
 Choose the account's two-letter usage location, such as `US`.

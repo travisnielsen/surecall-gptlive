@@ -8,8 +8,8 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.exceptions import PyJWKClientConnectionError
 
-from surecall_gateway.auth import ProviderTokenVerifier
-from surecall_gateway.main import _configure_logging, app_from_environment, main
+from gateway.auth import ProviderTokenVerifier
+from gateway.main import _configure_logging, app_from_environment, main
 
 
 class ProviderTokenVerifierTests(unittest.TestCase):
@@ -85,16 +85,19 @@ class ProviderTokenVerifierTests(unittest.TestCase):
             "FOUNDRY_PROJECT_ENDPOINT": "https://foundry.example",
             "FOUNDRY_VOICE_AGENT_NAME": "voice",
             "FOUNDRY_VOICE_AGENT_VERSION": "1",
+            "FOUNDRY_CALL_OBSERVER_AGENT_NAME": "observer",
+            "FOUNDRY_CALL_OBSERVER_AGENT_VERSION": "1",
+            "GATEWAY_TRANSFER_NUMBER": "+12045550111",
         }
         with (
             patch.dict("os.environ", env, clear=True),
-            patch("surecall_gateway.main.ProviderTokenVerifier") as verifier,
-            patch("surecall_gateway.main.ManagedIdentityCredential"),
-            patch("surecall_gateway.main.AcsCallControl"),
-            patch("surecall_gateway.main.McpConnectivityClient"),
-            patch("surecall_gateway.main.FoundryLiveConnector"),
-            patch("surecall_gateway.main.LiveMediaRelay"),
-            patch("surecall_gateway.main.create_app") as create_app,
+            patch("gateway.main.ProviderTokenVerifier") as verifier,
+            patch("gateway.main.ManagedIdentityCredential"),
+            patch("gateway.main.AcsCallControl"),
+            patch("gateway.main.McpConnectivityClient"),
+            patch("gateway.main.FoundryLiveConnector"),
+            patch("gateway.main.LiveMediaRelay"),
+            patch("gateway.main.create_app") as create_app,
         ):
             app_from_environment()
         self.assertEqual(verifier.call_args_list[1].kwargs["audience"], immutable_id)
@@ -117,16 +120,19 @@ class ProviderTokenVerifierTests(unittest.TestCase):
             "FOUNDRY_PROJECT_ENDPOINT": "https://foundry.example",
             "FOUNDRY_VOICE_AGENT_NAME": "voice",
             "FOUNDRY_VOICE_AGENT_VERSION": "1",
+            "FOUNDRY_CALL_OBSERVER_AGENT_NAME": "observer",
+            "FOUNDRY_CALL_OBSERVER_AGENT_VERSION": "1",
+            "GATEWAY_TRANSFER_NUMBER": "+12045550111",
         }
         with (
             patch.dict("os.environ", env, clear=True),
-            patch("surecall_gateway.main.AzureCliCredential") as cli,
-            patch("surecall_gateway.main.ManagedIdentityCredential") as managed,
-            patch("surecall_gateway.main.AcsCallControl"),
-            patch("surecall_gateway.main.McpConnectivityClient") as mcp,
-            patch("surecall_gateway.main.FoundryLiveConnector"),
-            patch("surecall_gateway.main.LiveMediaRelay"),
-            patch("surecall_gateway.main.create_app"),
+            patch("gateway.main.AzureCliCredential") as cli,
+            patch("gateway.main.ManagedIdentityCredential") as managed,
+            patch("gateway.main.AcsCallControl"),
+            patch("gateway.main.McpConnectivityClient") as mcp,
+            patch("gateway.main.FoundryLiveConnector"),
+            patch("gateway.main.LiveMediaRelay"),
+            patch("gateway.main.create_app"),
         ):
             app_from_environment()
         cli.assert_called_once_with()
@@ -140,13 +146,13 @@ class ProviderTokenVerifierTests(unittest.TestCase):
             with (
                 self.subTest(port=port),
                 patch.dict("os.environ", env, clear=True),
-                patch("surecall_gateway.main.uvicorn.run") as run,
+                patch("gateway.main.uvicorn.run") as run,
             ):
                 main()
                 self.assertEqual(run.call_args.kwargs["port"], port)
 
     def test_gateway_log_level_is_independent_and_validated(self):
-        logger = logging.getLogger("surecall.gateway")
+        logger = logging.getLogger("gateway")
         previous_level = logger.level
         self.addCleanup(logger.setLevel, previous_level)
         with patch.dict("os.environ", {"LOG_LEVEL": "DEBUG"}, clear=True):

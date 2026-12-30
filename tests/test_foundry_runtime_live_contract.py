@@ -5,24 +5,24 @@ import unittest
 from azure.ai.projects.aio import AIProjectClient
 from azure.identity.aio import AzureCliCredential
 
-from surecall_gateway.semantic import ObservationInput, project_interpreter
-from surecall_gateway.spoken_evidence import (
+from gateway.call_observer import ObservationInput, project_call_observer
+from gateway.spoken_evidence import (
     CLOSE_QUESTION,
     SAFETY_QUESTION,
     TEXT_UPDATES_QUESTION,
     issue_review_prompt,
 )
-from surecall_gateway.transcript import ConversationEntry
+from gateway.transcript import ConversationEntry
 
 
 @unittest.skipUnless(
-    os.environ.get("SURECALL_RUN_FOUNDRY_RUNTIME_PROBE") == "1",
-    "Set SURECALL_RUN_FOUNDRY_RUNTIME_PROBE=1 for billable synthetic runtime probes.",
+    os.environ.get("RUN_FOUNDRY_RUNTIME_PROBE") == "1",
+    "Set RUN_FOUNDRY_RUNTIME_PROBE=1 for billable synthetic runtime probes.",
 )
 class FoundryRuntimeLiveContractTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
-        os.environ.get("SURECALL_RUN_FOUNDRY_CONTEXT_PROBE") == "1",
-        "Set SURECALL_RUN_FOUNDRY_CONTEXT_PROBE=1 for the additional billable context cases.",
+        os.environ.get("RUN_FOUNDRY_CONTEXT_PROBE") == "1",
+        "Set RUN_FOUNDRY_CONTEXT_PROBE=1 for the additional billable context cases.",
     )
     async def test_contextual_synthetic_answers(self):
         cases = (
@@ -45,12 +45,12 @@ class FoundryRuntimeLiveContractTests(unittest.IsolatedAsyncioTestCase):
         async with (
             AzureCliCredential() as credential,
             AIProjectClient(
-                endpoint=os.environ["SURECALL_TEST_FOUNDRY_ENDPOINT"], credential=credential
+                endpoint=os.environ["FOUNDRY_TEST_ENDPOINT"], credential=credential
             ) as project,
-            project_interpreter(
+            project_call_observer(
                 project,
-                agent_name=os.environ["SURECALL_TEST_AGENT_NAME"],
-                agent_version=os.environ["SURECALL_TEST_AGENT_VERSION"],
+                agent_name=os.environ["FOUNDRY_TEST_AGENT_NAME"],
+                agent_version=os.environ["FOUNDRY_TEST_AGENT_VERSION"],
             ) as interpreter,
         ):
             for index, (context, text, field, expected) in enumerate(cases, start=1):
@@ -147,12 +147,12 @@ class FoundryRuntimeLiveContractTests(unittest.IsolatedAsyncioTestCase):
         async with (
             AzureCliCredential() as credential,
             AIProjectClient(
-                endpoint=os.environ["SURECALL_TEST_FOUNDRY_ENDPOINT"], credential=credential
+                endpoint=os.environ["FOUNDRY_TEST_ENDPOINT"], credential=credential
             ) as project,
-            project_interpreter(
+            project_call_observer(
                 project,
-                agent_name=os.environ["SURECALL_TEST_AGENT_NAME"],
-                agent_version=os.environ["SURECALL_TEST_AGENT_VERSION"],
+                agent_name=os.environ["FOUNDRY_TEST_AGENT_NAME"],
+                agent_version=os.environ["FOUNDRY_TEST_AGENT_VERSION"],
             ) as interpreter,
         ):
 

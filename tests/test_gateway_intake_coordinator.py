@@ -5,19 +5,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 
-from surecall_backend.api.app import create_app
-from surecall_backend.backend.table_store import TableStore, Unavailable
-from surecall_gateway.address_facts import AddressCandidate
-from surecall_gateway.call_context import CallContextBackend, CallContextSession
-from surecall_gateway.calls import Call
-from surecall_gateway.intake import DuplicateResult, IntakeDraft
-from surecall_gateway.intake_coordinator import IntakeCoordinator, StaleIntakeResult
-from surecall_gateway.mcp_client import McpConnectivityClient
-from surecall_gateway.observation_state import ObservationDisposition
-from surecall_gateway.order_matcher import OrderMatch, OrderMatcher
-from surecall_gateway.semantic import SemanticInferenceError
-from surecall_gateway.transcript_observer import ObservationRevision
-from surecall_gateway.workflow import CallWorkflow, WorkflowPhase, WorkflowSnapshot
+from backend.api.app import create_app
+from backend.core.table_store import TableStore, Unavailable
+from gateway.address_facts import AddressCandidate
+from gateway.call_context import CallContextBackend, CallContextSession
+from gateway.call_observer import CallObserverError
+from gateway.calls import Call
+from gateway.intake import DuplicateResult, IntakeDraft
+from gateway.intake_coordinator import IntakeCoordinator, StaleIntakeResult
+from gateway.mcp_client import McpConnectivityClient
+from gateway.observation_fence import ObservationRevision
+from gateway.observation_state import ObservationDisposition
+from gateway.workflow import CallWorkflow, WorkflowPhase, WorkflowSnapshot
 from tests.test_gateway_call_context import Credential
 from tests.test_hosted_backend import FakeAuthorizer, FakeTable
 
@@ -45,8 +44,7 @@ class IntakeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.draft.answer_safety(1, sequence=20, no_danger=True)
         self.workflow = MagicMock(spec=CallWorkflow)
         self.workflow.record_duplicate = AsyncMock()
-        self.matcher = AsyncMock(spec=OrderMatcher)
-        self.matcher.match.return_value = OrderMatch(outcome="no_match", matched_order_ids=[])
+        self.matcher = AsyncMock(return_value=())
         self.coordinator = IntakeCoordinator(self.workflow, self.context, self.matcher)
         self.snapshot = WorkflowSnapshot(
             self.call.diagnostic_id, WorkflowPhase.INTAKE, ObservationRevision(1, 1, 1),
@@ -92,12 +90,12 @@ class IntakeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_match_is_not_recorded_or_used(self):
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def match(source):
+        async def match(description, orders):
             entered.set()
             await release.wait()
-            return OrderMatch(outcome="no_match", matched_order_ids=[])
+            return ()
 
-        self.matcher.match.side_effect = match
+        self.matcher.side_effect = match
         task = asyncio.create_task(self.coordinator.check_duplicates(self.snapshot))
         await asyncio.wait_for(entered.wait(), 1)
         self.workflow.snapshot = replace(self.snapshot, change_number=2)
@@ -163,9 +161,7 @@ class IntakeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirmed_duplicate_blocks_review_and_creation(self):
         self.store.create_operator_order("12045550100", "10000001", "Broken light", "OPEN")
-        self.matcher.match.return_value = OrderMatch(
-            outcome="match", matched_order_ids=["10000001"]
-        )
+        self.matcher.return_value = ("10000001",)
         self.assertEqual(
             await self.coordinator.check_duplicates(self.snapshot), DuplicateResult.DUPLICATE
         )
@@ -178,8 +174,8 @@ class IntakeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.list_orders()), 1)
 
     async def test_unavailable_duplicate_matcher_blocks_creation(self):
-        self.matcher.match.side_effect = SemanticInferenceError("synthetic failure")
-        with self.assertRaises(SemanticInferenceError):
+        self.matcher.side_effect = CallObserverError("synthetic failure")
+        with self.assertRaises(CallObserverError):
             await self.coordinator.check_duplicates(self.snapshot)
         self.assertFalse(self.coordinator.is_bound(self.snapshot))
         with self.assertRaises(ValueError):
@@ -187,7 +183,7 @@ class IntakeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.list_orders(), [])
 
     async def test_ambiguous_duplicate_result_blocks_creation(self):
-        self.matcher.match.return_value = OrderMatch(outcome="ambiguous", matched_order_ids=[])
+        self.matcher.return_value = None
         self.assertEqual(
             await self.coordinator.check_duplicates(self.snapshot), DuplicateResult.UNKNOWN
         )

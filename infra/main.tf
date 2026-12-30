@@ -8,7 +8,7 @@ locals {
   prefix  = lower("${var.project_name}-${var.environment}-${random_string.suffix.result}")
   compact = replace(local.prefix, "-", "")
   tags = {
-    application = "surecall-gptlive"
+    application = "voice-assistant"
     environment = var.environment
     managed_by  = "terraform"
   }

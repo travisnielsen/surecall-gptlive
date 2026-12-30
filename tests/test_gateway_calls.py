@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 
-from surecall_gateway.calls import Admission, CallRegistry
+from gateway.calls import Admission, CallRegistry
 
 
 class CallRegistryTests(unittest.IsolatedAsyncioTestCase):

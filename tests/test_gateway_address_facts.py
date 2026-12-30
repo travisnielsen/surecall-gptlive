@@ -1,10 +1,10 @@
 import unittest
 
-from surecall_gateway.address_facts import collect_address
-from surecall_gateway.observation_state import ObservedTurn
-from surecall_gateway.semantic import SemanticObservation
-from surecall_gateway.transcript_observer import ObservationRevision
-from tests.test_gateway_semantic import observation
+from gateway.address_facts import collect_address
+from gateway.call_observer import CallerObservation
+from gateway.observation_fence import ObservationRevision
+from gateway.observation_state import ObservedTurn
+from tests.test_gateway_call_observer import observation
 
 
 def turn(turn_id, start, end, **facts):
@@ -13,7 +13,7 @@ def turn(turn_id, start, end, **facts):
         (f"event-{turn_id}",),
         False,
         False,
-        SemanticObservation.model_validate(observation(issue_description=None, **facts)),
+        CallerObservation.model_validate(observation(issue_description=None, **facts)),
         ObservationRevision(1, 0, 0),
         None,
         start,
@@ -53,7 +53,7 @@ class AddressFactsTests(unittest.TestCase):
         conflict = turn("b", 20, 30, street_number=[provided("200")])
         clarification = turn("c", 40, 50, street_number=[denied("100"), provided("200")])
         self.assertFalse(collect_address((initial, conflict)).ready)
-        candidate = collect_address((clarification, initial, conflict))
+        candidate = collect_address((initial, conflict, clarification))
         self.assertTrue(candidate.ready)
         self.assertEqual(candidate.street_number, "200")
         self.assertEqual(candidate.source_turns, ("a", "b", "c"))
@@ -68,10 +68,8 @@ class AddressFactsTests(unittest.TestCase):
         self.assertFalse(candidate.ready)
         self.assertIn("city", candidate.unresolved)
 
-    def test_overlapping_or_uncertain_turns_are_not_used_as_a_verified_candidate(self):
+    def test_uncertain_turns_are_not_used_as_a_verified_candidate(self):
         first = turn("a", 0, 10, street_number=[provided("100")])
-        second = turn("b", 10, 20, city=[provided("Chicago")])
-        self.assertFalse(collect_address((first, second)).ready)
         uncertain = turn(
             "c", 20, 30, city=[{"state": "uncertain", "value": None, "evidence": "not sure"}]
         )

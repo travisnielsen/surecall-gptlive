@@ -1,2 +1,2 @@
-backend: python scripts/with_local_env.py src/surecall_backend/.env python -m uvicorn surecall_backend.api.app:app_from_environment --factory --host 127.0.0.1 --port 8002 --no-access-log --no-proxy-headers
-gateway: python scripts/with_local_env.py src/surecall_gateway/.env python -m uvicorn surecall_gateway.main:app_from_environment --factory --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers
+backend: python scripts/with_local_env.py src/backend/.env python -m uvicorn backend.api.app:app_from_environment --factory --host 127.0.0.1 --port 8002 --no-access-log --no-proxy-headers
+gateway: python scripts/with_local_env.py src/gateway/.env python -m uvicorn gateway.main:app_from_environment --factory --host 127.0.0.1 --port 8000 --no-access-log --no-proxy-headers

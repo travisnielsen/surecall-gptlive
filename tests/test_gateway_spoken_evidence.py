@@ -1,6 +1,6 @@
 import unittest
 
-from surecall_gateway.spoken_evidence import (
+from gateway.spoken_evidence import (
     NORMAL_GOODBYE,
     SAFETY_QUESTION,
     TRANSFER_ANNOUNCEMENT,
@@ -10,7 +10,7 @@ from surecall_gateway.spoken_evidence import (
     TransferAnnouncementEvidence,
     answer_follows_question,
 )
-from surecall_gateway.transcript import TranscriptAssembler
+from gateway.transcript import TranscriptAssembler
 
 
 class SafetyQuestionEvidenceTests(unittest.TestCase):

@@ -2,13 +2,11 @@ import asyncio
 import unittest
 from dataclasses import replace
 
-from surecall_gateway.observation_dispatch import ObservationDispatcher
-from surecall_gateway.observation_fence import ObservationFence
-from surecall_gateway.semantic import ObservationResult, SemanticObservation
-from surecall_gateway.transcript import TranscriptAssembler
-from surecall_gateway.transcript_observer import ObservationRevision
-from tests.test_gateway_observation_dispatch import source
-from tests.test_gateway_semantic import observation
+from gateway.call_observer import CallerObservation, ObservationResult
+from gateway.observation_fence import ObservationFence, ObservationRevision
+from gateway.transcript import TranscriptAssembler
+from tests.support import source
+from tests.test_gateway_call_observer import observation
 
 
 class ObservationFenceTests(unittest.IsolatedAsyncioTestCase):
@@ -32,11 +30,11 @@ class ObservationFenceTests(unittest.IsolatedAsyncioTestCase):
 
     def result(self, value=None, **changes):
         return ObservationResult(
-            value or self.input, SemanticObservation.model_validate(observation(**changes))
+            value or self.input, CallerObservation.model_validate(observation(**changes))
         )
 
     async def test_stale_routine_requests_clarification_but_hazard_survives_revision_change(self):
-        await self.fence.advance(ObservationRevision(1, 2, 3), 3, 4)
+        await self.fence.transition(ObservationRevision(1, 2, 3), 3, 4, lambda: None)
         await self.fence.observed(self.candidate, self.result())
         await self.fence.observed(
             self.candidate, self.result(safety="danger", safety_evidence="Smoke")
@@ -67,12 +65,12 @@ class ObservationFenceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_current_routine_and_stale_failures_are_reported(self):
         await self.fence.observed(self.candidate, self.result())
-        await self.fence.advance(ObservationRevision(1, 2, 3), 3, 4)
+        await self.fence.transition(ObservationRevision(1, 2, 3), 3, 4, lambda: None)
         await self.fence.unavailable(self.candidate, self.input)
         self.assertEqual(len(self.routine), 1)
         self.assertEqual(len(self.failures), 1)
         with self.assertRaises(ValueError):
-            await self.fence.advance(ObservationRevision(1, 3, 4), 2, 4)
+            await self.fence.transition(ObservationRevision(1, 3, 4), 2, 4, lambda: None)
 
     async def test_hazard_state_and_revision_are_applied_before_late_routine(self):
         state = {"hazard": False}
@@ -119,18 +117,8 @@ class ObservationFenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_later_hazard_preempts_earlier_slow_routine_result(self):
         release_routine = asyncio.Event()
         hazard_seen = asyncio.Event()
-        routine_processed = asyncio.Event()
         routine = []
         stale = []
-
-        class Interpreter:
-            async def interpret(self, value):
-                if value.utterance == "Routine":
-                    await release_routine.wait()
-                    data = observation()
-                else:
-                    data = observation(safety="danger", safety_evidence="Smoke")
-                return ObservationResult(value, SemanticObservation.model_validate(data))
 
         def latch(candidate, result):
             hazard_seen.set()
@@ -144,34 +132,28 @@ class ObservationFenceTests(unittest.IsolatedAsyncioTestCase):
             on_unavailable=lambda candidate, value: None,
             on_stale=lambda candidate, value: stale.append(value),
         )
-
-        class TrackingSink:
-            async def observed(self, candidate, result):
-                await fence.observed(candidate, result)
-                if candidate.text == "Routine":
-                    routine_processed.set()
-
-            async def unavailable(self, candidate, value):
-                await fence.unavailable(candidate, value)
-
-        dispatcher = ObservationDispatcher(Interpreter(), TrackingSink())
         assembler = TranscriptAssembler()
         assembler.feed({"delta": "Routine", "start_ms": 0, "end_ms": 1})
         first = assembler.flush()
         assembler.feed({"delta": "Smoke", "start_ms": 2, "end_ms": 3})
         second = assembler.flush()
-        dispatcher.submit(first, source(first))
-        dispatcher.submit(second, source(second))
-        task = asyncio.create_task(dispatcher.run())
-        try:
-            await asyncio.wait_for(hazard_seen.wait(), 1)
-            release_routine.set()
-            await asyncio.wait_for(routine_processed.wait(), 1)
-            self.assertFalse(routine)
-            self.assertEqual(len(stale), 1)
-            self.assertEqual(fence.revision(), ObservationRevision(1, 3, 3))
-        finally:
-            release_routine.set()
-            task.cancel()
-            with self.assertRaises(asyncio.CancelledError):
-                await task
+
+        async def observe_routine():
+            await release_routine.wait()
+            await fence.observed(first, ObservationResult(
+                source(first), CallerObservation.model_validate(observation())
+            ))
+
+        task = asyncio.create_task(observe_routine())
+        await fence.observed(second, ObservationResult(
+            source(second),
+            CallerObservation.model_validate(
+                observation(safety="danger", safety_evidence="Smoke")
+            ),
+        ))
+        await asyncio.wait_for(hazard_seen.wait(), 1)
+        release_routine.set()
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(routine)
+        self.assertEqual(len(stale), 1)
+        self.assertEqual(fence.revision(), ObservationRevision(1, 3, 3))

@@ -8,7 +8,7 @@ deciders:
 affected_components:
   - Teams Phone and Azure Communication Services
   - GPT-Live voice assistant
-  - src/surecall_gateway
+  - src/gateway
 related:
   - path: docs/planning/adrs/0002-gpt-live-client-delegation.md
     relation: informational
@@ -37,7 +37,7 @@ success_criteria:
 
 ## Context
 
-SureCall needs a Teams calling experience that can use GPT-Live client
+The demo needs a Teams calling experience that can use GPT-Live client
 delegation. The native Foundry phone path and an application-controlled
 calling client place call and media ownership in different places. Research
 for this decision documented a native phone-path limitation for client

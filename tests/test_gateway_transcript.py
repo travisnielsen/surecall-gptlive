@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 
-from surecall_gateway.transcript import (
+from gateway.transcript import (
     ConversationEntry,
     ConversationTranscript,
     TranscriptAssembler,
@@ -81,35 +81,6 @@ class TranscriptAssemblerTests(unittest.TestCase):
         self.assertTrue(candidates[0].final)
         self.assertFalse(candidates[1].final)
         self.assertTrue(assembler.flush().uncertain)
-
-    def test_overlap_after_idle_flush_is_uncertain_when_enabled(self):
-        assembler = TranscriptAssembler(detect_late_overlap=True)
-        assembler.feed(delta("Nobody is hurt", 0, 100))
-        self.assertFalse(assembler.flush().uncertain)
-        continuation = assembler.feed(delta("but there is smoke", 80, 200))[0]
-        self.assertTrue(continuation.uncertain)
-        self.assertEqual(continuation.overlaps_turn_ids, ("turn-1",))
-        self.assertTrue(assembler.flush().uncertain)
-        self.assertFalse(assembler.feed(delta("next", 201, 300))[0].uncertain)
-
-    def test_late_overlap_with_finalized_turn_while_another_turn_is_active(self):
-        assembler = TranscriptAssembler(detect_late_overlap=True)
-        assembler.feed(delta("Nobody is hurt", 0, 100))
-        assembler.flush()
-        assembler.feed(delta("another utterance", 2000, 2100))
-        late = assembler.feed(delta("but there is smoke", 80, 120))[-1]
-        self.assertTrue(late.uncertain)
-        self.assertEqual(late.overlaps_turn_ids, ("turn-1",))
-
-    def test_late_fragment_can_overlap_multiple_finalized_turns(self):
-        assembler = TranscriptAssembler(detect_late_overlap=True)
-        assembler.feed(delta("first", 0, 100))
-        assembler.flush()
-        assembler.feed(delta("second", 100, 200))
-        assembler.flush()
-        late = assembler.feed(delta("continuation", 90, 120))[0]
-        self.assertEqual(late.overlaps_turn_ids, ("turn-1", "turn-2"))
-        self.assertTrue(late.uncertain)
 
     def test_gap_finishes_one_candidate_before_next(self):
         assembler = TranscriptAssembler(gap_ms=100)

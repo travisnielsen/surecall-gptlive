@@ -1,13 +1,13 @@
 # Terraform deployment
 
 This directory manages the Azure infrastructure, identities, model
-deployments, and Foundry agents for the SureCall GPT-Live demo. This guide
+deployments, and Foundry agents for the GPT-Live voice demo. This guide
 describes their dependencies and the sequence for building images, deploying
 the gateway, and enabling call routing. Run commands from the repository root.
 
-**Demo only:** The default gateway supports a connectivity check, not a live
-work-order flow. The experimental workflow is not validated for live use and
-cannot guarantee safety detection. Do not use it for real callers or emergencies.
+**Demo only:** The call workflow has been exercised through a local gateway,
+not end to end in Azure, and cannot guarantee safety detection. Do not use it
+for real callers or emergencies.
 
 ## Deployment phases
 
@@ -74,45 +74,36 @@ changes can still affect either app or other resources.
 
 ## Infrastructure and dependencies
 
-Terraform deploys the existing client-delegation voice assistant, the separate
-workflow voice agent, semantic observer, order matcher, and their shared text
-model whenever the gateway is enabled. Configure `semantic_model_name`,
-`semantic_model_version`, `semantic_model_sku`, and `semantic_model_capacity`
-after verifying model availability, quota, and cost in the target region.
-Provisioning these resources can incur charges. Review the entire plan before
-applying; mock Terraform tests do not establish service compatibility.
+Whenever the gateway is enabled, Terraform deploys the `voice-assistant` and
+`call-observer` agents and the call observer's text model. Configure
+`call_observer_model_name`, `call_observer_model_version`,
+`call_observer_model_sku`, and `call_observer_model_capacity` after verifying
+model availability, quota, and cost in the target region. Set
+`gateway_transfer_number`; the gateway requires it. Provisioning these
+resources can incur charges. Review the entire plan before applying; mock
+Terraform tests do not establish service compatibility.
 
-The recommended compact observer candidate is `gpt-5.4-mini`, version
-`2026-03-17`, with `semantic_reasoning_effort = "low"`. The selected model is
-shared with the legacy order matcher; only the observer receives this reasoning
-setting. Terraform records it in the observer agent definition and supplies
-`FOUNDRY_POLICY_REASONING_EFFORT` to the gateway. At startup, the gateway reads
-the pinned observer definition once and rejects a missing or mismatched effort.
+The recommended compact call observer model is `gpt-5.4-mini`, version
+`2026-03-17`, with `call_observer_reasoning_effort = "low"`. Terraform records
+the effort in the agent definition and supplies
+`FOUNDRY_CALL_OBSERVER_REASONING_EFFORT` to the gateway. At startup, the gateway
+reads the pinned definition once and rejects a missing or mismatched effort.
 Foundry rejects request-level reasoning overrides with `agent_reference`; the
 published definition controls inference. Local gateways use that environment
 variable, defaulting to `low`, as the expected published value. Change it with
 Terraform and refresh the pinned agent version after publication.
 See [model selection and latency validation](../docs/evaluation.md#observer-model-and-latency-tuning).
 
-The `gateway_workflow_agents` Terraform output contains the deployed agent
-names and versions. Use those versions when configuring a local gateway.
-Terraform also supplies the existing
-Application Insights connection string to the gateway through a Container App
-secret. The gateway emits an answer span with an opaque call identifier and
-shuts down its exporter with the app. When the workflow is explicitly enabled,
-its observer emits inference spans and its backend requests propagate W3C
-trace context to backend request spans without copying caller data into those
-spans. Local tests verify this request path, not portal ingestion or
-gateway-to-Foundry trace correlation. This configuration alone does not enable
-the issue-intake workflow.
+The `gateway_call_observer` Terraform output contains the deployed call
+observer name and version. Use it when configuring a local gateway. Terraform
+also supplies the existing Application Insights connection string to the
+gateway through a Container App secret. The gateway emits call, delegation,
+directive and inference spans, and its backend requests propagate W3C trace
+context without copying caller data into those spans. Local tests verify this
+request path, not portal ingestion.
 
-Deploying the agents does not enable the experimental workflow. The separate
-workflow voice agent preserves the existing greeting suffix and leaves the
-default voice agent unchanged. Enabling `enable_gateway_workflow` requires a
-valid `gateway_transfer_number` and the semantic agent configuration. Enabling
-the flag does not establish that the exact agent versions or telephony behavior
-have been validated. Use an isolated route and controlled synthetic calls first;
-do not route real callers or emergencies to this demo.
+Use an isolated route and controlled synthetic calls; do not route real callers
+or emergencies to this demo.
 
 The gateway waits for generated prompt text and for audio through the
 corresponding boundary to be sent and its estimated duration to elapse.
@@ -131,49 +122,29 @@ that a person answered. Playback-drain cancellation logs numeric target,
 received/sent boundaries, clock mode, shortfall, queue depth, remaining playback
 duration and generation at WARNING; success/interruption diagnostics use DEBUG.
 Use these to distinguish timeline mismatch from queued audio before changing
-timeouts. Observer instruction/schema changes require publishing and pinning
-the updated observer version as well as restarting or redeploying the gateway.
+timeouts. Call observer instruction/schema changes require publishing and pinning
+the updated version as well as restarting or redeploying the gateway.
 
-The synthetic Foundry contract test is skipped by default. After the test agent
-is provisioned, separately approve billable inference before running:
+The synthetic Foundry runtime probe is skipped by default. To run the billable
+regression with separate approval:
 
 ```sh
-SURECALL_RUN_FOUNDRY_PROBE=1 \
-SURECALL_TEST_FOUNDRY_ENDPOINT="<project-endpoint>" \
-SURECALL_TEST_AGENT_NAME="<test-agent-name>" \
-SURECALL_TEST_AGENT_VERSION="<test-agent-version>" \
-uv run --no-sync python -m unittest tests.test_foundry_agent_live_contract -v
+RUN_FOUNDRY_RUNTIME_PROBE=1 \
+FOUNDRY_TEST_ENDPOINT="<project-endpoint>" \
+FOUNDRY_TEST_AGENT_NAME="<test-agent-name>" \
+FOUNDRY_TEST_AGENT_VERSION="<test-agent-version>" \
+uv run --no-sync python -m unittest tests.test_foundry_runtime_live_contract -v
 ```
 
-The test uses Azure CLI authentication and synthetic inputs. It spaces batches
-to limit quota pressure, but may still encounter rate limits. A passing result
-does not guarantee classification accuracy or safe call behavior.
+The probe uses Azure CLI authentication and synthetic inputs. It spaces
+requests to limit quota pressure, but may still encounter rate limits. A
+passing result does not guarantee classification accuracy or safe call
+behavior. The additional context cases also require
+`RUN_FOUNDRY_CONTEXT_PROBE=1`, so the base probe does not silently incur their
+extra requests.
 
-The runtime observation schema now separately represents supplied, denied, and
-uncertain address facts. It differs from the earlier version-6 synthetic probe
-schema. One approved eight-case synthetic run against test-agent version 7
-passed; it does not establish semantic or safety reliability. Future agent
-updates require review and approval of the specific Terraform plan. To repeat
-the billable synthetic regression with separate approval, set
-`SURECALL_RUN_FOUNDRY_RUNTIME_PROBE=1` and the same endpoint, agent name, and
-pinned version variables above, then run `uv run --no-sync python -m unittest
-tests.test_foundry_runtime_live_contract -v`.
-
-The local candidate can also pass a bounded expected-question category alongside
-the caller utterance. This provides context for short answers, but does not
-prove that a question was spoken or heard. One approved synthetic run against
-the deployed `surecall-semantic-observer:1` passed eight observation cases and
-seven contextual-answer cases; earlier probes against test-agent version 7
-failed four contextual cases. This limited sample does not establish semantic
-reliability or integrated gateway and ACS behavior. Future agent updates and
-billable probes require separate approval. The additional context cases require
-`SURECALL_RUN_FOUNDRY_CONTEXT_PROBE=1`, so the existing runtime probe does not
-silently incur their extra requests.
-
-With agent settings present, the gateway initializes the Project client and
-interpreter at startup and closes them at shutdown. Semantic-agent settings
-alone do not enable the workflow; the separately gated workflow connects the
-interpreter to the relay. The safety evidence check establishes only that
+The gateway initializes the Project client and call observer at startup and
+closes them at shutdown. The safety evidence check establishes only that
 quoted text appeared in the input, not that the interpretation is correct.
 
 ### Terraform file map
@@ -184,7 +155,7 @@ quoted text appeared in the input, not that the interpretation is correct.
 | Registry, network, storage, and telemetry | [registry.tf](registry.tf), [networking.tf](networking.tf), [data.tf](data.tf), [observability.tf](observability.tf) |
 | Backend compute and identities | [compute.tf](compute.tf), [security.tf](security.tf) |
 | Foundry model and configuration | [aiservices.tf](aiservices.tf), [foundry-agents.tf](foundry-agents.tf) |
-| Gateway, client-delegation agent, topic, and route | [gateway.tf](gateway.tf) |
+| Gateway, topic, and route | [gateway.tf](gateway.tf) |
 | Optional Teams calling identity and outputs | [teams-phone.tf](teams-phone.tf), [outputs.tf](outputs.tf) |
 
 ### Identity relationships
@@ -193,7 +164,7 @@ quoted text appeared in the input, not that the interpretation is correct.
 | --- | --- |
 | Terraform deployer | Creates Azure and Entra resources and assignments; needs Foundry data-plane access and ACR build/read permissions. The subscription writer must also have Event Grid and webhook application permissions. |
 | Backend managed identity | Pulls its image from ACR and accesses Table Storage using its assigned roles. |
-| Gateway managed identity | Pulls its image, accesses the Foundry project and ACS, and receives the backend MCP application role. Its ACS role is broad; review it before deployment. |
+| Gateway managed identity | Pulls its image, accesses the Foundry project and ACS, and receives the backend `Mcp.Invoke` application role. Its ACS role is broad; review it before deployment. |
 | Foundry project managed identity | Publishes telemetry. It is not the gateway identity. |
 | Backend API and operator applications | Expose the backend MCP and operator permissions; the operator user and browser application use separate authorization from the gateway. |
 | Gateway webhook application | Defines the role assigned to the existing Event Grid service principal and the selected subscription writer for authenticated event delivery. |
@@ -292,21 +263,19 @@ The script passes `enable_gateway = true`,
 `enable_gateway_webhook_identity = true`, and both image digests to
 Terraform. The full plan adds the
 gateway managed identity and its role assignments, webhook identity, gateway
-Container App, and a separate Foundry voice agent with client delegation.
-It may also update the backend to authorize the gateway identity and change
-other resources already under Terraform management. The event subscription
-remains disabled unless its separate flag was enabled.
+Container App. It may also update the backend to authorize the gateway identity
+and change other resources already under Terraform management. The event
+subscription remains disabled unless its separate flag was enabled.
 
-The gateway agent uses the GPT-Live model deployment and `store: false`.
-Terraform passes its returned agent version to the gateway. The gateway calls
-the Azure backend MCP endpoint directly.
+The voice agent uses the GPT-Live model deployment and `store: false`.
+Terraform passes the agent versions to the gateway. The gateway calls the Azure
+backend directly.
 
 For subsequent deployments, use `bash scripts/deploy.sh --build-gateway` or
 `--build-backend` to build only the changed image and keep the other
 Terraform-recorded image. `bash scripts/deploy.sh` without build switches
 selects the latest tagged images, which can include a declined or failed
-deployment: check both printed digests. The gateway calls the Azure backend MCP
-endpoint directly.
+deployment: check both printed digests.
 
 ## 6. Verify before routing calls
 
@@ -314,7 +283,7 @@ Verify the gateway endpoint, webhook identity, Event Grid and writer role
 assignments, role propagation, and the intended ACS and Teams bindings.
 Inventory incoming-call routes and resolve any overlap before continuing.
 Confirm the backend and gateway images and ingress, the Foundry project and
-model deployments, and the gateway's client-delegation agent version. The
+model deployments, and the gateway's agent versions. The
 `gateway`, `gateway_webhook`, `backend_mcp_endpoint`, and Foundry outputs
 provide deployment references; protect any sensitive values in state and
 plans. The gateway's `/health` endpoint indicates liveness only; it does not
@@ -351,7 +320,7 @@ route should exist. Removing it proposes deleting the subscription.
 With separate approval, place a synthetic test call and follow the
 [bridge test procedure](../docs/teams-phone.md#client-delegation-bridge-cutover):
 verify bidirectional audio, interruption, authenticated delivery, and the
-correlated backend connectivity check. A successful health check or spoken
+call workflow. A successful health check or spoken
 response alone does not prove integration or safety.
 
 If no event arrives, check routing and the expected target independently.

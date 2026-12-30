@@ -1,6 +1,6 @@
 import unittest
 
-from surecall_gateway.intake import DuplicateResult, IntakeDraft
+from gateway.intake import DuplicateResult, IntakeDraft
 
 
 class IntakeDraftTests(unittest.TestCase):

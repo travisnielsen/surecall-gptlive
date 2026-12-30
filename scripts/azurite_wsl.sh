@@ -11,8 +11,8 @@ if ! command -v wslc.exe >/dev/null 2>&1; then
     exit 1
 fi
 
-container=surecall-azurite-wsl
-volume=surecall_azurite-data
+container=demo-azurite-wsl
+volume=demo_azurite-data
 
 case "${1:-up}" in
     up)

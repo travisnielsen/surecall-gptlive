@@ -1,7 +1,7 @@
 # Voice demo architecture
 
-**Status:** The client-delegation bridge has not been validated with a live
-call. Terraform defines a gateway and its Foundry voice assistant; it does not
+**Status:** The workflow has been exercised with test calls through a local
+gateway. Terraform defines a gateway and its Foundry agents; it does not
 automatically switch an existing phone route. Deployment and live testing require separate
 approval. Use synthetic data only; this demo is not suitable for real callers
 or emergencies.
@@ -22,12 +22,13 @@ flowchart LR
   ACS["ACS Call Automation<br/>callbacks + audio streaming"]
 
   subgraph Apps["VNet-integrated Container Apps environment"]
-    Gateway["Gateway Container App<br/>surecall_gateway<br/>provider auth, call lifecycle,<br/>PCM relay and client delegation"]
-    Backend["Backend Container App<br/>surecall_backend<br/>MCP + operator API and UI"]
+    Gateway["Gateway Container App<br/>gateway<br/>provider auth, call lifecycle,<br/>PCM relay and call workflow"]
+    Backend["Backend Container App<br/>backend<br/>call-context + operator API, UI, MCP"]
   end
 
   subgraph Foundry["Microsoft Foundry"]
-    Live["GPT-Live voice assistant<br/>client delegation<br/>store: false"]
+    Live["voice-assistant (GPT-Live)<br/>client delegation<br/>store: false"]
+    Observer["call-observer<br/>structured observations"]
   end
 
   Operator["Operator browser<br/>Entra sign-in"]
@@ -40,7 +41,8 @@ flowchart LR
   Events -.->|"proposed authenticated<br/>incoming-call delivery"| Gateway
   Gateway <-->|"answer / callbacks;<br/>bidirectional audio"| ACS
   Gateway <-->|"paced PCM +<br/>delegation events / commentary"| Live
-  Gateway -->|"HTTPS MCP; managed identity"| Backend
+  Gateway -->|"checkpoint inference"| Observer
+  Gateway -->|"HTTPS API + MCP; managed identity"| Backend
   Operator -->|"HTTPS; delegated Entra token"| Backend
   Backend -->|"operator data + session state"| Table
   Identity -.->|"authorizes gateway access"| Gateway
@@ -66,13 +68,10 @@ detection are in memory, so they do not guarantee exactly-once behavior
 across restarts.
 
 Client-delegation events identify the delegation but do not contain the task
-text. In the default connectivity demo, the gateway matches bounded recent
-transcript fragments against a narrow set of connectivity-check phrases. It calls the real MCP
-`check_connectivity` tool and returns a correlated outcome as commentary;
-ambiguous or unsupported requests do not invoke business tools. A diagnostic
-UUID links gateway completion and backend tool-execution logs; it is not a call
-identity or authorization credential. Neither an MCP result nor a commentary
-acknowledgment proves what the caller heard.
+text, so the gateway supplies the retained conversation to the call observer
+(see [Call workflow](#call-workflow)). A diagnostic UUID links gateway and
+backend logs; it is not a call identity or authorization credential. A
+commentary acknowledgment does not prove what the caller heard.
 
 For the greeting, the gateway extracts an E.164 caller number only from a
 validated incoming phone-number event. It asks MCP for a unique demo record's
@@ -92,9 +91,9 @@ recorded by external infrastructure. Review telemetry access and retention;
 `store: false` does not prevent URL logging. An acknowledgment confirms
 acceptance, not model use or speech.
 
-The gateway uses its own managed identity for Foundry, ACS, and backend MCP
+The gateway uses its own managed identity for Foundry, ACS, and backend
 access. The backend accepts its explicitly configured principal and client
-for MCP access; operator API authorization is separate. Terraform assigns the gateway `Communication and Email Service
+for gateway access; operator API authorization is separate. Terraform assigns the gateway `Communication and Email Service
 Owner` at ACS resource scope, matching the peer application. This broad role
 also permits access-key management and resource deletion; it has not been
 applied or established as the minimum required role.
@@ -105,7 +104,7 @@ With `APPLICATIONINSIGHTS_CONNECTION_STRING` set, the gateway emits a
 `gateway.call` span with `gateway.delegation` and `gateway.directive` children,
 all tagged `gen_ai.conversation.id` with the Live session ID. The `gateway.call`
 span records why the call ended. The voice agent's
-spans carry the same ID as `session.id`. Observer requests carry a W3C
+spans carry the same ID as `session.id`. Call observer requests carry a W3C
 `traceparent`, so their traces nest under the gateway delegation that caused them.
 
 `GATEWAY_EXPORT_LOGS=true` (Terraform `gateway_export_logs`, off by default) also
@@ -124,20 +123,18 @@ reliably say and formats the ID as two groups of four digits.
 
 ## Backend and safety boundaries
 
-The data-free connectivity check does not access caller, session, or
-work-order data. The separate greeting lookup returns only a validated name
-for one match, and requires the gateway application identity; that identity
-does not independently prove telephony provenance to the backend. Other hosted
-MCP caller-history, work-order, safety and hazard tools fail closed. The
-default gateway does not dispatch protected operations or transfer calls.
-The operator REST API remains separately authorized and can use shared
-backend and Table Storage logic; operator creation is independent of the
-model-reported safety gate.
+The greeting lookup, the only MCP tool, returns only a validated name for one
+match and requires the gateway application identity; that identity does not
+independently prove telephony provenance to the backend. The operator REST API
+is separately authorized and can use shared backend and Table Storage logic;
+operator creation is independent of the model-reported safety gate.
 
-An experimental, default-off workflow composes the relay with call-local
-semantic observations, backend contexts and ACS call control. Backend access
-uses Entra in Azure; the existing unauthenticated local Azurite configuration
-also supports call contexts on loopback.
+## Call workflow
+
+The gateway composes the relay with call-local observations, backend call
+contexts and ACS call control. Backend access uses Entra in Azure; the
+unauthenticated local Azurite configuration also supports call contexts on
+loopback.
 The backend checks call binding, address and current issue gates before
 protected operations. The gateway sends only bounded directives and confirmed
 results to GPT-Live. After the greeting suffix, the workflow voice is instructed
@@ -146,7 +143,7 @@ silence, line noise, greeting echoes, brief hellos or hesitations;
 this remains model-directed behavior, not a deterministic audio gate.
 The workflow voice leads collection, including multiple facts in one speech
 turn, and delegates at meaningful validation, retrieval, save and terminal
-checkpoints. The production workflow reacts to native
+checkpoints. The workflow reacts to native
 `session.delegation.created` events. It does not infer caller turns from gaps,
 wait for idle speech, or run periodic safety/topic interpretation. Transcript
 fragments only accumulate context; adjacent same-speaker fragments are joined
@@ -154,7 +151,7 @@ within the same generation/workflow/issue revision, without a time-based
 boundary. Revision changes create provenance entries, not semantic speech
 turns. A delegation is not itself authorization.
 
-Each fresh delegation requests at most one semantic interpretation of the
+Each fresh delegation requests at most one call observer interpretation of the
 retained conversation, newly supplied caller evidence and current call facts.
 Repeated delegation IDs are ignored. Independent delegations can be interpreted
 concurrently so a new danger request does not wait behind an earlier model
@@ -247,8 +244,8 @@ clocks stay aligned in every real call.
 
 The backend privately supplies the reference address through a call-bound
 `reference-address` endpoint. Caller ID, customer version and unit remain
-backend-controlled; the greeting lookup and suffix are unchanged. The semantic
-interpreter compares each supplied component with this reference, tolerating
+backend-controlled; the greeting lookup and suffix are unchanged. The call
+observer compares each supplied component with this reference, tolerating
 equivalent spoken numbers, abbreviations and clear transcription variations.
 Only evidence-backed matched components become canonical values for the
 backend's existing two-component gate. Missing components are never copied
@@ -285,7 +282,7 @@ ask which one. A further checkpoint for an unchanged order does not repeat the
 report. Orders carry no technician or arrival time, so the voice is told to say
 it does not have such details. The voice is also asked to acknowledge the
 caller briefly before delegating a close; this wording is model-driven. gateway text lives in
-[`messages.json`](../src/surecall_gateway/messages.json), keyed by locale, with
+[`messages.json`](../src/gateway/messages.json), keyed by locale, with
 `{token}` placeholders: `spoken` is heard by the caller and `guidance`
 instructs the model. Only `en-US` is populated and every call uses it; language
 detection, per-call locale and non-space-delimited farewell matching are not
@@ -296,17 +293,16 @@ reduce first-turn latency. A failure is logged and does not block startup.
 `Delegation timing` DEBUG messages report elapsed time to each directive and to
 the next output transcript fragment, not to audio playback.
 
-The interpreter receives speaker-labelled conversation and a checkpoint
-packet, not reconstructed turns. The existing `fresh_episodes` wire name is
-retained for compatibility, but production sends exactly one packet. Question
+The call observer receives speaker-labelled conversation and a checkpoint
+packet, not reconstructed turns. The `fresh_episodes` wire field carries
+exactly one packet. Question
 and answer event IDs preserve actual native provenance and timing for safety,
 review, SMS and closing. History is context, not reusable approval. Context
 remains bounded to 256 entries and 16,384 serialized characters including
 metadata; overflow is explicitly unavailable, not silently truncated.
 
 After address verification, available orders can accompany the next checkpoint
-for selection and duplicate comparison. The native workflow does not chain a
-second order-matcher inference. A changed backend duplicate snapshot or an
+for selection and duplicate comparison in the same inference. A changed backend duplicate snapshot or an
 uncertain comparison remains unavailable until another meaningful delegation.
 
 GPT-Live redirects unrelated speech, resets its budget on relevant service
@@ -328,8 +324,6 @@ A current successful interpretation resolves only failures whose complete
 evidence it covers; superseded inference failures do not block newer results.
 Ordinary hangup rechecks current native checkpoint state through the existing
 call-control authorization callback, including on announcement timeout.
-The older buffered observer and dispatcher remain for legacy callers/tests,
-but the production workflow factory does not start them.
 
 New-issue collection first establishes the current draft. Its exact safety
 question and later answer must belong to that issue revision; earlier denials
@@ -380,17 +374,17 @@ ACS playback or hearing.
 The new agent and sessions request `store: false`, and the gateway does not
 start ACS recording. Platform telemetry may still retain metadata under the
 configured Azure policies. The Foundry private endpoint provides inbound access
-from VNet clients; the gateway contacts the backend MCP endpoint directly.
+from VNet clients; the gateway contacts the backend endpoints directly.
 
 ## Local verification and limitations
 
 Local tests exercise simulated provider events and audio plus an in-process
-MCP server. A gateway container has passed a synthetic health check. These
+backend. A gateway container has passed a synthetic health check. These
 checks do not validate Teams Phone caller-number availability, live provider tokens, Azure role propagation, route
 exclusivity, audio quality, interruption, or spoken behavior.
 
 See
 the [deployment guide](deployment.md#gateway-preparation-not-a-cutover)
 for gateway prerequisites and the
-[editable Excalidraw component diagram](surecall-architecture.excalidraw) for
+[editable Excalidraw component diagram](voice-architecture.excalidraw) for
 a visual overview.

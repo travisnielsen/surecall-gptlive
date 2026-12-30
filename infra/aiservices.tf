@@ -41,22 +41,28 @@ resource "azurerm_cognitive_deployment" "gpt_live" {
   }
 }
 
-resource "azurerm_cognitive_deployment" "semantic" {
-  count = local.semantic_agent_enabled ? 1 : 0
+resource "azurerm_cognitive_deployment" "call_observer" {
+  count = local.call_observer_enabled ? 1 : 0
 
-  name                 = var.semantic_model_deployment_name
+  name                 = var.call_observer_model_deployment_name
   cognitive_account_id = azurerm_cognitive_account.foundry.id
 
   model {
     format  = "OpenAI"
-    name    = var.semantic_model_name
-    version = var.semantic_model_version
+    name    = var.call_observer_model_name
+    version = var.call_observer_model_version
   }
 
   sku {
-    name     = var.semantic_model_sku
-    capacity = var.semantic_model_capacity
+    name     = var.call_observer_model_sku
+    capacity = var.call_observer_model_capacity
   }
 
-  depends_on = [terraform_data.semantic_agent_guard]
+  depends_on = [terraform_data.call_observer_guard]
+}
+
+# Keeps the existing model deployment instead of deleting and recreating it.
+moved {
+  from = azurerm_cognitive_deployment.semantic
+  to   = azurerm_cognitive_deployment.call_observer
 }

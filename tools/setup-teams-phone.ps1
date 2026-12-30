@@ -2,7 +2,7 @@
 param(
     [string]$ResourceAccountUpn,
     [Parameter(Mandatory)][string]$PhoneNumber,
-    [string]$DisplayName = 'SureCall Voice Assistant',
+    [string]$DisplayName = 'Voice Assistant',
     [string]$UsageLocation,
     [ValidateSet('Prepare', 'Consent', 'Verify')][string]$Phase = 'Prepare',
     [guid]$ResumeResourceAccountObjectId,
@@ -94,7 +94,7 @@ if (-not $PSBoundParameters.ContainsKey('ResourceAccountUpn')) {
         [string]$domains[0].Id -notmatch '^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$') {
         throw 'Could not identify exactly one verified initial Teams tenant domain. Check Graph access or supply -ResourceAccountUpn explicitly.'
     }
-    $ResourceAccountUpn = "surecall-voice@$($domains[0].Id)"
+    $ResourceAccountUpn = "voice-assistant@$($domains[0].Id)"
 }
 Write-Output "Resource-account UPN: $ResourceAccountUpn"
 $teamsSession = @{}

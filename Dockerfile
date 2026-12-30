@@ -17,4 +17,4 @@ ENV PYTHONPATH=/app/src PATH="/app/.venv/bin:$PATH"
 RUN useradd --system --uid 10001 app
 USER 10001
 EXPOSE 8000
-CMD ["uvicorn", "surecall_backend.api.app:app_from_environment", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+CMD ["uvicorn", "backend.api.app:app_from_environment", "--factory", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

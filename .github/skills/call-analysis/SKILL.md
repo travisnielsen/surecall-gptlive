@@ -1,7 +1,7 @@
 ---
 name: call-analysis
 description: >-
-  Analyze a SureCall phone call by joining GPT-Live voice agent, gateway and semantic observer
+  Analyze a demo phone call by joining GPT-Live voice agent, gateway and call observer
   traces and gateway logs from Application Insights into one timeline. Use when asked to review,
   debug or time a test call, explain what the agent said or did, investigate a dropped, slow or
   interrupted call, or when given a voice or observer trace ID, a live_ session ID or a gateway
@@ -33,8 +33,8 @@ the call ends. Query Application Insights before asking the user to paste any lo
 |--------|----------|
 | Voice agent (Foundry) | `session.id` |
 | Gateway | `gen_ai.conversation.id`, equal to the voice `session.id` |
-| Semantic observer (Foundry) | Same trace ID as the gateway, through `traceparent` |
-| One delegation | `surecall.delegation.id` equals `microsoft.foundry.voice.delegation.id` |
+| Call observer (Foundry) | Same trace ID as the gateway, through `traceparent` |
+| One delegation | `app.delegation.id` equals `microsoft.foundry.voice.delegation.id` |
 | Gateway logs (`traces` table) | Session ID, gateway trace ID, or `call=<call ID>` in the line |
 
 Calls made before the gateway exported traces have no link. Their observer spans are matched by

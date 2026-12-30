@@ -466,7 +466,7 @@ class ProvisioningTests(unittest.TestCase):
     def test_guided_flow_discovers_upn_for_each_phase(self) -> None:
         auto = {
             "UPN_OPTION": "",
-            "EXPECTED_UPN": "surecall-voice@example.test",
+            "EXPECTED_UPN": "voice-assistant@example.test",
         }
         for values in (
             {},
@@ -478,10 +478,10 @@ class ProvisioningTests(unittest.TestCase):
             with self.subTest(values=values):
                 result = self.run_flow(**(auto | values))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("surecall-voice@example.test", result.stdout)
+                self.assertIn("voice-assistant@example.test", result.stdout)
 
     def test_upn_discovery_fails_closed_for_invalid_tenant_or_domains(self) -> None:
-        auto = {"UPN_OPTION": "", "EXPECTED_UPN": "surecall-voice@example.test"}
+        auto = {"UPN_OPTION": "", "EXPECTED_UPN": "voice-assistant@example.test"}
         for values, expected in (
             ({"GRAPH_CONTEXT": OTHER}, "does not match the Teams tenant"),
             ({"GRAPH_CONNECT": "error"}, "Domain authorization failed"),

@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from azure.communication.callautomation import PhoneNumberIdentifier
 
-from surecall_gateway.acs import AcsCallControl
+from gateway.acs import AcsCallControl
 
 
 class AcsCallControlTests(unittest.IsolatedAsyncioTestCase):
@@ -13,7 +13,7 @@ class AcsCallControlTests(unittest.IsolatedAsyncioTestCase):
         client = MagicMock()
         client.get_call_connection.return_value = connection
         target = PhoneNumberIdentifier("+12045550100")
-        with patch("surecall_gateway.acs.CallAutomationClient", return_value=client):
+        with patch("gateway.acs.CallAutomationClient", return_value=client):
             control = AcsCallControl("https://acs.example", MagicMock())
             await control.submit_transfer("connection-1", target, "operation-1")
         client.get_call_connection.assert_called_once_with("connection-1")
@@ -27,7 +27,7 @@ class AcsCallControlTests(unittest.IsolatedAsyncioTestCase):
         client = MagicMock()
         client.get_call_connection.return_value = connection
         target = PhoneNumberIdentifier("+12045550100")
-        with patch("surecall_gateway.acs.CallAutomationClient", return_value=client):
+        with patch("gateway.acs.CallAutomationClient", return_value=client):
             control = AcsCallControl("https://acs.example", MagicMock())
             with self.assertRaises(ValueError):
                 await control.submit_transfer("connection-1", target, " ")

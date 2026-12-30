@@ -29,16 +29,16 @@ class AzuriteWslScriptTests(unittest.TestCase):
     def test_up_creates_isolated_volume_and_loopback_ports(self):
         subprocess.run(["/bin/bash", str(SCRIPT), "up"], env=self.environment, check=True)
         commands = self.log.read_text().splitlines()
-        self.assertEqual(commands[1], "volume create surecall_azurite-data")
-        self.assertIn("--name surecall-azurite-wsl", commands[2])
+        self.assertEqual(commands[1], "volume create demo_azurite-data")
+        self.assertIn("--name demo-azurite-wsl", commands[2])
         self.assertIn("-p 127.0.0.1:11002:10002", commands[2])
-        self.assertIn("-v surecall_azurite-data:/data", commands[2])
+        self.assertIn("-v demo_azurite-data:/data", commands[2])
 
     def test_down_does_not_remove_volume(self):
         subprocess.run(["/bin/bash", str(SCRIPT), "down"], env=self.environment, check=True)
         self.assertEqual(
             self.log.read_text().splitlines(),
-            ["container stop surecall-azurite-wsl", "container remove surecall-azurite-wsl"],
+            ["container stop demo-azurite-wsl", "container remove demo-azurite-wsl"],
         )
 
 

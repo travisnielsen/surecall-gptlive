@@ -20,13 +20,13 @@ gpt_live_model_sku      = "GlobalStandard"
 # For this GlobalStandard deployment, one capacity unit is 1,000 TPM.
 gpt_live_model_capacity = 6
 
-# The semantic observer and order matcher share this text-model deployment.
+# Text-model deployment used by the call observer.
 # Verify availability and capacity for the target region and subscription.
-semantic_model_name       = "gpt-5.4-mini"
-semantic_model_version    = "2026-03-17"
-semantic_model_sku        = "GlobalStandard"
-semantic_model_capacity   = 5
-semantic_reasoning_effort = "low"
+call_observer_model_name       = "gpt-5.4-mini"
+call_observer_model_version    = "2026-03-17"
+call_observer_model_sku        = "GlobalStandard"
+call_observer_model_capacity   = 5
+call_observer_reasoning_effort = "low"
 
 # Seconds of the initial greeting that caller speech cannot cut off. 0 disables.
 gateway_greeting_protection_seconds = 5
@@ -41,4 +41,5 @@ gateway_greeting_protection_seconds = 5
 # enable_gateway_event_subscription  = true # Only after gateway readiness and route approval.
 gateway_target_raw_id              = "<verified-incoming-target-raw-id>"
 gateway_eventgrid_client_id        = "<verified-event-grid-client-id>"
+gateway_transfer_number            = "<demo-transfer-destination-e164>"
 # gateway_eventgrid_writer_object_id = "<approved-subscription-writer-object-id>"

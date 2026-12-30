@@ -15,13 +15,14 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from websockets.exceptions import ConnectionClosed, InvalidURI
 
-from surecall_backend.api.app import create_app
-from surecall_backend.backend.table_store import TableStore
-from surecall_gateway.call_context import CallContext, CallContextBackend, OpenOrder
-from surecall_gateway.call_control import CallControlState
-from surecall_gateway.calls import Call
-from surecall_gateway.mcp_client import McpConnectivityClient
-from surecall_gateway.media import (
+from backend.api.app import create_app
+from backend.core.table_store import TableStore
+from gateway.call_context import CallContext, CallContextBackend, OpenOrder
+from gateway.call_control import CallControlState
+from gateway.call_observer import CallerObservation, ObservationResult
+from gateway.calls import Call
+from gateway.mcp_client import McpConnectivityClient
+from gateway.media import (
     FoundryLiveConnector,
     LiveEventSender,
     LiveMediaRelay,
@@ -31,10 +32,8 @@ from surecall_gateway.media import (
     _append_caller_context,
     _check_metadata,
 )
-from surecall_gateway.observation_state import ObservationDisposition
-from surecall_gateway.order_matcher import OrderMatch, OrderMatcher
-from surecall_gateway.semantic import ObservationResult, SemanticObservation
-from surecall_gateway.spoken_evidence import (
+from gateway.observation_state import ObservationDisposition
+from gateway.spoken_evidence import (
     CLOSE_QUESTION,
     HANDOFF_QUESTION,
     NORMAL_GOODBYE,
@@ -43,11 +42,11 @@ from surecall_gateway.spoken_evidence import (
     TRANSFER_ANNOUNCEMENT,
     issue_review_prompt,
 )
-from surecall_gateway.telemetry import GatewayTelemetry
-from surecall_gateway.workflow import WorkflowPhase
-from surecall_gateway.workflow_actions import WorkflowActions, create_workflow_runtime
+from gateway.telemetry import GatewayTelemetry
+from gateway.workflow import WorkflowPhase
+from gateway.workflow_actions import WorkflowActions, create_workflow_runtime
 from tests.test_gateway_call_context import Credential
-from tests.test_gateway_semantic import observation
+from tests.test_gateway_call_observer import observation
 from tests.test_gateway_workflow_runtime import GroundedCheckpointInterpreter
 from tests.test_hosted_backend import FakeAuthorizer, FakeTable
 
@@ -139,7 +138,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         actions.runtime = runtime
         relay = LiveMediaRelay(
             FakeConnector(DisconnectingLive()),
-            transcript_observer_factory=lambda _: Observer(),
+            workflow_observer_factory=lambda *_: Observer(),
         )
         await relay._run(FakeWebSocket(), relay.connector.live, asyncio.Queue(), [], call)
         provider.hang_up.assert_awaited_once()
@@ -184,18 +183,10 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         actions.runtime = runtime
         relay = LiveMediaRelay(
             FakeConnector(DisconnectingLive()),
-            transcript_observer_factory=lambda _: Observer(),
+            workflow_observer_factory=lambda *_: Observer(),
         )
         await relay._run(FakeWebSocket(), relay.connector.live, asyncio.Queue(), [], call)
         provider.submit_transfer.assert_awaited_once()
-
-    async def test_rejects_multiple_observer_factories(self):
-        with self.assertRaises(ValueError):
-            LiveMediaRelay(
-                FakeConnector(FakeLive()),
-                transcript_observer_factory=lambda _: None,
-                workflow_observer_factory=lambda _call, _send, _playback: None,
-            )
 
     async def test_guarded_sender_rechecks_after_waiting_for_send_lock(self):
         started = asyncio.Event()
@@ -363,7 +354,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         live = FakeLive()
         observer = Observer()
         call = await self.prepare_call(ws)
-        relay = LiveMediaRelay(FakeConnector(live), transcript_observer_factory=lambda _: observer)
+        relay = LiveMediaRelay(FakeConnector(live), workflow_observer_factory=lambda *_: observer)
         await live.incoming.put(
             {"type": "session.started", "session": {"delegation": {"type": "client"}}}
         )
@@ -401,13 +392,10 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             async def interpret(self, source):
                 return ObservationResult(
                     source,
-                    SemanticObservation.model_validate(
+                    CallerObservation.model_validate(
                         observation(intent=None, issue_description=None, close_decision="continue")
                     ),
                 )
-
-            async def interpret_batch(self, sources):
-                return tuple([await self.interpret(source) for source in sources])
 
         ws = FakeWebSocket()
         live = FakeLive()
@@ -430,7 +418,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             runtime = create_workflow_runtime(
                 active_call,
                 Interpreter(),
-                object(),
                 object(),
                 provider,
                 "+12045550100",
@@ -471,7 +458,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         )
         relay = LiveMediaRelay(
             FakeConnector(live),
-            delegation_factory=lambda: self.fail("workflow must not use connectivity delegation"),
             workflow_observer_factory=factory,
         )
         task = asyncio.create_task(relay(ws, call))
@@ -531,7 +517,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             async def interpret(self, source):
                 return ObservationResult(
                     source,
-                    SemanticObservation.model_validate(
+                    CallerObservation.model_validate(
                         observation(
                             intent="status",
                             issue_description=None,
@@ -542,9 +528,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
                         )
                     ),
                 )
-
-            async def interpret_batch(self, sources):
-                return tuple([await self.interpret(source) for source in sources])
 
         ws = FakeWebSocket()
         live = FakeLive()
@@ -568,7 +551,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             workflow_observer_factory=lambda active_call, send, playback: create_workflow_runtime(
                 active_call,
                 Interpreter(),
-                object(),
                 backend,
                 provider,
                 "+12045550100",
@@ -663,8 +645,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         call.connection_id = "provider-call"
         call.control = CallControlState(call)
         provider = SimpleNamespace(hang_up=AsyncMock(), submit_transfer=AsyncMock())
-        matcher = AsyncMock(spec=OrderMatcher)
-        matcher.match.return_value = OrderMatch(outcome="no_match", matched_order_ids=[])
         runtime = None
 
         def factory(active_call, send, playback):
@@ -672,7 +652,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             runtime = create_workflow_runtime(
                 active_call,
                 interpreter,
-                matcher,
                 CallContextBackend(client),
                 provider,
                 "+12045550100",
@@ -783,7 +762,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.01)
             provider.hang_up.assert_awaited_once_with("provider-call")
             self.assertEqual(len(interpreter.sources), 5)
-            matcher.match.assert_not_awaited()
         finally:
             call.closed.set()
             await asyncio.wait_for(task, 8)
@@ -1025,11 +1003,11 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         try:
             playback.append(bytes(4800), None, None)
             playback.append(bytes(4800), None, None)
-            with self.assertLogs("surecall.gateway", level="DEBUG") as completed:
+            with self.assertLogs("gateway", level="DEBUG") as completed:
                 await asyncio.wait_for(playback.wait_through(70100, generation=generation), 1)
             self.assertIn("outcome=completed", "\n".join(completed.output))
             self.assertIn("sent_end_ms=70200", "\n".join(completed.output))
-            with self.assertLogs("surecall.gateway", level="WARNING") as stalled:
+            with self.assertLogs("gateway", level="WARNING") as stalled:
                 with self.assertRaises(TimeoutError):
                     await asyncio.wait_for(
                         playback.wait_through(72100, generation=generation), 0.02,
@@ -1064,7 +1042,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
 
         playback = Playback(SimpleNamespace(send_json=send_json))
         with patch(
-            "surecall_gateway.media.asyncio",
+            "gateway.media.asyncio",
             SimpleNamespace(get_running_loop=lambda: clock, wait_for=advance),
         ):
             player = asyncio.create_task(playback.run())
@@ -1147,7 +1125,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             observed.update(url=url, kwargs=kwargs)
             yield FakeLive()
 
-        with patch("surecall_gateway.media.connect", fake_connect):
+        with patch("gateway.media.connect", fake_connect):
             async with connector.open("How can I help you Ann?"):
                 pass
         query = parse_qs(urlsplit(observed["url"]).query)
@@ -1169,7 +1147,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             raise InvalidURI(url, "invalid")
             yield
 
-        with patch("surecall_gateway.media.connect", fake_connect):
+        with patch("gateway.media.connect", fake_connect):
             with self.assertRaisesRegex(RuntimeError, "^Foundry Live connection failed$") as caught:
                 async with connector.open("How can I help you Ann?"):
                     pass
@@ -1198,7 +1176,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         live = FakeLive()
         await live.incoming.put({"type": "error"})
         self.assertIsNone(await _append_caller_context(live, "Ann"))
-        with patch("surecall_gateway.media._APPEND_TIMEOUT", 0.01):
+        with patch("gateway.media._APPEND_TIMEOUT", 0.01):
             self.assertIsNone(await _append_caller_context(FakeLive(), "Ann"))
 
     async def test_context_acknowledgment_can_arrive_while_sending_silence(self):
@@ -1265,7 +1243,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             {"type": "session.started", "session": {"delegation": {"type": "client"}}}
         )
         audio = base64.b64encode(b"\x01\x00" * 480).decode()
-        with self.assertLogs("surecall.gateway", level="DEBUG") as logs:
+        with self.assertLogs("gateway", level="DEBUG") as logs:
             task = asyncio.create_task(LiveMediaRelay(RecordingConnector(live))(ws, call))
             try:
                 append = await asyncio.wait_for(live.outgoing.get(), 1)
@@ -1457,7 +1435,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         await live.incoming.put(
             {"type": "session.started", "session": {"delegation": {"type": "client"}}}
         )
-        with patch("surecall_gateway.media._LOOKUP_WAIT", 0.01):
+        with patch("gateway.media._LOOKUP_WAIT", 0.01):
             task = asyncio.create_task(LiveMediaRelay(connector)(ws, call))
             try:
                 self.assertEqual(
@@ -1612,8 +1590,8 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             (span,) = exporter.get_finished_spans()
             provider.shutdown()
             return (
-                span.attributes["surecall.call.end_reason"],
-                span.attributes["surecall.outcome"],
+                span.attributes["app.call.end_reason"],
+                span.attributes["app.outcome"],
             )
 
         async def gateway_hangup(call, live):

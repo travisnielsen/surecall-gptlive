@@ -4,15 +4,15 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from surecall_gateway.call_context import CustomerAddress, OpenOrder
-from surecall_gateway.calls import Call
-from surecall_gateway.live_directives import Directive, LiveDirectives, OrderContext
-from surecall_gateway.observation_state import ObservationDisposition, ObservationState
-from surecall_gateway.semantic import ObservationInput, ObservationResult, SemanticObservation
-from surecall_gateway.spoken_evidence import CLOSE_QUESTION
-from surecall_gateway.transcript import TranscriptCandidate
-from surecall_gateway.workflow import CallWorkflow, WorkflowPhase
-from tests.test_gateway_semantic import observation
+from gateway.call_context import CustomerAddress, OpenOrder
+from gateway.call_observer import CallerObservation, ObservationInput, ObservationResult
+from gateway.calls import Call
+from gateway.live_directives import Directive, LiveDirectives, OrderContext
+from gateway.observation_state import ObservationDisposition, ObservationState
+from gateway.spoken_evidence import CLOSE_QUESTION
+from gateway.transcript import TranscriptCandidate
+from gateway.workflow import CallWorkflow, WorkflowPhase
+from tests.test_gateway_call_observer import observation
 
 
 class GuardedSender:
@@ -38,9 +38,9 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
         self.sender = GuardedSender()
         self.directives = LiveDirectives(self.workflow, self.sender.send)
 
-    async def test_voice_led_large_content_is_correlated_bounded_and_stale_parts_stop(self):
+    async def test_large_content_is_correlated_bounded_and_stale_parts_stop(self):
         directives = LiveDirectives(
-            self.workflow, self.sender.send, voice_led=True, delegation_id=lambda: "checkpoint",
+            self.workflow, self.sender.send, delegation_id=lambda: "checkpoint",
         )
         content = "Verified instruction: " + "é" * 512
         event = {"type": "session.thinking.append", "event_id": "instruction",
@@ -79,14 +79,13 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
             text,
         )
         result = ObservationResult(
-            source, SemanticObservation.model_validate(observation(**fields))
+            source, CallerObservation.model_validate(observation(**fields))
         )
         await self.state.observed(candidate, result)
 
     async def test_fixed_guidance_is_gated_by_phase_and_issue_revision(self):
         self.sender.release.set()
         initial = self.workflow.snapshot
-        self.assertTrue(await self.directives.append(Directive.RESOLVE_INTENT, initial))
         self.assertFalse(await self.directives.append(Directive.STATUS, initial))
         await self.observe("1", "broken light", intent="new_issue")
         await self.workflow.select_intent(self.workflow.snapshot.revision, "1")
@@ -122,7 +121,7 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
             address=SimpleNamespace(ready=True),
         )
         workflow = SimpleNamespace(snapshot=snapshot)
-        directives = LiveDirectives(workflow, self.sender.send, voice_led=True)
+        directives = LiveDirectives(workflow, self.sender.send)
         self.sender.release.set()
         legacy = "DEMO-45aeed02-1fb0-4a57-b9e1-a119fca48bc6-1"
         updated = datetime(2026, 1, 6, 3, tzinfo=UTC)
@@ -161,9 +160,7 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
             disposition=ObservationDisposition.CONTINUE,
             address=SimpleNamespace(ready=True),
         )
-        directives = LiveDirectives(
-            SimpleNamespace(snapshot=snapshot), self.sender.send, voice_led=True,
-        )
+        directives = LiveDirectives(SimpleNamespace(snapshot=snapshot), self.sender.send)
         self.sender.release.set()
         order = OpenOrder("10000001", "Door", "OPEN")
         other = OpenOrder("10000002", "Elevator #3 light out", "AWAITING_PARTS")
@@ -190,7 +187,7 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
             address=SimpleNamespace(ready=True),
         )
         directives = LiveDirectives(
-            SimpleNamespace(snapshot=snapshot), self.sender.send, voice_led=True,
+            SimpleNamespace(snapshot=snapshot), self.sender.send,
             order_context=OrderContext(max_bytes=10),
         )
         self.sender.release.set()
@@ -204,9 +201,15 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"other_orders": [{"created": "2026-01-05"}]', facts)
         self.assertNotIn("Hidden description", facts)
 
+    async def off_topic(self, turn_id="redirect"):
+        await self.observe(
+            turn_id, "joke", topic="off_topic", consecutive_off_topic_turns=1,
+        )
+
     async def test_detected_hazard_suppresses_queued_routine_guidance(self):
+        await self.off_topic()
         pending = asyncio.create_task(
-            self.directives.append(Directive.RESOLVE_INTENT, self.workflow.snapshot)
+            self.directives.append(Directive.REDIRECT, self.workflow.snapshot)
         )
         await self.sender.started.wait()
         await self.observe("hazard", "Smoke", safety="danger", safety_evidence="Smoke")
@@ -230,23 +233,16 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await pending)
         self.assertIn("going to transfer", self.sender.events[0]["content"])
 
-    async def test_requested_transfer_announcement_survives_unclassified_input(self):
-        requested = replace(self.workflow.snapshot, phase=WorkflowPhase.TRANSFERRING)
-        workflow = SimpleNamespace(snapshot=requested)
-        directives = LiveDirectives(workflow, self.sender.send)
-        pending = asyncio.create_task(directives.append(Directive.ANNOUNCE_TRANSFER, requested))
-        await self.sender.started.wait()
-        workflow.snapshot = replace(requested, disposition=ObservationDisposition.OBSERVING)
-        self.sender.release.set()
-        self.assertTrue(await pending)
+
 
     async def test_new_observation_invalidates_pending_routine_guidance(self):
         self.directives = LiveDirectives(
             self.workflow, self.sender.send, delegation_id=lambda: "native-checkpoint",
         )
-        with self.assertLogs("surecall_gateway.live_directives", level="DEBUG") as logs:
+        with self.assertLogs("gateway.live_directives", level="DEBUG") as logs:
+            await self.off_topic()
             pending = asyncio.create_task(
-                self.directives.append(Directive.RESOLVE_INTENT, self.workflow.snapshot)
+                self.directives.append(Directive.REDIRECT, self.workflow.snapshot)
             )
             await self.sender.started.wait()
             await self.observe("1", "I want status", intent="status")
@@ -254,26 +250,29 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await pending)
         self.assertEqual(self.sender.events, [])
         logged = "\n".join(logs.output)
-        self.assertIn("kind=resolve_intent", logged)
+        self.assertIn("kind=redirect", logged)
         self.assertIn("delegation=native-checkpoint", logged)
         self.assertIn("outcome=suppressed", logged)
         self.assertNotIn("I want status", logged)
-        self.assertNotIn("Ask whether the caller", logged)
 
     async def test_snapshot_from_another_call_cannot_authorize_guidance(self):
         other = Call("other", "other-event", b"other", 0, connection_id="other-connection")
         other_state = ObservationState(other.diagnostic_id, 1)
         other_workflow = CallWorkflow(other, other_state)
+        await self.off_topic()
         self.sender.release.set()
         self.assertFalse(
-            await self.directives.append(Directive.RESOLVE_INTENT, other_workflow.snapshot)
+            await self.directives.append(Directive.REDIRECT, other_workflow.snapshot)
         )
         self.assertEqual(self.sender.events, [])
 
     async def test_off_topic_guidance_is_gated_by_consecutive_turns(self):
         self.sender.release.set()
         for number in range(1, 4):
-            await self.observe(str(number), f"off topic {number}", topic="off_topic")
+            await self.observe(
+                str(number), f"off topic {number}", topic="off_topic",
+                consecutive_off_topic_turns=number,
+            )
             snapshot = self.workflow.snapshot
             if number < 3:
                 self.assertTrue(await self.directives.append(Directive.REDIRECT, snapshot))
