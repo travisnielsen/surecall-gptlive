@@ -4,24 +4,22 @@ mock_provider "azapi" {}
 mock_provider "random" {}
 
 variables {
-  enable_gateway                           = false
-  enable_gateway_webhook_identity          = false
-  enable_acs_eventgrid_topic               = false
-  enable_gateway_event_subscription        = false
-  enable_teams_phone_identity              = false
-  allow_unverified_cross_tenant_experiment = false
-  azure_tenant_id                          = null
-  teams_phone_teams_tenant_id              = null
-  subscription_id                          = "33333333-3333-3333-3333-333333333333"
-  resource_group_name                      = "example-rg"
-  location                                 = "eastus2"
-  acs_data_location                        = "United States"
-  public_network_access_enabled            = true
-  gpt_live_model_version                   = "example"
-  gpt_live_model_sku                       = "Standard"
-  gpt_live_model_capacity                  = 1
-  backend_image_digest                     = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-  backend_operator_user_object_id          = "44444444-4444-4444-4444-444444444444"
+  enable_gateway                    = false
+  enable_gateway_webhook_identity   = false
+  enable_gateway_event_subscription = false
+  enable_teams_phone_identity       = false
+  azure_tenant_id                   = null
+  teams_phone_teams_tenant_id       = null
+  subscription_id                   = "33333333-3333-3333-3333-333333333333"
+  resource_group_name               = "example-rg"
+  location                          = "eastus2"
+  acs_data_location                 = "United States"
+  public_network_access_enabled     = true
+  gpt_live_model_version            = "example"
+  gpt_live_model_sku                = "Standard"
+  gpt_live_model_capacity           = 1
+  backend_image_digest              = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  backend_operator_user_object_id   = "44444444-4444-4444-4444-444444444444"
 }
 
 run "disabled_by_default" {
@@ -185,30 +183,6 @@ run "gpt_live_model_and_deployment_are_distinct" {
   }
 }
 
-run "cross_tenant_is_blocked" {
-  command = plan
-
-  variables {
-    enable_teams_phone_identity  = true
-    azure_tenant_id              = "11111111-1111-1111-1111-111111111111"
-    teams_phone_teams_tenant_id  = "22222222-2222-2222-2222-222222222222"
-    teams_phone_application_name = "example-application"
-    teams_phone_bot_name         = "example-bot"
-  }
-
-  override_data {
-    target = data.azurerm_client_config.teams_phone[0]
-    values = { tenant_id = "11111111-1111-1111-1111-111111111111" }
-  }
-
-  override_data {
-    target = data.azuread_client_config.teams_phone[0]
-    values = { tenant_id = "11111111-1111-1111-1111-111111111111" }
-  }
-
-  expect_failures = [terraform_data.teams_phone_guard]
-}
-
 run "same_tenant_plan" {
   command = plan
 
@@ -274,16 +248,15 @@ run "same_tenant_defaults" {
   }
 }
 
-run "cross_tenant_experiment_plan" {
+run "cross_tenant_plan" {
   command = plan
 
   variables {
-    enable_teams_phone_identity              = true
-    allow_unverified_cross_tenant_experiment = true
-    azure_tenant_id                          = "11111111-1111-1111-1111-111111111111"
-    teams_phone_teams_tenant_id              = "22222222-2222-2222-2222-222222222222"
-    teams_phone_application_name             = "example-application"
-    teams_phone_bot_name                     = "example-bot"
+    enable_teams_phone_identity  = true
+    azure_tenant_id              = "11111111-1111-1111-1111-111111111111"
+    teams_phone_teams_tenant_id  = "22222222-2222-2222-2222-222222222222"
+    teams_phone_application_name = "example-application"
+    teams_phone_bot_name         = "example-bot"
   }
 
   override_data {
@@ -331,16 +304,15 @@ run "teams_phone_rejects_disabled_public_access" {
   expect_failures = [terraform_data.teams_phone_guard]
 }
 
-run "experimental_opt_in_does_not_override_provider_tenant" {
+run "teams_tenant_override_does_not_override_provider_tenant" {
   command = plan
 
   variables {
-    enable_teams_phone_identity              = true
-    allow_unverified_cross_tenant_experiment = true
-    azure_tenant_id                          = "11111111-1111-1111-1111-111111111111"
-    teams_phone_teams_tenant_id              = "22222222-2222-2222-2222-222222222222"
-    teams_phone_application_name             = "example-application"
-    teams_phone_bot_name                     = "example-bot"
+    enable_teams_phone_identity  = true
+    azure_tenant_id              = "11111111-1111-1111-1111-111111111111"
+    teams_phone_teams_tenant_id  = "22222222-2222-2222-2222-222222222222"
+    teams_phone_application_name = "example-application"
+    teams_phone_bot_name         = "example-bot"
   }
 
   override_data {
@@ -356,16 +328,15 @@ run "experimental_opt_in_does_not_override_provider_tenant" {
   expect_failures = [terraform_data.teams_phone_guard]
 }
 
-run "experimental_opt_in_rejects_invalid_teams_tenant" {
+run "invalid_teams_tenant_is_rejected" {
   command = plan
 
   variables {
-    enable_teams_phone_identity              = true
-    allow_unverified_cross_tenant_experiment = true
-    azure_tenant_id                          = "11111111-1111-1111-1111-111111111111"
-    teams_phone_teams_tenant_id              = "00000000-0000-0000-0000-000000000000"
-    teams_phone_application_name             = "example-application"
-    teams_phone_bot_name                     = "example-bot"
+    enable_teams_phone_identity  = true
+    azure_tenant_id              = "11111111-1111-1111-1111-111111111111"
+    teams_phone_teams_tenant_id  = "00000000-0000-0000-0000-000000000000"
+    teams_phone_application_name = "example-application"
+    teams_phone_bot_name         = "example-bot"
   }
 
   override_data {

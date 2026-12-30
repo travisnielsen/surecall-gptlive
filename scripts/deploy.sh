@@ -60,8 +60,9 @@ deployed_digest() {
 terraform -chdir=infra init -input=false
 terraform -chdir=infra validate
 terraform -chdir=infra plan -input=false \
-  -target=azurerm_container_registry.backend -out="$bootstrap_plan"
-confirm "Review the registry bootstrap plan."
+  -target=azurerm_container_registry.backend \
+  -target=azurerm_eventgrid_system_topic.acs -out="$bootstrap_plan"
+confirm "Review the registry and ACS Event Grid topic bootstrap plan."
 terraform -chdir=infra apply -input=false "$bootstrap_plan"
 
 registry="$(terraform -chdir=infra output -raw backend_registry_name)"

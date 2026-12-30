@@ -3,8 +3,6 @@ locals {
 }
 
 resource "azurerm_eventgrid_system_topic" "acs" {
-  count = var.enable_acs_eventgrid_topic ? 1 : 0
-
   name                = substr("${local.compact}acsevents", 0, 50)
   location            = "global"
   resource_group_name = azurerm_resource_group.main.name
@@ -13,9 +11,14 @@ resource "azurerm_eventgrid_system_topic" "acs" {
   tags                = local.tags
 }
 
+moved {
+  from = azurerm_eventgrid_system_topic.acs[0]
+  to   = azurerm_eventgrid_system_topic.acs
+}
+
 output "acs_eventgrid_system_topic_id" {
-  description = "ACS Event Grid system topic ID; null when disabled."
-  value       = var.enable_acs_eventgrid_topic ? azurerm_eventgrid_system_topic.acs[0].id : null
+  description = "ACS Event Grid system topic ID."
+  value       = azurerm_eventgrid_system_topic.acs.id
 }
 
 resource "terraform_data" "gateway_webhook_guard" {
@@ -65,10 +68,6 @@ resource "terraform_data" "gateway_subscription_guard" {
 
   lifecycle {
     precondition {
-      condition     = var.enable_acs_eventgrid_topic
-      error_message = "Enable the ACS system topic before enabling the gateway event subscription."
-    }
-    precondition {
       condition     = var.enable_gateway && var.enable_gateway_webhook_identity
       error_message = "Enable the gateway and webhook identity before enabling the gateway event subscription."
     }
@@ -91,8 +90,12 @@ resource "azurerm_role_assignment" "gateway_foundry_consumer" {
   count = var.enable_gateway ? 1 : 0
 
   scope              = azurerm_cognitive_account_project.main.id
-  role_definition_id = "/subscriptions/${var.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/eed3b665-ab3a-47b6-8f48-c9382fb1dad6"
+  role_definition_id = "/subscriptions/${var.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/53ca6127-db72-4b80-b1b0-d745d6d5456d"
   principal_id       = azurerm_user_assigned_identity.gateway[0].principal_id
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "azurerm_role_assignment" "gateway_acs_operator" {
@@ -266,7 +269,6 @@ resource "azurerm_container_app" "gateway" {
 resource "azurerm_eventgrid_system_topic_event_subscription" "gateway" {
   count = (
     var.enable_gateway_event_subscription &&
-    var.enable_acs_eventgrid_topic &&
     var.enable_gateway &&
     var.enable_gateway_webhook_identity &&
     var.gateway_eventgrid_writer_object_id != null
@@ -274,7 +276,7 @@ resource "azurerm_eventgrid_system_topic_event_subscription" "gateway" {
 
   name                  = "gateway-incoming-call"
   resource_group_name   = azurerm_resource_group.main.name
-  system_topic          = azurerm_eventgrid_system_topic.acs[0].name
+  system_topic          = azurerm_eventgrid_system_topic.acs.name
   event_delivery_schema = "EventGridSchema"
   included_event_types  = ["Microsoft.Communication.IncomingCall"]
 

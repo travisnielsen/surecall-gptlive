@@ -89,9 +89,7 @@ flowchart LR
   acknowledgment does not prove model use or caller playback, and client
   delegation does not guarantee truthful speech.
 
-The current demonstration supports caller-name lookup and a narrowly scoped
-connectivity check; protected voice business operations remain blocked. A
-separate policy agent and enterprise workflow implementation are deferred,
+A separate policy agent and enterprise workflow implementation are deferred,
 not rejected or implied by this decision.
 
 ## Risks and Mitigations

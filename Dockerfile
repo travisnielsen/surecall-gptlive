@@ -1,16 +1,16 @@
-FROM node:24-slim AS operator-build
+FROM node:26-slim AS operator-build
 WORKDIR /app/src/web
 COPY src/web/package.json src/web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY src/web/operator.js src/web/phone.mjs ./
 RUN npm run build
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
-RUN pip install --no-cache-dir uv && uv sync --locked --no-dev --no-install-project
+RUN pip install --no-cache-dir uv==0.14.0 && uv sync --locked --no-dev --no-install-project
 COPY src ./src
 COPY --from=operator-build /app/src/web/dist/operator.js ./src/web/dist/operator.js
 ENV PYTHONPATH=/app/src PATH="/app/.venv/bin:$PATH"

@@ -89,6 +89,7 @@ class DeployScriptTests(unittest.TestCase):
         result, calls, remaining_plans = self.run_deploy("APPLY\nAPPLY\n", args=("--build",))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any("-target=azurerm_container_registry.backend" in c for c in calls))
+        self.assertTrue(any("-target=azurerm_eventgrid_system_topic.acs" in c for c in calls))
         builds = [call for call in calls if call.startswith("az acr build ")]
         self.assertEqual(len(builds), 2)
         self.assertTrue(any("--file Dockerfile.gateway" in call for call in builds))

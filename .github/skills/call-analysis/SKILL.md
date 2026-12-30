@@ -15,8 +15,8 @@ description: >-
 Run from the repository root with a signed-in Azure CLI:
 
 ```bash
-python3 .github/skills/call-analysis/scripts/call_timeline.py --list
-python3 .github/skills/call-analysis/scripts/call_timeline.py <id>
+uv run --no-project .github/skills/call-analysis/scripts/call_timeline.py --list
+uv run --no-project .github/skills/call-analysis/scripts/call_timeline.py <id>
 ```
 
 `<id>` is a voice agent or gateway trace ID, a `live_...` session ID, or the 16-hex `call=` value

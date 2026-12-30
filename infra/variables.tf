@@ -189,12 +189,6 @@ variable "gateway_export_logs" {
   default     = false
 }
 
-variable "enable_acs_eventgrid_topic" {
-  description = "Create the ACS Event Grid system topic without creating a subscription or changing call routing."
-  type        = bool
-  default     = false
-}
-
 variable "enable_gateway" {
   description = "Deploy the client-delegation gateway; does not change call routing."
   type        = bool
@@ -208,7 +202,7 @@ variable "enable_gateway_webhook_identity" {
 }
 
 variable "enable_gateway_event_subscription" {
-  description = "Route matching ACS incoming calls to the gateway. Enable only after the gateway and webhook identity are deployed and verified."
+  description = "Create the Event Grid subscription that routes matching ACS incoming calls to the gateway. Set only in a separate apply after gateway readiness and route approval."
   type        = bool
   default     = false
 }

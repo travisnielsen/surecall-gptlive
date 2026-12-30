@@ -1,390 +1,424 @@
-# Voice demo architecture
+# Solution Architecture
 
-**Status:** The workflow has been exercised with test calls through a local
-gateway. Terraform defines a gateway and its Foundry agents; it does not
-automatically switch an existing phone route. Deployment and live testing require separate
-approval. Use synthetic data only; this demo is not suitable for real callers
-or emergencies.
+A caller dials a Teams Phone number to report a building issue or check a work
+order. GPT-Live holds the conversation, a gateway controls the call, and a second
+agent turns speech into typed facts. Use synthetic data only: this demo is not
+suitable for real callers or emergencies.
 
-## Client-delegation bridge
+## Deployment Topology
 
-The diagram shows the intended route after a separately approved cutover, not
-an active or verified deployment. The existing Teams resource account, Azure
-Bot, ACS resource, and Event Grid infrastructure are intended to be reused,
-subject to route and cross-tenant verification.
+```mermaid
+%%{init: {"flowchart": {"rankSpacing": 25, "nodeSpacing": 30, "padding": 8}}}%%
+flowchart TB
+  Caller(["Caller"])
+  Operator(["Operator"])
+
+  subgraph Teams["Teams tenant"]
+    Number["Phone number +<br/>resource account"]
+  end
+
+  subgraph Azure["Azure tenant"]
+    ACS["Azure Bot + ACS"]
+    Events["Event Grid"]
+
+    subgraph Apps["Container Apps (VNet)"]
+      Gateway["Gateway"]
+      Backend["Backend<br/>API, UI, MCP"]
+    end
+
+    subgraph Foundry["Microsoft Foundry"]
+      Live["voice-assistant<br/>(GPT-Live)"]
+      Observer["call-observer"]
+    end
+
+    Table[("Table Storage<br/>private endpoint")]
+  end
+
+  Caller --> Number --> ACS
+  ACS --> Events -->|incoming call| Gateway
+  Gateway <-->|call control + audio| ACS
+  Gateway <-->|audio + delegation| Live
+  Gateway -->|typed checkpoint| Observer
+  Gateway -->|managed identity| Backend
+  Operator -->|Entra sign-in| Backend
+  Backend --> Table
+```
+
+- **Tenants:** the Teams number and resource account can be in the same tenant as
+  the Azure resources or in a different one.
+- **Call route:** only one incoming-call route should answer a number. See
+  [Route calls to the gateway](deployment.md#5-route-calls-to-the-gateway).
+- **Ingress:** Event Grid delivery is authenticated separately from ACS callbacks
+  and media WebSockets.
+- **Identity:** the gateway uses its own managed identity for Foundry, ACS and the
+  backend. Its ACS role, `Communication and Email Service Owner`, is broad (it
+  also allows key management and deletion), not least-privilege.
+- **Networking:** Table Storage is reached through a private endpoint. The Foundry
+  private endpoint covers inbound access from the VNet.
+- **Telemetry:** both apps report to Application Insights and Log Analytics. See
+  [Call tracing and analysis](#call-tracing-and-analysis).
+
+## Agent configuration
+
+The solution uses two Foundry agents. Neither has tools or calls the backend;
+the gateway performs every action.
+
+| | `voice-assistant` | `call-observer` |
+| --- | --- | --- |
+| Role | Talks with the caller and decides when to delegate | Turns the conversation into typed observations |
+| Kind | Voice agent (GPT-Live, client delegation) | Prompt agent with a strict JSON schema output |
+| Invoked | One Live session per call | One Responses API request per delegation |
+| Memory | Holds the Live session | Stateless; receives the retained conversation each time |
+| Example model | `gpt-live-1.2` | `gpt-5.4-mini`, low reasoning effort |
+| Definition | [`voice-assistant.yaml`](../voice/voice-assistant.yaml) | [`call-observer.yaml`](../voice/call-observer.yaml) and [`call-observer-schema.json`](../voice/call-observer-schema.json) |
+
+Model names, versions and capacity are Terraform variables; the examples come
+from `terraform.tfvars.example`. The observer's reasoning effort
+(`call_observer_reasoning_effort`, default `low`) is part of its published
+definition, because Foundry rejects per-request overrides for agent calls.
+
+Behavior is configured in three places:
+
+| Change | Where |
+| --- | --- |
+| Conversation style, delegation rules, extraction rules, greeting | Agent YAML files |
+| Text the gateway sends to GPT-Live during a call | [`messages.json`](../src/gateway/messages.json) (needs a gateway rebuild) |
+| Gates, call state and backend actions | Gateway code |
+
+### Deployment and versions
 
 ```mermaid
 flowchart LR
-  Caller["Synthetic test caller"]
-  Teams["Teams Phone<br/>resource account"]
-  Bot["Azure Bot + ACS<br/>calling integration"]
-  Events["Event Grid<br/>incoming-call route"]
-  ACS["ACS Call Automation<br/>callbacks + audio streaming"]
-
-  subgraph Apps["VNet-integrated Container Apps environment"]
-    Gateway["Gateway Container App<br/>gateway<br/>provider auth, call lifecycle,<br/>PCM relay and call workflow"]
-    Backend["Backend Container App<br/>backend<br/>call-context + operator API, UI, MCP"]
-  end
-
-  subgraph Foundry["Microsoft Foundry"]
-    Live["voice-assistant (GPT-Live)<br/>client delegation<br/>store: false"]
-    Observer["call-observer<br/>structured observations"]
-  end
-
-  Operator["Operator browser<br/>Entra sign-in"]
-  Table["Azure Table Storage<br/>private endpoint + DNS"]
-  Identity["Distinct gateway managed identity<br/>ACS, Foundry and MCP access"]
-  Insights["Application Insights"]
-  Logs["Log Analytics workspace"]
-
-  Caller --> Teams --> Bot --> Events
-  Events -.->|"proposed authenticated<br/>incoming-call delivery"| Gateway
-  Gateway <-->|"answer / callbacks;<br/>bidirectional audio"| ACS
-  Gateway <-->|"paced PCM +<br/>delegation events / commentary"| Live
-  Gateway -->|"checkpoint inference"| Observer
-  Gateway -->|"HTTPS API + MCP; managed identity"| Backend
-  Operator -->|"HTTPS; delegated Entra token"| Backend
-  Backend -->|"operator data + session state"| Table
-  Identity -.->|"authorizes gateway access"| Gateway
-  Gateway -.->|"container logs"| Logs
-  Backend -.->|"diagnostic spans"| Insights
-  Insights --> Logs
+  Files["voice/ files"] -->|terraform apply| Agents["Foundry<br/>new agent version"]
+  Agents -->|version numbers as env vars| Gateway["Gateway<br/>pinned versions"]
 ```
 
-Only one incoming-call route should answer a call. Do not assume that changing
-the Event Grid subscription and Foundry phone connection is sufficient:
-inventory both tenants and verify route ownership, filters, authentication,
-and rollback before any switch. See the
-[Teams cutover procedure](teams-phone.md#client-delegation-bridge-cutover).
+- Terraform publishes both agents. Change the files and run
+  `bash scripts/deploy.sh`; don't edit agents in the Foundry portal.
+- The gateway requests specific versions
+  (`FOUNDRY_VOICE_AGENT_VERSION`, `FOUNDRY_CALL_OBSERVER_AGENT_VERSION`), so a
+  call never silently picks up a newer one. Terraform sets both to the latest
+  published version.
+- The observer schema must match the gateway's response models in
+  [`call_observer.py`](../src/gateway/call_observer.py). A test enforces this.
+  After changing them, rebuild the gateway with `--build-gateway`.
+- The gateway checks at startup that the published observer reasoning effort
+  matches its configuration.
+- For local runs, copy both version numbers from the deployment. See
+  [development](development.md#3-configure).
 
-## Gateway and delegation
+## Call Workflow
 
-The gateway validates Event Grid delivery separately from ACS callbacks and
-media WebSockets. It admits one call at a time, answers through ACS Call
-Automation, and relays bidirectional audio to a pinned client-delegation voice
-agent. Input PCM is paced, including silence. Interruption is a best-effort
-heuristic and requires live verification. Call correlation and duplicate
-detection are in memory, so they do not guarantee exactly-once behavior
-across restarts.
+GPT-Live uses **client delegation**: it talks to the caller, and when something
+needs checking, saving or ending, it emits `session.delegation.created`. The
+gateway then asks the `call-observer` agent for a **typed response**, validates
+it, applies its own gates and calls the backend. A delegation is a request to
+look, not authorization to act.
 
-Client-delegation events identify the delegation but do not contain the task
-text, so the gateway supplies the retained conversation to the call observer
-(see [Call workflow](#call-workflow)). A diagnostic UUID links gateway and
-backend logs; it is not a call identity or authorization credential. A
-commentary acknowledgment does not prove what the caller heard.
+The example below follows one synthetic caller, Alex. JSON is abbreviated. In the
+diagrams, a gateway self-arrow labelled **State** is a change to the
+[call state](#gateway-call-state).
 
-For the greeting, the gateway extracts an E.164 caller number only from a
-validated incoming phone-number event. It asks MCP for a unique demo record's
-greeting name, before answering the call; no caller record or number is sent
-to the voice agent. Caller ID is a lookup signal, not identity verification.
-With a match, the gateway supplies the greeting suffix as a Foundry
-`structured_inputs` WebSocket query parameter and appends minimal context after
-`session.started`. It holds caller audio and early output until the matching
-append acknowledgment. On failure it discards provisional output and retries
-once with a generic greeting and the retained input. Buffer overflow ends the
-call rather than silently discarding audio. The outgoing playback buffer holds up
-to 30 seconds of 24-kHz mono PCM to accommodate bursty Live output; exceeding
-that bound also ends the call. Caller interruptions clear queued playback.
+### 1. Answering the call
 
-The demo greeting name appears in the Foundry connection URL and may be
-recorded by external infrastructure. Review telemetry access and retention;
-`store: false` does not prevent URL logging. An acknowledgment confirms
-acceptance, not model use or speech.
+```mermaid
+sequenceDiagram
+  actor C as Caller
+  participant A as ACS
+  participant G as Gateway
+  participant B as Backend
+  participant L as GPT-Live
 
-The gateway uses its own managed identity for Foundry, ACS, and backend
-access. The backend accepts its explicitly configured principal and client
-for gateway access; operator API authorization is separate. Terraform assigns the gateway `Communication and Email Service
-Owner` at ACS resource scope, matching the peer application. This broad role
-also permits access-key management and resource deletion; it has not been
-applied or established as the minimum required role.
+  C->>A: Dials the demo number
+  A->>G: IncomingCall event (via Event Grid)
+  G->>B: MCP greeting lookup by caller number
+  B-->>G: Greeting name "Alex"
+  G->>A: Answer with callback and media URLs
+  A->>G: Open media WebSocket
+  G->>L: Open session with greeting name
+  L-->>G: session.started (client delegation)
+  G->>L: session.thinking.append (caller context)
+  G->>G: State: created, phase = resolve_intent
+  L-->>C: "How can I help you Alex?"
+  Note over C,L: Gateway relays 24 kHz PCM both ways
+```
+
+Caller ID is only a lookup hint, not identity verification. Without a unique
+match, or if the personalized session fails, the greeting is generic.
+
+### 2. Delegation and typed response
+
+Alex says: *"What's the status of the work order at 100 Main Street, Springfield?"*
+
+```mermaid
+sequenceDiagram
+  actor C as Caller
+  participant L as GPT-Live
+  participant G as Gateway
+  participant O as call-observer
+  participant B as Backend
+
+  C->>L: Asks about a work order
+  L->>G: session.delegation.created
+  G->>L: session.thinking.append (interim guidance)
+  G->>B: Get reference address
+  G->>O: Conversation + checkpoint
+  O-->>G: Typed observations
+  G->>G: State: address parts, phase = status
+  G->>B: Verify address
+  G->>L: session.thinking.append (verified address)
+  G->>B: Get open work orders
+  G->>L: session.thinking.append (status facts)
+  G->>G: State: phase = call_close
+  L-->>C: Reports status, asks if anything else
+  G->>G: State: closing question asked
+```
+
+The delegation event names no task, which is why the gateway sends the retained
+conversation to the observer:
+
+```json
+{ "type": "session.delegation.created",
+  "delegation": { "id": "dlg_1", "target": "client" }, "offset_ms": 8400 }
+```
+
+Observer request: the conversation, current call facts and private reference data.
+
+```json
+{
+  "conversation": [
+    { "event_ids": ["e3"], "role": "caller",
+      "text": "What's the status of the work order at 100 Main Street, Springfield?" }
+  ],
+  "fresh_episodes": [{ "turn_id": "t2", "event_ids": ["e3"] }],
+  "workflow_context": { "phase": "resolve_intent", "address_verified": false },
+  "private_reference_address": {
+    "street_number": "100", "street_name": "Main Street", "city": "Springfield" }
+}
+```
+
+Observer response, constrained by a
+[strict schema](../voice/call-observer-schema.json):
+
+```json
+{
+  "observations": [{
+    "turn_id": "t2",
+    "intent": "status",
+    "street_number": [{ "state": "provided", "value": "100",
+                        "evidence": "100", "match": "matched" }],
+    "street_name": [{ "state": "provided", "value": "Main Street",
+                      "evidence": "Main Street", "match": "matched" }],
+    "safety": "unknown",
+    "close_decision": null,
+    "topic": "relevant"
+  }]
+}
+```
+
+Results go back to GPT-Live as directives:
+
+| Directive | Effect | Used for |
+| --- | --- | --- |
+| `session.thinking.append` | Quiet context that the model words itself | Guidance, verified address, status and order facts, most prompts |
+| `session.commentary.append` | Content for the model to speak | Farewells, first safety question, "no open work orders", repeating the closing question |
+
+```json
+{ "type": "session.thinking.append", "delegation_id": "dlg_1",
+  "content": "<instruction> {\"work_order_id\": \"1048 2231\", \"status\": \"open\", ...}" }
+```
+
+### Gateway call state
+
+The gateway, not either model, owns the state of the call. It is held in memory
+(shown here after the status report):
+
+```json
+{
+  "call_id": "8c1f…",
+  "phase": "call_close",
+  "disposition": "continue",
+  "revision": { "generation": 0, "workflow_revision": 3, "issue_revision": 0 },
+  "address": { "street_number": "100", "street_name": "Main Street",
+               "city": "Springfield", "unresolved": [] },
+  "intake": { "description": "", "safety_cleared": false,
+              "duplicate": "unknown", "approved": false, "text_updates": null },
+  "pending": null,
+  "off_topic_streak": 0
+}
+```
+
+`phase` is one of `resolve_intent`, `intake`, `status`, `call_close`, `handoff`,
+`transferring`, `finishing` or `closed`. Revisions let the gateway discard results
+that arrive after the call has moved on. A question counts as asked only once the
+gateway sees it in GPT-Live's output transcript, not when it sends the directive.
+
+### 3. Reporting a new issue and ending the call
+
+Alex continues: *"Also, the elevator door won't close."* The address is already
+verified. As before, each delegation only signals that something needs checking.
+The meaning (`intent`, `safety` and so on) comes from the observer's typed
+response.
+
+```mermaid
+sequenceDiagram
+  actor C as Caller
+  participant L as GPT-Live
+  participant G as Gateway
+  participant O as call-observer
+  participant B as Backend
+
+  C->>L: "The elevator door won't close"
+  L->>G: Delegation
+  G->>O: Conversation + checkpoint
+  O-->>G: intent = new_issue
+  G->>G: State: phase call_close → resolve_intent → intake
+  G->>G: State: issue description, issue_revision = 1
+  G->>L: Ask the safety question
+  L-->>C: "Is anyone trapped, hurt, or in danger?"
+  G->>G: State: safety question asked
+  C->>L: "No, everyone's fine"
+  L->>G: Delegation
+  G->>O: Conversation + checkpoint
+  O-->>G: safety = no_danger
+  G->>G: State: safety_cleared = true
+  G->>B: Save issue, safety clearance, duplicate check
+  G->>G: State: duplicate = clear
+  G->>L: Review the issue with the caller
+  L-->>C: Reads back the issue
+  G->>G: State: review asked
+  C->>L: "Yes, that's right"
+  L->>G: Delegation
+  G->>O: Conversation + checkpoint
+  O-->>G: review_decision = approve
+  G->>G: State: approved = true
+  G->>B: Record review
+  G->>L: Offer text updates
+  L-->>C: Offers text updates
+  G->>G: State: text offer asked
+  C->>L: "No thanks"
+  L->>G: Delegation
+  G->>O: Conversation + checkpoint
+  O-->>G: sms_decision = decline
+  G->>G: State: text_updates = false
+  G->>B: Record choice, create work order
+  G->>L: Order created, ask if anything else
+  G->>G: State: phase = call_close
+  L-->>C: Confirms order, asks if anything else
+  G->>G: State: closing question asked
+  C->>L: "No, that's all"
+  L->>G: Delegation
+  G->>O: Conversation + checkpoint
+  O-->>G: close_decision = finish
+  G->>G: State: phase = finishing
+  G->>L: session.commentary.append (farewell)
+  L-->>C: "Thank you for calling Contoso..."
+  G->>G: Wait for farewell audio to drain
+  G->>G: Hang up through ACS
+  G->>G: State: phase = closed
+```
+
+A new issue passes each gate in order: safety answer, duplicate check, review,
+text-update choice, then create. If it duplicates an open order, that order is
+reported instead. Status checks need two matching address parts, not a safety
+answer.
+
+### Workflow rules
+
+- **Delegation only:** no idle-speech detection or periodic safety/topic checks.
+  Repeated delegation IDs are ignored, and a delegation with no new caller speech
+  joins the pending checkpoint.
+- **Evidence:** observations cite caller speech. The gateway rejects stale or
+  unsupported ones, and missing address parts are never filled in from the
+  reference.
+- **Danger:** GPT-Live is instructed to delegate reported danger in every phase.
+  A later ordinary result doesn't override a positive one.
+- **Failures:** failed or unclear inference is never treated as clearance.
+- **Off topic:** three consecutive unrelated turns end the call.
+- **Limits:** conversation context is capped at 256 entries or 16,384 characters.
+  Overflow makes it unavailable rather than silently truncated.
+- **Status reports:** the newest order is the default. GPT-Live words the report,
+  so phrasing varies. With several open orders, all are added as quiet context;
+  above `GATEWAY_ORDER_CONTEXT_MAX_BYTES` (2000) only the current one is
+  detailed. Dates use `GATEWAY_TIMEZONE` (`America/Chicago`).
+- **Wording:** gateway text is in
+  [`messages.json`](../src/gateway/messages.json) (`en-US` only). The initial
+  greeting is in the voice YAML.
+- **Hangup:** the gateway waits for farewell audio to be sent and play out, with
+  timeouts. Caller speech or a hazard can still defer it.
+- **Playback timing:** playback is estimated from the audio sent (for untimed
+  Live audio, from the byte count), so it doesn't prove the caller heard it.
+  After a timeout, hangup or transfer can proceed without confirmation, and a
+  transfer callback doesn't prove a person answered. Cancelled waits log their
+  timing values at `WARNING`.
 
 ## Call tracing and analysis
 
 With `APPLICATIONINSIGHTS_CONNECTION_STRING` set, the gateway emits a
-`gateway.call` span with `gateway.delegation` and `gateway.directive` children,
-all tagged `gen_ai.conversation.id` with the Live session ID. The `gateway.call`
-span records why the call ended. The voice agent's
-spans carry the same ID as `session.id`. Call observer requests carry a W3C
-`traceparent`, so their traces nest under the gateway delegation that caused them.
+`gateway.call` span for each call, tagged with the Live session ID and the reason
+the call ended.
 
-`GATEWAY_EXPORT_LOGS=true` (Terraform `gateway_export_logs`, off by default) also
-sends gateway application log lines to the Application Insights `traces` table,
-tagged with the Live session ID during the call. Exported errors keep only the
-error type; process and container logs are unchanged.
+```mermaid
+flowchart TB
+  ID{{"Live session ID"}}
+
+  subgraph GW["Gateway spans: gen_ai.conversation.id"]
+    Call["gateway.call"]
+    Delegation["gateway.delegation"]
+    Directive["gateway.directive"]
+    Observe["gateway.call_observer.observe"]
+    Context["gateway.call_context.request"]
+    Call --> Delegation
+    Call --> Directive
+    Delegation --> Observe
+    Delegation --> Context
+    Call --> Context
+  end
+
+  Voice["voice-assistant spans<br/>session.id"]
+  Logs["Gateway logs (optional)<br/>traces table"]
+  Observer["call-observer spans"]
+  Backend["Backend call_context_request"]
+
+  ID --- Call
+  ID --- Voice
+  ID --- Logs
+  Observe -->|traceparent| Observer
+  Context -->|traceparent| Backend
+```
+
+`GATEWAY_EXPORT_LOGS=true` (Terraform `gateway_export_logs`, off by default) sends
+gateway application logs to the `traces` table. Exported errors keep only the
+error type.
 
 The [call-analysis skill](../.github/skills/call-analysis/SKILL.md) merges these
 into one timeline. Voice audio spans follow the media timeline, which can drift
 several seconds from the gateway clock.
 
-Each work order has an 8-digit ID, created and last-updated times and a free-text
-note. The status report supplies the newest order (or the one the caller picks)
-to GPT-Live, which words it itself; the gateway drops text the voice agent cannot
-reliably say and formats the ID as two groups of four digits.
-
 ## Backend and safety boundaries
 
-The greeting lookup, the only MCP tool, returns only a validated name for one
-match and requires the gateway application identity; that identity does not
-independently prove telephony provenance to the backend. The operator REST API
-is separately authorized and can use shared backend and Table Storage logic;
-operator creation is independent of the model-reported safety gate.
-
-## Call workflow
-
-The gateway composes the relay with call-local observations, backend call
-contexts and ACS call control. Backend access uses Entra in Azure; the
-unauthenticated local Azurite configuration also supports call contexts on
-loopback.
-The backend checks call binding, address and current issue gates before
-protected operations. The gateway sends only bounded directives and confirmed
-results to GPT-Live. After the greeting suffix, the workflow voice is instructed
-to wait silently for meaningful caller service content rather than react to
-silence, line noise, greeting echoes, brief hellos or hesitations;
-this remains model-directed behavior, not a deterministic audio gate.
-The workflow voice leads collection, including multiple facts in one speech
-turn, and delegates at meaningful validation, retrieval, save and terminal
-checkpoints. The workflow reacts to native
-`session.delegation.created` events. It does not infer caller turns from gaps,
-wait for idle speech, or run periodic safety/topic interpretation. Transcript
-fragments only accumulate context; adjacent same-speaker fragments are joined
-within the same generation/workflow/issue revision, without a time-based
-boundary. Revision changes create provenance entries, not semantic speech
-turns. A delegation is not itself authorization.
-
-Each fresh delegation requests at most one call observer interpretation of the
-retained conversation, newly supplied caller evidence and current call facts.
-Repeated delegation IDs are ignored. Independent delegations can be interpreted
-concurrently so a new danger request does not wait behind an earlier model
-request; provider capacity can still delay either. Older positive danger
-results retain precedence, while superseded ordinary results do not authorize
-work. There is no fixed end-to-end transfer deadline.
-
-Native packets include a trusted `workflow_context`: phase, backend address
-verification, safety/review/SMS gates, pending operation and the last completed
-result supplied to the voice. `status_result_supplied` and
-`order_creation_reported` describe application progress, not proof of speech
-or hearing. The last completed operation resets for each new request; address
-verification can persist across requests. CALL_CLOSE supplies
-`expected_response: close` even when the voice asked its own further-help
-question. The observer must still
-inspect the conversation: a creation-date/status follow-up remains further
-help, while a question-based finish requires nonempty question and caller
-answer citations. Missing citations remain invalid; workflow context is not
-permission to invent them or treat a bare refusal as an explicit end-call
-request. Publish the updated observer instructions and generated schema
-together before selecting their new agent version.
-
-The model receives one short ID (such as `e3`) per conversation entry, not the
-native fragment IDs, which keeps requests and cited output small. The gateway
-translates citations back before validation: an answer ID expands to the whole
-entry and a question ID to one fragment of it. Unknown or duplicate IDs, wrong
-speakers, stale revisions and questions overlapping the answer remain invalid.
-Caller-answer evidence still requires the complete supporting caller entries.
-Closing quotations tolerate whitespace differences around punctuation, such
-as native fragments yielding "No , thank you"; the words and punctuation
-remain unchanged. This is evidence formatting, not a phrase-based closing
-classifier. Extra quotation marks around a quote are removed first. Address
-facts restated from earlier caller speech are ignored rather than failing the
-whole checkpoint; address evidence found nowhere in caller speech still fails.
-
-Normal-goodbye output tracking also accepts at least 80% word-sequence
-similarity after ignoring case and punctuation. This is a local `difflib`
-comparison, not regex classification or another inference. Similarity is
-twice the aligned word count divided by the combined word counts. The relaxed
-match must end with the expected final word ("day"), so an unfinished prefix
-cannot trigger early hangup. A misrecognized final word uses the timeout
-fallback, which still waits for the farewell audio to be sent and go quiet, at
-the cost of a longer pause before hang-up. Exact-prefix recognition and the existing timing/uncertainty checks
-remain intact. The off-topic farewell is matched the same way. Safety, transfer
-and other prompts remain exact. Both farewells are sent with
-`session.commentary.append` so they are spoken promptly.
-
-A transcript can run several seconds ahead of its audio, so the drain also
-completes when speech that began after the directive was requested has been
-sent and followed by 1.5 seconds of quiet. That speech must contain voiced audio
-in proportion to the prompt length, so a short "Okay." does not count. This is
-an amplitude heuristic, not proof of what was said. Terminal confirmation and
-terminal drains are each capped at three announcement timeouts (15 seconds by
-default); the transfer announcement and its drain share a budget inside the
-provider timeout.
-A further delegation without new caller speech joins the pending checkpoint
-instead of superseding it.
-
-For continuous untimed output from the managed Live endpoint, playback derives
-a session-relative clock from the received 24 kHz mono PCM16 byte count,
-including silence and samples discarded on interruption. Interruption cancels
-the current playback generation, not that stream clock. After observing the
-farewell text, hangup waits for PCM through its approximate transcript boundary
-plus one native audio chunk, and for the sent audio's estimated duration to
-elapse. Explicitly timed output retains its supplied boundaries and gaps.
-The untimed clock assumes continuous output from the session origin; an
-untimed stream that omits silence would need explicit timing support.
-Output frames follow monotonic playback deadlines rather than adding every
-WebSocket send's overhead to the next frame's delay. This prevents a slowly
-growing playback backlog in longer calls; the estimated playback tail still
-accounts for already-sent queued audio before hangup.
-Once the requested boundary is sent, its estimated playback deadline is
-captured: subsequent audio or continuous silence cannot move that deadline.
-An interruption still invalidates the playback generation during this wait.
-Neither path proves ACS playback or that the caller heard the farewell.
-Existing timeout and hazard/interruption authorization checks remain in force.
-Every playback-drain wait logs its outcome and clock mode, target and trailing
-margin, received/sent boundaries, boundary shortfall, queue depth, pending frame,
-remaining stream/boundary playback duration, elapsed wait and current/expected generation.
-Cancellation (including the existing timeout) logs at WARNING; successful or
-interrupted waits log at DEBUG. These fields contain no caller speech.
-A simulated 70-second stream spanning interruptions verifies that discarded
-audio remains in the sample clock; an injected clock mismatch verifies the
-timeout diagnostics. A separate virtual-clock regression includes 1 ms of
-send overhead on each 20 ms frame and requires the 70-second stream to remain
-within 100 ms of its playback schedule. Another regression keeps later output
-flowing while the requested boundary drains, without extending its deadline.
-These synthetic checks do not prove that service transcript and untimed PCM
-clocks stay aligned in every real call.
-
-The backend privately supplies the reference address through a call-bound
-`reference-address` endpoint. Caller ID, customer version and unit remain
-backend-controlled; the greeting lookup and suffix are unchanged. The call
-observer compares each supplied component with this reference, tolerating
-equivalent spoken numbers, abbreviations and clear transcription variations.
-Only evidence-backed matched components become canonical values for the
-backend's existing two-component gate. Missing components are never copied
-from the reference into caller evidence; mismatches, uncertainty and
-contradictions cannot silently verify the caller. Semantic equivalence is
-model-interpreted, not a deterministic accuracy guarantee.
-
-Only after backend verification does `session.thinking.append` deliver the
-full address to GPT-Live as general call context. The voice reuses it for
-subsequent requests in the same call and mentions only the street number and
-name, never the city. The status report also carries the street. No
-additional confirmation or inference is required for this. A caller
-correction suspends verification until another native checkpoint validates it.
-`session.update` cannot change instructions; the authored voice instructions
-and append events govern address reuse.
-
-`session.thinking.append` is quiet context that the voice model words itself.
-`session.commentary.append` is content for the model to speak, and the gateway
-uses it for the farewell, the first safety question per issue revision, and the
-"no open work orders" line. Acceptance does not
-guarantee exact wording or playback, so spoken evidence still comes from the
-output transcript.
-
-A status report is `session.thinking.append`: a short instruction plus JSON facts
-(description, status label, ID, dates, note, street and count of other open
-orders). The voice composes the sentence, so its wording is model-driven and
-varies. When the caller has more than one open order, the gateway then appends
-all of them as quiet context so follow-up questions need no delegation. Above
-`GATEWAY_ORDER_CONTEXT_MAX_BYTES` (default 2000) only the current order is
-detailed and the others are listed by creation date, and asking about one of
-them delegates again. Dates use `GATEWAY_TIMEZONE` (default `America/Chicago`).
-The newest order is the default; an unrecognized selection prompts the voice to
-ask which one. A further checkpoint for an unchanged order does not repeat the
-report. Orders carry no technician or arrival time, so the voice is told to say
-it does not have such details. The voice is also asked to acknowledge the
-caller briefly before delegating a close; this wording is model-driven. gateway text lives in
-[`messages.json`](../src/gateway/messages.json), keyed by locale, with
-`{token}` placeholders: `spoken` is heard by the caller and `guidance`
-instructs the model. Only `en-US` is populated and every call uses it; language
-detection, per-call locale and non-space-delimited farewell matching are not
-implemented. The initial greeting template remains in the voice YAML.
-
-At startup the gateway sends one background warm-up request to the observer to
-reduce first-turn latency. A failure is logged and does not block startup.
-`Delegation timing` DEBUG messages report elapsed time to each directive and to
-the next output transcript fragment, not to audio playback.
-
-The call observer receives speaker-labelled conversation and a checkpoint
-packet, not reconstructed turns. The `fresh_episodes` wire field carries
-exactly one packet. Question
-and answer event IDs preserve actual native provenance and timing for safety,
-review, SMS and closing. History is context, not reusable approval. Context
-remains bounded to 256 entries and 16,384 serialized characters including
-metadata; overflow is explicitly unavailable, not silently truncated.
-
-After address verification, available orders can accompany the next checkpoint
-for selection and duplicate comparison in the same inference. A changed backend duplicate snapshot or an
-uncertain comparison remains unavailable until another meaningful delegation.
-
-GPT-Live redirects unrelated speech, resets its budget on relevant service
-speech, and delegates termination after three consecutive unrelated speech
-turns. The checkpoint interpreter reports the model-derived count; the gateway
-enforces the resulting terminal gate without counting audio fragments or
-manufacturing turns. Presence checks while waiting are related assistance.
-GPT-Live must immediately delegate reported danger in every phase, even before
-address collection. Removing independent observer policing makes timely
-detection dependent on GPT-Live delegation; this is a deliberate coverage
-trade-off, not equivalent independent monitoring.
-
-Native checkpoint and inference logs retain correlated identifiers, outcomes,
-capacity wait, API elapsed time and token usage without caller text or private
-addresses. Failed inference is unavailable, not clearance. Network and
-announcement/playback timeouts remain; they are not transcript polling.
-Failed native checkpoints retain their caller evidence for a later delegation.
-A current successful interpretation resolves only failures whose complete
-evidence it covers; superseded inference failures do not block newer results.
-Ordinary hangup rechecks current native checkpoint state through the existing
-call-control authorization callback, including on announcement timeout.
-
-New-issue collection first establishes the current draft. Its exact safety
-question and later answer must belong to that issue revision; earlier denials
-cannot clear a newly established or changed issue. Review must be confirmed and
-persisted before a text-update offer; explicit acceptance/decline precedes save.
-Status still requires matching at least two caller-supplied address components,
-but not new-issue safety clearance.
-
-After a confirmed result, the voice asks about further help once. A source-backed
-actual closing question or an explicit finish request after completed work can
-authorize one FINISHING/farewell/ACS hangup path without an application-only
-question acknowledgment. A context-free No cannot authorize finish; mixed new
-service requests continue. The observer's intent can carry over from the request
-just handled, so a grounded finish overrides it unless the same answer supplies
-issue details. In native delegation, a closing delegation whose new caller speech
-yields no usable decision gets the further-help question spoken again; a
-delegation without new speech gets no spoken reply, which avoids re-delegation
-loops. Actual safety/review/SMS output retains its prerequisite
-and timing checks. Large client context is sent in correlated, byte-bounded parts
-with an explicit final instruction, conservatively below the 500-token content
-limit. Appends do not prove model consumption.
-
-Terminal authorization, directive submission/acknowledgment, generated output,
-playback drain, hangup submission and authenticated ACS disconnect callbacks are
-distinct observations. Pending speech and legitimate playback interruption still
-defer irreversible actions. Native session closure and hangup submission are not
-provider disconnect confirmation or proof that the caller heard the farewell.
-
-When a call closes during order creation, the backend's conditional close and
-order transaction determine which operation wins. A closed call context keeps
-the current issue's order ID, if created, as an idempotent reconciliation
-receipt while removing the caller details and issue description. The receipt
-remains in storage for as long as that context row is retained; no automatic
-cleanup is implemented. An unavailable backend or process crash may still
-require investigation, and local tests do not establish Azure's live behavior.
-Runtime teardown retries an unconfirmed close once; an exhausted retry is
-logged as unconfirmed, with no background recovery after teardown.
-
-There is no timer-based safety fallback in the native workflow. Unclear safety
-must be clarified or escalated through GPT-Live delegation, never treated as
-clearance. Status does not require the new-issue safety question.
-
-GPT-Live can speak independently of backend work. The system cannot guarantee
-truthful spoken results, detection of hazards, prompt playback, or what a
-caller heard. Sending audio and waiting for estimated duration is not proof of
-ACS playback or hearing.
-
-The new agent and sessions request `store: false`, and the gateway does not
-start ACS recording. Platform telemetry may still retain metadata under the
-configured Azure policies. The Foundry private endpoint provides inbound access
-from VNet clients; the gateway contacts the backend endpoints directly.
+- The only MCP tool is the greeting lookup. It returns a name for a single match
+  and requires the gateway's application identity, which does not prove telephony
+  provenance.
+- The backend checks call binding, address and issue gates before protected
+  operations. The operator REST API is authorized separately, and operator-created
+  orders don't go through the safety gate.
+- GPT-Live can speak independently of backend work. The system cannot guarantee
+  truthful spoken results, hazard detection, prompt playback or what a caller
+  heard. Safety depends on GPT-Live delegating; there is no independent monitor or
+  timer fallback.
+- Call correlation and duplicate-event detection are in memory, so they are not
+  exactly-once across restarts. The gateway handles one call at a time.
+- A crash or unavailable backend during order creation may need manual
+  reconciliation. There is no automatic cleanup of call-context rows.
+- Sessions request `store: false` and there is no ACS recording. Telemetry can
+  still retain metadata, including the greeting name in the Foundry connection URL.
 
 ## Local verification and limitations
 
-Local tests exercise simulated provider events and audio plus an in-process
-backend. A gateway container has passed a synthetic health check. These
-checks do not validate Teams Phone caller-number availability, live provider tokens, Azure role propagation, route
-exclusivity, audio quality, interruption, or spoken behavior.
+Local tests use simulated provider events and audio with an in-process backend.
+They do not validate Teams Phone caller-number availability, live tokens, Azure
+role propagation, route exclusivity, audio quality, interruption or spoken
+behavior.
 
-See
-the [deployment guide](deployment.md#gateway-preparation-not-a-cutover)
-for gateway prerequisites and the
-[editable Excalidraw component diagram](voice-architecture.excalidraw) for
-a visual overview.
+See the [deployment guide](deployment.md).

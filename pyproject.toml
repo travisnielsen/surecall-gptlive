@@ -2,7 +2,7 @@
 name = "voice-assistant"
 version = "0.1.0"
 description = "GPT-Live voice agent demonstration"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 dependencies = [
     "aiohttp>=3.9,<4",
     "azure-ai-projects>=2.0,<3",
@@ -27,7 +27,7 @@ backend = "backend.api.local:main"
 gateway = "gateway.main:main"
 
 [build-system]
-requires = ["uv_build>=0.13.8,<0.14"]
+requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv]
@@ -37,20 +37,23 @@ package = true
 module-name = ["backend", "gateway"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py315"
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]
+
 [tool.basedpyright]
-pythonVersion = "3.11"
+pythonVersion = "3.15"
 include = ["src", "tools"]
 typeCheckingMode = "standard"
 
 [dependency-groups]
 dev = [
-    "basedpyright==1.39.10",
+    "basedpyright==1.40.3",
     "honcho>=2.0.0",
-    "ruff==0.16.6",
+    "ruff==0.17.8",
 ]

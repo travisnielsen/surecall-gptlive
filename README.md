@@ -94,9 +94,8 @@ For a full view of the runtime and safety boundaries, see the
 - [GPT-Live Voice Agent integration](https://learn.microsoft.com/azure/foundry/agents/how-to/gpt-live-integration)
 - [Backend and operator setup](voice/backend-integration.md)
 - [Local Azurite setup](voice/backend-integration.md#local-azurite-storage)
-- [Deployment and test guide](docs/deployment.md)
-- [Evaluation scenarios](docs/evaluation.md)
-- [Teams Phone setup](docs/teams-phone.md)
+- [Development setup](docs/development.md)
+- [Deployment guide, including Teams Phone setup](docs/deployment.md)
 - [Backend environment template](src/backend/.env.example)
 - [Gateway environment template](src/gateway/.env.example)
 

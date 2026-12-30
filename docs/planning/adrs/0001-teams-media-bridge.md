@@ -105,10 +105,8 @@ Teams/ACS calling, the application gateway, and the GPT-Live voice session.
 ## Confirmation and review
 
 Exercise the media contract tests when the bridge changes, and use separately
-approved synthetic calls to evaluate end-to-end audio and interruption. One
-local synthetic call has demonstrated an audible personalized greeting; it
-does not validate the deployed route or all failure modes. Revisit this
-decision if platform support or enterprise requirements change.
+approved synthetic calls to evaluate end-to-end audio and interruption.
+Revisit this decision if platform support or enterprise requirements change.
 
 ## References
 

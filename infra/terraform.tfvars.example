@@ -34,10 +34,8 @@ gateway_greeting_protection_seconds = 5
 # For Teams Phone, provide both tenant IDs as described in the deployment guide.
 # enable_teams_phone_identity              = true
 # teams_phone_teams_tenant_id               = "<teams-tenant-id>"
-# allow_unverified_cross_tenant_experiment = true
 
 # Gateway inputs; do not enable or switch call routing without approval.
-# enable_acs_eventgrid_topic         = true
 # enable_gateway_event_subscription  = true # Only after gateway readiness and route approval.
 gateway_target_raw_id              = "<verified-incoming-target-raw-id>"
 gateway_eventgrid_client_id        = "<verified-event-grid-client-id>"

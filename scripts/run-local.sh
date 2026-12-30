@@ -6,7 +6,7 @@ cd "$root"
 
 for env_file in src/backend/.env src/gateway/.env; do
   if [[ ! -f "$env_file" ]]; then
-    echo "Missing $env_file; see docs/deployment.md for local setup." >&2
+    echo "Missing $env_file; see docs/development.md for local setup." >&2
     exit 1
   fi
 done

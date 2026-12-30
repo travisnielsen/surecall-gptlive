@@ -27,7 +27,7 @@ case "${1:-up}" in
             -p 127.0.0.1:11001:10001 \
             -p 127.0.0.1:11002:10002 \
             -v "$volume:/data" \
-            mcr.microsoft.com/azure-storage/azurite:3.37.0 \
+            mcr.microsoft.com/azure-storage/azurite:3.38.0 \
             azurite --skipApiVersionCheck --location /data \
             --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0
         ;;

@@ -35,7 +35,7 @@ foreach ($command in @(
     'Update-MgUser', 'Set-MgUserLicense'
 )) {
     if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
-        throw "Required command $command is unavailable. Install the prerequisites in docs/teams-phone.md."
+        throw "Required command $command is unavailable. Install the prerequisites in docs/deployment.md."
     }
 }
 if (-not $PSBoundParameters.ContainsKey('ResourceAccountUpn') -and

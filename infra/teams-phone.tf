@@ -4,14 +4,8 @@ variable "enable_teams_phone_identity" {
   default     = false
 }
 
-variable "allow_unverified_cross_tenant_experiment" {
-  description = "Allow the calling identity to use a separate Teams tenant. Apply requires separate approval."
-  type        = bool
-  default     = false
-}
-
 variable "teams_phone_teams_tenant_id" {
-  description = "Tenant containing the Teams resource account; defaults to the Azure tenant."
+  description = "Tenant containing the Teams resource account; defaults to the Azure tenant. Set explicitly for a separate Teams tenant."
   type        = string
   default     = null
 }
@@ -57,12 +51,11 @@ resource "terraform_data" "teams_phone_guard" {
         can(regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", local.teams_phone_teams_tenant_id)) &&
         lower(local.azure_tenant_id) != "00000000-0000-0000-0000-000000000000" &&
         lower(local.teams_phone_teams_tenant_id) != "00000000-0000-0000-0000-000000000000" &&
-        (lower(local.azure_tenant_id) == lower(local.teams_phone_teams_tenant_id) || var.allow_unverified_cross_tenant_experiment) &&
         lower(local.azure_tenant_id) == lower(data.azurerm_client_config.teams_phone[0].tenant_id) &&
         lower(local.azure_tenant_id) == lower(data.azuread_client_config.teams_phone[0].tenant_id),
         false
       )
-      error_message = "Use valid tenant IDs and matching Azure provider tenants; cross-tenant setup requires allow_unverified_cross_tenant_experiment."
+      error_message = "Use valid tenant IDs and ensure both Azure providers are authenticated to azure_tenant_id."
     }
 
     precondition {

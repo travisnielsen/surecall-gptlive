@@ -1,6 +1,6 @@
 # Demo backend integration
 
-The backend and Terraform have not been validated end to end in Azure. Use demo
+The voice agent has been confirmed to work end to end in Azure. Use demo
 data only. This demo is not
 appropriate for real callers, emergencies, or production.
 
@@ -104,8 +104,7 @@ browser registration (`backend_operator_browser_client_id`). Terraform
 configures its SPA redirect URI to `backend_operator_page`; the registration
 contains no client secret. After consent, open that HTTPS page and sign in as
 the assigned operator. The bundled MSAL browser library uses authorization
-code with PKCE and keeps tokens in browser session storage. Live sign-in,
-consent and the redirect URI have not yet been verified.
+code with PKCE and keeps tokens in browser session storage.
 
 For direct API access, obtain a delegated token using an appropriately consented client
 and send it as `Authorization: Bearer <token>`; do not put tokens in logs or
@@ -198,7 +197,7 @@ Raw header values, caller information, tool arguments and credentials are not
 span attributes.
 Separately, opt-in `DEBUG` process logs may contain call/session/trace
 identifiers and sanitized MCP metadata, but not caller phone values. See
-[local and Azure logging configuration](../docs/deployment.md#5-start-the-local-backend-local-mode-only);
+[local and Azure logging configuration](../docs/deployment.md#logging);
 these logs are sensitive, and their identifiers are untrusted.
 Missing metadata is inconclusive; a trace identifier is not a supported call
 identity. Trace ingestion,

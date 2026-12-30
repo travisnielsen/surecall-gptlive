@@ -4,7 +4,6 @@ mock_provider "azapi" {}
 mock_provider "random" {}
 
 variables {
-  enable_acs_eventgrid_topic        = false
   enable_gateway_event_subscription = false
   gateway_webhook_origin            = null
   azure_tenant_id                   = null
@@ -30,16 +29,14 @@ variables {
   gateway_eventgrid_client_id       = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 }
 
-run "acs_system_topic_disabled_by_default" {
+run "acs_system_topic_is_managed_by_default" {
   command = plan
 
   assert {
     condition = (
-      length(azurerm_eventgrid_system_topic.acs) == 0 &&
-      length(azurerm_eventgrid_system_topic_event_subscription.gateway) == 0 &&
-      output.acs_eventgrid_system_topic_id == null
+      length(azurerm_eventgrid_system_topic_event_subscription.gateway) == 0
     )
-    error_message = "The ACS system topic and gateway subscription must not be created by default."
+    error_message = "Terraform must manage the ACS system topic by default without creating the gateway subscription."
   }
 }
 
@@ -137,51 +134,31 @@ run "call_observer_reasoning_effort_rejects_invalid_values" {
   expect_failures = [var.call_observer_reasoning_effort]
 }
 
-run "acs_system_topic_can_be_prepared_independently" {
+run "acs_system_topic_is_created_without_gateway" {
   command = plan
 
   variables {
-    enable_acs_eventgrid_topic      = true
     enable_gateway                  = false
     enable_gateway_webhook_identity = false
   }
 
   assert {
     condition = (
-      length(azurerm_eventgrid_system_topic.acs) == 1 &&
-      azurerm_eventgrid_system_topic.acs[0].location == "global" &&
-      azurerm_eventgrid_system_topic.acs[0].source_resource_id == azurerm_communication_service.main.id &&
-      azurerm_eventgrid_system_topic.acs[0].topic_type == "Microsoft.Communication.CommunicationServices" &&
+      azurerm_eventgrid_system_topic.acs.location == "global" &&
+      azurerm_eventgrid_system_topic.acs.source_resource_id == azurerm_communication_service.main.id &&
+      azurerm_eventgrid_system_topic.acs.topic_type == "Microsoft.Communication.CommunicationServices" &&
       length(azurerm_eventgrid_system_topic_event_subscription.gateway) == 0 &&
       length(azurerm_container_app.gateway) == 0 &&
       length(azuread_application.gateway_webhook) == 0
     )
-    error_message = "The system topic must target ACS and be independently preparable without the gateway or webhook identity."
+    error_message = "The system topic must target ACS even when the gateway and webhook identity are disabled."
   }
-}
-
-run "gateway_subscription_requires_topic" {
-  command = plan
-
-  variables {
-    enable_acs_eventgrid_topic         = false
-    enable_gateway                     = true
-    enable_gateway_webhook_identity    = true
-    enable_gateway_event_subscription  = true
-    gateway_image_digest               = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    gateway_target_raw_id              = "28:orgid:example"
-    gateway_eventgrid_client_id        = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-    gateway_eventgrid_writer_object_id = "ffffffff-ffff-ffff-ffff-ffffffffffff"
-  }
-
-  expect_failures = [terraform_data.gateway_subscription_guard]
 }
 
 run "gateway_subscription_requires_gateway" {
   command = plan
 
   variables {
-    enable_acs_eventgrid_topic         = true
     enable_gateway                     = false
     enable_gateway_webhook_identity    = true
     enable_gateway_event_subscription  = true
@@ -196,7 +173,6 @@ run "gateway_subscription_requires_writer" {
   command = plan
 
   variables {
-    enable_acs_eventgrid_topic         = true
     enable_gateway                     = true
     enable_gateway_webhook_identity    = true
     enable_gateway_event_subscription  = true
@@ -213,7 +189,6 @@ run "gateway_subscription_routes_only_the_configured_target" {
   command = plan
 
   variables {
-    enable_acs_eventgrid_topic         = true
     enable_gateway                     = true
     enable_gateway_webhook_identity    = true
     enable_gateway_event_subscription  = true
@@ -238,7 +213,7 @@ run "gateway_subscription_routes_only_the_configured_target" {
   assert {
     condition = (
       length(azurerm_eventgrid_system_topic_event_subscription.gateway) == 1 &&
-      azurerm_eventgrid_system_topic_event_subscription.gateway[0].system_topic == azurerm_eventgrid_system_topic.acs[0].name &&
+      azurerm_eventgrid_system_topic_event_subscription.gateway[0].system_topic == azurerm_eventgrid_system_topic.acs.name &&
       azurerm_eventgrid_system_topic_event_subscription.gateway[0].event_delivery_schema == "EventGridSchema" &&
       toset(azurerm_eventgrid_system_topic_event_subscription.gateway[0].included_event_types) == toset(["Microsoft.Communication.IncomingCall"]) &&
       azurerm_eventgrid_system_topic_event_subscription.gateway[0].webhook_endpoint[0].url == "https://gateway.example.azurecontainerapps.io/events" &&
@@ -258,7 +233,6 @@ run "gateway_subscription_can_route_to_local_tunnel" {
   command = plan
 
   variables {
-    enable_acs_eventgrid_topic         = true
     enable_gateway                     = true
     enable_gateway_webhook_identity    = true
     enable_gateway_event_subscription  = true
@@ -485,6 +459,7 @@ run "gateway_mcp_identity" {
       azapi_data_plane_resource.gateway_voice_agent[0].body.definition.structured_inputs == local.gateway_voice_config.structured_inputs &&
       length(azurerm_eventgrid_system_topic_event_subscription.gateway) == 0 &&
       azurerm_role_assignment.gateway_foundry_consumer[0].scope == azurerm_cognitive_account_project.main.id &&
+      azurerm_role_assignment.gateway_foundry_consumer[0].role_definition_id == "/subscriptions/${var.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/53ca6127-db72-4b80-b1b0-d745d6d5456d" &&
       azurerm_role_assignment.gateway_registry_pull[0].scope == azurerm_container_registry.backend.id &&
       azurerm_role_assignment.gateway_acs_operator[0].scope == azurerm_communication_service.main.id &&
       azurerm_role_assignment.gateway_acs_operator[0].role_definition_name == "Communication and Email Service Owner" &&
@@ -496,7 +471,7 @@ run "gateway_mcp_identity" {
       { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["GATEWAY_LOG_LEVEL"] == "DEBUG" &&
       { for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.name => env.value }["FOUNDRY_VOICE_AGENT_VERSION"] == "3"
     )
-    error_message = "The gateway must use its own pinned client agent, scoped identities, and one-replica container."
+    error_message = "The gateway must have the project-scoped Foundry User role, scoped identities, and one replica."
   }
 }
 
