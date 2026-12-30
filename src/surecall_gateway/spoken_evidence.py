@@ -32,13 +32,13 @@ class QuestionEvidence:
     event_ids: tuple[str, ...]
 
 
-def _normal_goodbye_matches(text: str) -> bool:
+def _goodbye_matches(prompt: str, text: str) -> bool:
     def words(value: str) -> list[str]:
         return "".join(
             character if character.isalnum() else " " for character in value.casefold()
         ).split()
 
-    expected, observed = words(NORMAL_GOODBYE), words(text)
+    expected, observed = words(prompt), words(text)
     # A high-scoring unfinished prefix must not authorize hangup before the final word.
     return bool(observed) and observed[-1] == expected[-1] and (
         SequenceMatcher(None, expected, observed, autojunk=False).ratio() >= 0.8
@@ -74,7 +74,10 @@ class _GeneratedSpeech:
                 and candidate.end_ms is not None
                 and (
                     candidate.text.lstrip().startswith(self._text)
-                    or (self._text == NORMAL_GOODBYE and _normal_goodbye_matches(candidate.text))
+                    or (
+                        self._text in {NORMAL_GOODBYE, OFF_TOPIC_GOODBYE}
+                        and _goodbye_matches(self._text, candidate.text)
+                    )
                 )
             ):
                 self._emitted = True

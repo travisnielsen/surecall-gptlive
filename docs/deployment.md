@@ -439,15 +439,22 @@ uv run --locked bash scripts/run-local.sh
    application messages do not include phone numbers, names, transcripts,
    credentials, or audio by default. Token usage counts are diagnostic metadata.
    With explicit approval for a controlled test,
-   `GATEWAY_LOG_CALLER_ID=true` also logs validated caller phone numbers at
-   DEBUG. This is sensitive; remove the setting after testing. Server and
+   `GATEWAY_LOG_CALLER_ID=true` also logs the last four digits of validated
+   caller numbers at DEBUG; remove the setting after testing. Server and
    infrastructure logs can still contain sensitive identifiers, including
    media paths; restrict access and use synthetic data. Restore `INFO` after
    testing.
 
-   For the deployed gateway, set `gateway_log_level` in the Terraform
-   variables and apply a separately reviewed plan after deploying an image
-   containing this logging change.
+   Set `GATEWAY_EXPORT_LOGS=true` to also send these application log lines to
+   Application Insights, where the
+   [call-analysis skill](../.github/skills/call-analysis/SKILL.md) merges them
+   into the call timeline. It needs
+   `APPLICATIONINSIGHTS_CONNECTION_STRING`, follows `GATEWAY_LOG_LEVEL`, and
+   adds ingestion volume. Server and library logs are not exported.
+
+   For the deployed gateway, set `gateway_log_level` and `gateway_export_logs`
+   in the Terraform variables and apply a separately reviewed plan after
+   deploying an image containing this logging change.
 
 3. Host the dev tunnel on port 8000 and check its `/health` endpoint. Set
    `gateway_webhook_origin` in the ignored Terraform variables file to the

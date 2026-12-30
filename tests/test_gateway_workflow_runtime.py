@@ -475,8 +475,10 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
             event = await self.next_native_event(
                 lambda event: OFF_TOPIC_GOODBYE in event.get("content", ""),
             )
+            self.assertEqual(event["type"], "session.commentary.append")
+            self.assertEqual(event["content"], OFF_TOPIC_GOODBYE)
             runtime.feed_output({
-                "type": "session.thinking.appended", "client_event_id": event["event_id"],
+                "type": "session.commentary.appended", "client_event_id": event["event_id"],
                 "end_ms": 11000,
             })
             self.native_fragment(runtime, OFF_TOPIC_GOODBYE, 12000, caller=False)
@@ -879,6 +881,35 @@ class WorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(client.sources), 2)
         finally:
             release_first.set()
+            await self.stop(runtime, task)
+
+    async def test_repeat_delegation_without_new_speech_joins_pending_checkpoint(self):
+        release = asyncio.Event()
+        runtime, client, _ = self.native_runtime({})
+
+        async def interpret(source):
+            client.sources.append(source)
+            await release.wait()
+            fields = observation(intent="status", issue_description=None)
+            return client.validator._validate(source, {
+                **fields, "turn_id": source.turn_id, "question_event_ids": [],
+                "close_basis": None, "close_evidence": None, "consecutive_off_topic_turns": 0,
+            })
+
+        client.interpret = interpret
+        task = asyncio.create_task(runtime.run())
+        try:
+            self.native_fragment(runtime, "Status", 0)
+            await self.native_delegate(runtime)
+            await self.native_delegate(runtime, "native-2")
+            release.set()
+            event = await self.next_native_event(
+                lambda event: "Collect missing address" in event.get("content", ""),
+            )
+            self.assertEqual(event["delegation_id"], "native-2")
+            self.assertEqual(len(client.sources), 1)
+        finally:
+            release.set()
             await self.stop(runtime, task)
 
     async def test_off_topic_redirect_logs_state_and_decision_without_caller_speech(self):

@@ -143,7 +143,7 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         self.provider.submit_transfer.side_effect = submit
         await self.actions.hazard(self.snapshot)
         self.runtime.announce_terminal.assert_awaited_once_with(
-            Directive.TRANSFER_FAILURE, self.snapshot, timeout=0.01
+            Directive.TRANSFER_FAILURE, self.snapshot, timeout=0.03
         )
         self.provider.hang_up.assert_awaited_once_with("provider-call")
 
@@ -211,7 +211,7 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await task
         self.runtime.announce_terminal.assert_awaited_once_with(
-            Directive.TRANSFER_FAILURE, hazard, timeout=0.01
+            Directive.TRANSFER_FAILURE, hazard, timeout=0.03
         )
         self.provider.hang_up.assert_awaited_once()
 
@@ -400,12 +400,12 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.terminal_end_ms = 200
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def wait_through(end_ms, *, generation):
-            self.assertEqual((end_ms, generation), (200, 1))
+        async def wait_through(end_ms, *, generation, spoken_after, min_voiced_ms):
+            self.assertEqual((end_ms, generation, spoken_after), (200, 1, 0.0))
             entered.set()
             await release.wait()
 
-        playback = SimpleNamespace(generation=1, wait_through=wait_through)
+        playback = SimpleNamespace(generation=1, position=0.0, wait_through=wait_through)
         self.actions._playback = playback
         task = asyncio.create_task(self.actions.normal_close(self.snapshot))
         await asyncio.wait_for(entered.wait(), 1)
@@ -523,6 +523,30 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.actions.normal_close(self.snapshot))
         self.provider.hang_up.assert_not_awaited()
 
+    async def test_unconfirmed_goodbye_still_waits_for_its_audio(self):
+        self.snapshot = SimpleNamespace(
+            phase=WorkflowPhase.FINISHING, disposition=ObservationDisposition.CONTINUE
+        )
+        self.runtime.workflow.snapshot = self.snapshot
+        self.runtime.announce_terminal.side_effect = TimeoutError()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def wait_through(end_ms, **kwargs):
+            self.assertIsNone(end_ms)
+            entered.set()
+            await release.wait()
+
+        self.actions._playback = SimpleNamespace(
+            generation=1, position=0.0, wait_through=wait_through
+        )
+        self.actions._announcement_timeout = 1
+        task = asyncio.create_task(self.actions.normal_close(self.snapshot))
+        await asyncio.wait_for(entered.wait(), 1)
+        self.provider.hang_up.assert_not_awaited()
+        release.set()
+        self.assertTrue(await task)
+        self.provider.hang_up.assert_awaited_once()
+
     async def test_interrupted_goodbye_defers_hangup(self):
         self.snapshot = SimpleNamespace(
             phase=WorkflowPhase.FINISHING, disposition=ObservationDisposition.CONTINUE
@@ -530,7 +554,8 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.workflow.snapshot = self.snapshot
         self.runtime.terminal_end_ms = 200
         self.actions._playback = SimpleNamespace(
-            generation=1, wait_through=AsyncMock(side_effect=PlaybackInterrupted())
+            generation=1, position=0.0,
+            wait_through=AsyncMock(side_effect=PlaybackInterrupted()),
         )
         await self.actions.normal_close(self.snapshot)
         self.provider.hang_up.assert_not_awaited()

@@ -189,6 +189,12 @@ variable "gateway_log_level" {
   }
 }
 
+variable "gateway_export_logs" {
+  description = "Export gateway application logs to Application Insights, in addition to container logs."
+  type        = bool
+  default     = false
+}
+
 variable "enable_acs_eventgrid_topic" {
   description = "Create the ACS Event Grid system topic without creating a subscription or changing call routing."
   type        = bool

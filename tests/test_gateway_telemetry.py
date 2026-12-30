@@ -1,8 +1,14 @@
 import asyncio
+import logging
 import unittest
 from typing import cast
 from unittest.mock import ANY, patch
 
+from opentelemetry.sdk._logs import LoggerProvider
+from opentelemetry.sdk._logs.export import (
+    InMemoryLogRecordExporter,
+    SimpleLogRecordProcessor,
+)
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -94,6 +100,46 @@ class GatewayTelemetryTests(unittest.TestCase):
                 cast(dict[str, object], span.attributes)["gen_ai.conversation.id"], "live_ABC"
             )
         provider.shutdown()
+
+    def test_log_export_is_opt_in(self):
+        exporter = "surecall_gateway.telemetry.AzureMonitorLogExporter.from_connection_string"
+        with (
+            patch("surecall_gateway.telemetry.AzureMonitorTraceExporter.from_connection_string"),
+            patch("surecall_gateway.telemetry.BatchSpanProcessor"),
+            patch(exporter) as make,
+        ):
+            create_gateway_telemetry("InstrumentationKey=synthetic").shutdown()
+        make.assert_not_called()
+
+    def test_exported_logs_join_the_call_without_error_details(self):
+        exporter = InMemoryLogRecordExporter()
+        log_provider = LoggerProvider()
+        log_provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+        provider = TracerProvider()
+        telemetry = create_gateway_telemetry(
+            "InstrumentationKey=synthetic", provider=provider, log_provider=log_provider
+        )
+        logger = logging.getLogger("surecall.gateway")
+        self.addCleanup(telemetry.shutdown)
+
+        with self.assertLogs(logger, level="INFO") as local:
+            # assertLogs replaces the handlers, so restore the export handler beside it.
+            logger.addHandler(telemetry._log_handler)
+            with telemetry.call(call_id="0123456789abcdef", conversation_id="live_test") as span:
+                try:
+                    raise ValueError("caller said something private")
+                except ValueError:
+                    logger.warning("Action failed: call=%s", "0123456789abcdef", exc_info=True)
+
+        record = exporter.get_finished_logs()[0].log_record
+        self.assertEqual(
+            record.body, "Action failed: call=0123456789abcdef error_type=ValueError"
+        )
+        self.assertEqual(record.attributes["gen_ai.conversation.id"], "live_test")
+        self.assertEqual(record.trace_id, span.get_span_context().trace_id)
+        self.assertNotIn("private", str(dict(record.attributes)))
+        # The process log keeps the full detail.
+        self.assertIn("caller said something private", local.output[0])
 
     def test_checkpoint_cannot_contain_caller_data(self):
         telemetry = GatewayTelemetry()

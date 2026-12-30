@@ -523,7 +523,9 @@ class GatewayAppTests(unittest.TestCase):
                 "/events", json=[event], headers={"authorization": "Bearer event-grid"}
             )
         self.assertEqual(response.status_code, 200)
-        self.assertIn("phone=+12045550100", "\n".join(logs.output))
+        output = "\n".join(logs.output)
+        self.assertIn("phone=***0100", output)
+        self.assertNotIn("+12045550100", output)
 
     def test_debug_lookup_logs_outcome_without_caller_data(self):
         lookup = FakeCallerLookup()

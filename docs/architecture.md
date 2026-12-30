@@ -108,6 +108,11 @@ span records why the call ended. The voice agent's
 spans carry the same ID as `session.id`. Observer requests carry a W3C
 `traceparent`, so their traces nest under the gateway delegation that caused them.
 
+`GATEWAY_EXPORT_LOGS=true` (Terraform `gateway_export_logs`, off by default) also
+sends gateway application log lines to the Application Insights `traces` table,
+tagged with the Live session ID during the call. Exported errors keep only the
+error type; process and container logs are unchanged.
+
 The [call-analysis skill](../.github/skills/call-analysis/SKILL.md) merges these
 into one timeline. Voice audio spans follow the media timeline, which can drift
 several seconds from the gateway clock.
@@ -190,9 +195,23 @@ similarity after ignoring case and punctuation. This is a local `difflib`
 comparison, not regex classification or another inference. Similarity is
 twice the aligned word count divided by the combined word counts. The relaxed
 match must end with the expected final word ("day"), so an unfinished prefix
-cannot trigger early hangup; a misrecognized final word still uses the timeout
-fallback. Exact-prefix recognition and the existing timing/uncertainty checks
-remain intact. Safety, transfer, off-topic and other prompts remain exact.
+cannot trigger early hangup. A misrecognized final word uses the timeout
+fallback, which still waits for the farewell audio to be sent and go quiet, at
+the cost of a longer pause before hang-up. Exact-prefix recognition and the existing timing/uncertainty checks
+remain intact. The off-topic farewell is matched the same way. Safety, transfer
+and other prompts remain exact. Both farewells are sent with
+`session.commentary.append` so they are spoken promptly.
+
+A transcript can run several seconds ahead of its audio, so the drain also
+completes when speech that began after the directive was requested has been
+sent and followed by 1.5 seconds of quiet. That speech must contain voiced audio
+in proportion to the prompt length, so a short "Okay." does not count. This is
+an amplitude heuristic, not proof of what was said. Terminal confirmation and
+terminal drains are each capped at three announcement timeouts (15 seconds by
+default); the transfer announcement and its drain share a budget inside the
+provider timeout.
+A further delegation without new caller speech joins the pending checkpoint
+instead of superseding it.
 
 For continuous untimed output from the managed Live endpoint, playback derives
 a session-relative clock from the received 24 kHz mono PCM16 byte count,

@@ -65,6 +65,9 @@ def app_from_environment() -> FastAPI:
     log_caller_id = os.environ.get("GATEWAY_LOG_CALLER_ID", "false").strip().lower()
     if log_caller_id not in {"true", "false"}:
         raise ValueError("GATEWAY_LOG_CALLER_ID must be true or false")
+    export_logs = os.environ.get("GATEWAY_EXPORT_LOGS", "false").strip().lower()
+    if export_logs not in {"true", "false"}:
+        raise ValueError("GATEWAY_EXPORT_LOGS must be true or false")
     settings = GatewaySettings(
         public_url=os.environ["GATEWAY_PUBLIC_URL"],
         acs_resource_id=os.environ["ACS_RESOURCE_ID"],
@@ -173,7 +176,10 @@ def app_from_environment() -> FastAPI:
         os.environ["FOUNDRY_VOICE_AGENT_VERSION"],
         credential,
     )
-    telemetry = create_gateway_telemetry(os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING"))
+    telemetry = create_gateway_telemetry(
+        os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING"),
+        export_logs=export_logs == "true",
+    )
     semantic_resources = AsyncExitStack()
     warm_up_tasks: set[asyncio.Task[None]] = set()
     workflow_backend = CallContextBackend(mcp, telemetry=telemetry) if workflow_enabled else None

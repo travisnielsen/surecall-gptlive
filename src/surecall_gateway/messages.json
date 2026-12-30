@@ -12,7 +12,7 @@
         "close_question": "Is there anything else I can help you with?",
         "handoff_question": "I couldn't verify your information. Would you like me to transfer you to a live agent?",
         "normal_goodbye": "Thank you for calling Contoso. Have a nice day.",
-        "off_topic_goodbye": "I can only help with elevator and escalator service. Goodbye.",
+        "off_topic_goodbye": "I'm sorry, I can only help with elevator and escalator service. Please call back to report a new issue or check on a work order. Have a nice day.",
         "transfer_failure": "I could not transfer your call. If anyone is in danger, please contact emergency services or building personnel immediately. Goodbye.",
         "issue_review": "I have recorded the issue as: {description}. Would you like to change anything?",
         "greeting_personalized": "How can I help you {name}?",

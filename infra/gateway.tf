@@ -225,6 +225,7 @@ resource "azurerm_container_app" "gateway" {
           GATEWAY_PUBLIC_URL          = "https://${local.gateway_name}.${azurerm_container_app_environment.backend.default_domain}"
           GATEWAY_MAX_CALLS           = "1"
           GATEWAY_LOG_LEVEL           = var.gateway_log_level
+          GATEWAY_EXPORT_LOGS         = tostring(var.gateway_export_logs)
           ACS_RESOURCE_ID             = azurerm_communication_service.main.id
           ACS_AUTH_AUDIENCE           = data.azapi_resource.gateway_acs[0].output.properties.immutableResourceId
           ACS_TARGET_RAW_ID           = var.gateway_target_raw_id

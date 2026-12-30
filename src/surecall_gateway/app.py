@@ -284,7 +284,8 @@ def create_app(
                 )
                 if settings.log_caller_id and phone is not None:
                     logger.debug(
-                        "Validated ACS caller ID: call=%s phone=%s", call.diagnostic_id, phone
+                        "Validated ACS caller ID: call=%s phone=***%s",
+                        call.diagnostic_id, phone[-4:],
                     )
                 if phone is None:
                     await registry.complete_lookup(call, "invalid")

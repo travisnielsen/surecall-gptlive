@@ -2,9 +2,10 @@
 name: call-analysis
 description: >-
   Analyze a SureCall phone call by joining GPT-Live voice agent, gateway and semantic observer
-  traces from Application Insights into one timeline. Use when asked to review, debug or time a
-  test call, explain what the agent said or did, investigate a dropped, slow or interrupted call,
-  or when given a voice or observer trace ID, a live_ session ID or a gateway call ID.
+  traces and gateway logs from Application Insights into one timeline. Use when asked to review,
+  debug or time a test call, explain what the agent said or did, investigate a dropped, slow or
+  interrupted call, or when given a voice or observer trace ID, a live_ session ID or a gateway
+  call ID.
 ---
 
 # Call analysis
@@ -20,9 +21,11 @@ python3 .github/skills/call-analysis/scripts/call_timeline.py <id>
 
 `<id>` is a voice agent or gateway trace ID, a `live_...` session ID, or the 16-hex `call=` value
 from gateway logs. Options: `--since 7d` (default `48h`), `--full` (untruncated text), `--json`
-(all span attributes), `--app <application id>` (default: the gateway `.env` connection string).
+(all attributes), `--no-logs` (spans only), `--app <application id>` (default: the gateway `.env`
+connection string).
 
-Spans take a few minutes to appear. The `gateway.call` span is exported only when the call ends.
+Spans and log lines take a few minutes to appear. The `gateway.call` span is exported only when
+the call ends. Query Application Insights before asking the user to paste any logs.
 
 ## How the sources are joined
 
@@ -32,6 +35,7 @@ Spans take a few minutes to appear. The `gateway.call` span is exported only whe
 | Gateway | `gen_ai.conversation.id`, equal to the voice `session.id` |
 | Semantic observer (Foundry) | Same trace ID as the gateway, through `traceparent` |
 | One delegation | `surecall.delegation.id` equals `microsoft.foundry.voice.delegation.id` |
+| Gateway logs (`traces` table) | Session ID, gateway trace ID, or `call=<call ID>` in the line |
 
 Calls made before the gateway exported traces have no link. Their observer spans are matched by
 time and shown as `observer?`; say so when relying on them. If a new call shows
@@ -48,9 +52,13 @@ restarted.
 - `gateway.call` `end_reason` is `gateway_hangup`, `transfer`, `remote_disconnect` (the caller,
   network or ACS dropped first), `live_closed` (the Live session ended first), `error` or
   `cancelled`. `control_state=hangup_unknown` means the hangup request was not confirmed.
-- Gateway spans hold no transcripts, phone numbers or order text. Gateway console logs hold the
-  workflow state (`Workflow state:`), timing (`Call timing:`) and disconnect or hangup detail;
-  ask for them when the timeline does not explain the behavior.
+- Gateway spans and logs hold no transcripts or order text; caller numbers are masked. `log`
+  lines carry the workflow state (`Workflow state:`), timing (`Call timing:`) and disconnect or
+  hangup detail. Most need `GATEWAY_LOG_LEVEL=DEBUG`.
+- `gateway log lines: 0` means export was off (`GATEWAY_EXPORT_LOGS=true` is required, then a
+  restart) or the lines have not arrived yet. Exported errors keep only the error type; ask for
+  the process log only if a stack trace is needed.
+- A call that never reached a Live session shows only log lines; look it up by call ID.
 
 ## Report
 

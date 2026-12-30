@@ -937,6 +937,30 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             player.cancel()
             await asyncio.gather(waiter, player, return_exceptions=True)
 
+    async def test_wait_through_completes_on_finished_speech_when_transcript_runs_ahead(self):
+        websocket = FakeWebSocket()
+        playback = Playback(websocket)
+        speech = (8000).to_bytes(2, "little", signed=True) * 2400
+        silence = bytes(4800)
+        player = asyncio.create_task(playback.run())
+        waiter = asyncio.create_task(playback.wait_through(
+            60_000, generation=playback.generation, spoken_after=playback.position,
+            min_voiced_ms=300,
+        ))
+        try:
+            # A short lead-in followed by a long pause is not the announcement.
+            for data in [speech, *[silence] * 16]:
+                playback.append(data, None, None)
+            await asyncio.sleep(1.9)
+            self.assertFalse(waiter.done())
+            for data in [*[speech] * 4, *[silence] * 16]:
+                playback.append(data, None, None)
+            await asyncio.wait_for(waiter, 4)
+        finally:
+            waiter.cancel()
+            player.cancel()
+            await asyncio.gather(waiter, player, return_exceptions=True)
+
     async def test_untimed_sample_clock_includes_audio_discarded_on_interruption(self):
         playback = Playback(FakeWebSocket())
         playback.append(bytes(4800), None, None)

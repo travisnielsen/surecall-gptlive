@@ -212,7 +212,7 @@ class GatewayMainTests(unittest.TestCase):
             patch("surecall_gateway.main.create_gateway_telemetry", return_value=telemetry) as make,
         ):
             app = app_from_environment()
-            make.assert_called_once_with("synthetic")
+            make.assert_called_once_with("synthetic", export_logs=False)
             with self.assertRaisesRegex(RuntimeError, "synthetic shutdown failure"):
                 with TestClient(app):
                     pass

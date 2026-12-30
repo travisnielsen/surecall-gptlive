@@ -2,7 +2,6 @@ import unittest
 
 from surecall_gateway.spoken_evidence import (
     NORMAL_GOODBYE,
-    OFF_TOPIC_GOODBYE,
     SAFETY_QUESTION,
     TRANSFER_ANNOUNCEMENT,
     TRANSFER_FAILURE,
@@ -256,7 +255,7 @@ class TerminalPromptEvidenceTests(unittest.TestCase):
         }))
 
     def test_other_terminal_and_safety_prompts_remain_exact(self):
-        for prompt in (OFF_TOPIC_GOODBYE, TRANSFER_FAILURE):
+        for prompt in (TRANSFER_FAILURE,):
             with self.subTest(prompt=prompt):
                 tracker = TerminalPromptEvidence(prompt)
                 tracker.arm(after_ms=1000)

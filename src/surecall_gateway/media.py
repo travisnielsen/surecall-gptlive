@@ -30,6 +30,11 @@ _FRAME_BYTES = 960
 _FRAME_SECONDS = 0.02
 _CATCHUP_FRAME_SECONDS = 0.016
 _PCM_BYTES_PER_MS = 48
+# Peak PCM16 amplitude above which a frame counts as speech rather than silence or noise.
+_SPEECH_PEAK = 500
+# Longer than "Okay." or "Sounds good.", so a lead-in alone cannot pass as the announcement.
+_UTTERANCE_MIN_MS = 1200
+_UTTERANCE_QUIET_MS = 1500
 _SILENCE = bytes(_FRAME_BYTES)
 _MAX_MESSAGE = 65536
 _MAX_INPUT_FRAMES = 750
@@ -355,13 +360,50 @@ class Playback:
         self._output_bytes = 0
         self._untimed_margin_ms = 0
         self._untimed_audio_seen = False
+        self._sent_ms = 0.0
+        self._utterance_start_ms: float | None = None
+        self._utterance_voiced_ms = 0.0
+        self._quiet_ms = 0.0
 
     @property
     def generation(self) -> int:
         return self._generation
 
-    async def wait_through(self, end_ms: int, *, generation: int) -> None:
-        """Wait for audio through a boundary to be sent and its duration to elapse."""
+    @property
+    def position(self) -> float:
+        """Milliseconds of audio sent so far."""
+        return self._sent_ms
+
+    def _track_speech(self, data: bytes) -> None:
+        duration = len(data) / _PCM_BYTES_PER_MS
+        samples = memoryview(data)[: len(data) // 2 * 2].cast("h")
+        if max(map(abs, samples), default=0) > _SPEECH_PEAK:
+            if self._utterance_start_ms is None or self._quiet_ms >= _UTTERANCE_QUIET_MS:
+                self._utterance_start_ms = self._sent_ms
+                self._utterance_voiced_ms = 0.0
+            self._utterance_voiced_ms += duration
+            self._quiet_ms = 0.0
+        else:
+            self._quiet_ms += duration
+        self._sent_ms += duration
+
+    def _spoken_then_quiet(self, after_ms: float, min_voiced_ms: float) -> bool:
+        return (
+            self._utterance_start_ms is not None
+            and self._utterance_start_ms >= after_ms
+            and self._utterance_voiced_ms >= min_voiced_ms
+            and self._quiet_ms >= _UTTERANCE_QUIET_MS
+        )
+
+    async def wait_through(
+        self, end_ms: int | None, *, generation: int, spoken_after: float | None = None,
+        min_voiced_ms: float = _UTTERANCE_MIN_MS,
+    ) -> None:
+        """Wait for audio through a boundary to be sent and its duration to elapse.
+
+        Transcript boundaries can run seconds ahead of the audio, so an utterance that
+        started after `spoken_after` and has since gone quiet also completes the wait.
+        """
         if type(end_ms) is not int or end_ms < 0 or type(generation) is not int or generation < 0:
             raise ValueError("invalid playback boundary")
         loop = asyncio.get_running_loop()
@@ -373,10 +415,16 @@ class Playback:
                 if generation != self._generation:
                     outcome = "interrupted"
                     raise PlaybackInterrupted("playback was interrupted")
+                if spoken_after is not None and self._spoken_then_quiet(
+                    spoken_after, min_voiced_ms
+                ):
+                    outcome = "completed_quiet"
+                    return
                 delay: float | None = None
                 # Untimed PCM needs one native chunk beyond the approximate token boundary.
                 if (
                     boundary_playing_until is None
+                    and end_ms is not None
                     and self._sent_end_ms is not None
                     and self._sent_end_ms >= end_ms + self._untimed_margin_ms
                 ):
@@ -398,7 +446,7 @@ class Playback:
         finally:
             logger.log(
                 logging.WARNING if outcome == "cancelled" else logging.DEBUG,
-                "Playback drain progress: call=%s outcome=%s clock_mode=%s target_end_ms=%d "
+                "Playback drain progress: call=%s outcome=%s clock_mode=%s target_end_ms=%s "
                 "trailing_margin_ms=%d received_end_ms=%s sent_end_ms=%s "
                 "boundary_shortfall_ms=%s queued_frames=%d pending_frame=%s "
                 "playback_remaining_ms=%.1f boundary_playback_remaining_ms=%s "
@@ -408,7 +456,7 @@ class Playback:
                 end_ms, self._untimed_margin_ms, self._last_end_ms, self._sent_end_ms,
                 (
                     max(0, end_ms + self._untimed_margin_ms - self._sent_end_ms)
-                    if self._sent_end_ms is not None else None
+                    if self._sent_end_ms is not None and end_ms is not None else None
                 ),
                 self._queue.qsize(), self._pending,
                 max(0, self._playing_until - loop.time()) * 1000,
@@ -541,6 +589,7 @@ class Playback:
                     next_frame = max(next_frame + gap + duration, loop.time())
                     if boundary is not None:
                         self._sent_end_ms = boundary
+                    self._track_speech(data)
                     self._progress.set()
             finally:
                 self._pending = False

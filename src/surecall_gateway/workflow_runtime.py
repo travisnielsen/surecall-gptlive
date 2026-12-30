@@ -46,6 +46,12 @@ from .workflow import CallWorkflow, WorkflowPhase, WorkflowSnapshot
 WorkflowAction = Callable[[WorkflowSnapshot], Awaitable[bool | None]]
 logger = logging.getLogger(__name__)
 
+TERMINAL_PROMPTS = {
+    Directive.NORMAL_GOODBYE: NORMAL_GOODBYE,
+    Directive.CLOSE_OFF_TOPIC: OFF_TOPIC_GOODBYE,
+    Directive.TRANSFER_FAILURE: TRANSFER_FAILURE,
+}
+
 
 class StaleWorkflowResult(ValueError):
     """A result can no longer be used for the current caller input."""
@@ -128,6 +134,7 @@ class WorkflowRuntime:
         self._checkpoint_requested = asyncio.Event()
         self._active_delegation_id: str | None = None
         self._delegation_input_version: int | None = None
+        self._pending_checkpoint_id: str | None = None
         self._request_revision = 0
         self._last_completed_operation: str | None = None
         self._order_matcher = order_matcher
@@ -298,11 +305,25 @@ class WorkflowRuntime:
             pass
 
     def _request_checkpoint(self, identifier: str) -> None:
+        if (
+            self._event_driven
+            and self._pending_checkpoint_id is not None
+            and self.observer.input_version == self._delegation_input_version
+        ):
+            # Without new caller speech a repeat would only supersede the running check.
+            self._active_delegation_id = identifier
+            logger.debug(
+                "Repeat delegation joined pending checkpoint: call=%s delegation=%s pending=%s",
+                self.workflow.snapshot.call_id, identifier, self._pending_checkpoint_id,
+            )
+            return
         self._delegation_started = time.monotonic()
         self._speech_milestone = "speech_after:delegation"
         if self._event_driven:
             checkpoint_id = self.observer.prepare_checkpoint(identifier)
             self._active_delegation_id = identifier
+            self._pending_checkpoint_id = identifier
+            self._delegation_input_version = self.observer.input_version
             self._native_checkpoints.put_nowait(identifier)
             logger.debug(
                 "Native delegation received: call=%s delegation=%s checkpoint=%s input_version=%d",
@@ -386,7 +407,7 @@ class WorkflowRuntime:
                         self._address_sent = address
             # A delegation without new caller speech gets no spoken reply.
             if (
-                accepted and identifier == self._active_delegation_id
+                accepted and identifier == self._pending_checkpoint_id
                 and snapshot.phase is WorkflowPhase.CALL_CLOSE
                 and snapshot.disposition is ObservationDisposition.CONTINUE
                 and not self._closing_decided()
@@ -398,9 +419,11 @@ class WorkflowRuntime:
                 self.workflow.snapshot.call_id, identifier, type(error).__name__,
                 error.reason if isinstance(error, SemanticInferenceError) else None,
             )
-            if identifier == self._active_delegation_id:
+            if identifier == self._pending_checkpoint_id:
                 await self._directives.checkpoint_unavailable(self.workflow.snapshot)
         finally:
+            if identifier == self._pending_checkpoint_id:
+                self._pending_checkpoint_id = None
             logger.debug(
                 "Delegation timing: call=%s delegation=%s stage=checkpoint_done duration_ms=%.0f",
                 self.workflow.snapshot.call_id, identifier, (time.monotonic() - started) * 1000,
@@ -865,18 +888,13 @@ class WorkflowRuntime:
     async def announce_terminal(
         self, directive: Directive, expected: WorkflowSnapshot, *, timeout: float
     ) -> None:
-        prompts = {
-            Directive.NORMAL_GOODBYE: NORMAL_GOODBYE,
-            Directive.CLOSE_OFF_TOPIC: OFF_TOPIC_GOODBYE,
-            Directive.TRANSFER_FAILURE: TRANSFER_FAILURE,
-        }
-        if directive not in prompts or timeout <= 0 or self._terminal_active:
+        if directive not in TERMINAL_PROMPTS or timeout <= 0 or self._terminal_active:
             raise ValueError("invalid or pending terminal announcement")
         self._terminal_active = True
         self._terminal_observed.clear()
         self.terminal_end_ms = None
         event_id = str(uuid4())
-        tracker = TerminalPromptEvidence(prompts[directive])
+        tracker = TerminalPromptEvidence(TERMINAL_PROMPTS[directive])
         self._terminal_pending = (event_id, expected, tracker)
         logger.debug("Terminal directive requested: call=%s reason=%s", expected.call_id, directive)
         try:

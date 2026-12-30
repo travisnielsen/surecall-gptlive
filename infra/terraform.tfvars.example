@@ -10,6 +10,8 @@ public_network_access_enabled   = true
 # DEBUG logs sensitive diagnostic identifiers; return to INFO after investigation.
 backend_log_level = "INFO"
 gateway_log_level = "INFO"
+# Also send gateway log lines to Application Insights for call analysis.
+gateway_export_logs = false
 
 # Select model versions, SKUs, capacity, and region available to your subscription.
 gpt_live_model_name     = "gpt-live-1.2"

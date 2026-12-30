@@ -67,7 +67,7 @@ _CONTENTS = {
     },
     Directive.SAFETY_QUESTION: guidance("ask_exactly", text=SAFETY_QUESTION),
     Directive.CLARIFY_ISSUE: guidance("clarify_issue", issue_clarification=ISSUE_CLARIFICATION),
-    Directive.CLOSE_OFF_TOPIC: guidance("say_exactly", text=OFF_TOPIC_GOODBYE),
+    Directive.CLOSE_OFF_TOPIC: OFF_TOPIC_GOODBYE,
     Directive.ANNOUNCE_TRANSFER: guidance(
         "announce_transfer", transfer_announcement=TRANSFER_ANNOUNCEMENT
     ),
@@ -542,7 +542,7 @@ class LiveDirectives:
                 + guidance("multiple_facts")
             )
         # Commentary is spoken promptly; thinking is quiet context.
-        commentary = directive is Directive.NORMAL_GOODBYE
+        commentary = directive in {Directive.NORMAL_GOODBYE, Directive.CLOSE_OFF_TOPIC}
         revision = expected.intake.issue_revision
         if (
             directive is Directive.SAFETY_QUESTION

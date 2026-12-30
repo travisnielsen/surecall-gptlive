@@ -18,10 +18,16 @@ from .media import GuardedSend, Playback, PlaybackInterrupted
 from .observation_dispatch import ObservationInterpreter
 from .observation_state import ObservationDisposition
 from .order_matcher import OrderMatcher
+from .spoken_evidence import TRANSFER_ANNOUNCEMENT
 from .workflow import WorkflowPhase, WorkflowSnapshot
-from .workflow_runtime import WorkflowRuntime
+from .workflow_runtime import TERMINAL_PROMPTS, WorkflowRuntime
 
 logger = logging.getLogger("surecall.gateway")
+
+
+def _min_voiced_ms(prompt: str) -> float:
+    # A conservative floor on voiced audio, well under natural speech at any usual pace.
+    return 30.0 * len(prompt)
 
 
 class ProviderActions(Protocol):
@@ -119,14 +125,19 @@ class WorkflowActions:
 
         async def announce() -> None:
             generation = self._playback.generation if self._playback is not None else None
+            mark = self._playback.position if self._playback is not None else 0.0
+            # Must finish inside the provider timeout that bounds the whole announcement.
+            budget = min(2 * self._announcement_timeout, 0.8 * self._provider_timeout)
             try:
-                async with asyncio.timeout(self._announcement_timeout):
+                async with asyncio.timeout(budget):
                     await runtime.announce_transfer(expected, timeout=self._announcement_timeout)
                     if self._playback is not None and generation is not None:
                         if runtime.announcement_end_ms is None:
                             raise ValueError("transfer announcement has no output boundary")
                         await self._playback.wait_through(
-                            runtime.announcement_end_ms, generation=generation
+                            runtime.announcement_end_ms, generation=generation,
+                            spoken_after=mark,
+                            min_voiced_ms=_min_voiced_ms(TRANSFER_ANNOUNCEMENT),
                         )
             except TimeoutError:
                 logger.warning("Transfer announcement was not confirmed; submitting transfer")
@@ -247,28 +258,40 @@ class WorkflowActions:
     ) -> bool:
         runtime = self._runtime()
         generation = self._playback.generation if self._playback is not None else None
+        mark = self._playback.position if self._playback is not None else 0.0
+        # A farewell can take longer to speak than one announcement timeout.
+        limit = 3 * self._announcement_timeout
         try:
-            async with asyncio.timeout(self._announcement_timeout):
-                await runtime.announce_terminal(
-                    directive, expected, timeout=self._announcement_timeout
-                )
-            current = runtime.workflow.snapshot
-            if (
-                not allowed()
-                or current.phase is not expected.phase
-                or current.disposition is not expected.disposition
-            ):
-                return False
+            end_ms: int | None = None
+            try:
+                async with asyncio.timeout(limit):
+                    await runtime.announce_terminal(directive, expected, timeout=limit)
+            except TimeoutError:
+                logger.warning("Terminal announcement was not confirmed; waiting for its audio")
+            else:
+                current = runtime.workflow.snapshot
+                if (
+                    not allowed()
+                    or current.phase is not expected.phase
+                    or current.disposition is not expected.disposition
+                ):
+                    return False
+                if self._playback is not None:
+                    end_ms = runtime.terminal_end_ms
+                    if end_ms is None:
+                        raise ValueError("terminal announcement has no output boundary")
             if self._playback is not None and generation is not None:
-                if runtime.terminal_end_ms is None:
-                    raise ValueError("terminal announcement has no output boundary")
+                # Generated audio can trail its transcript by many seconds.
                 await asyncio.wait_for(
-                    self._playback.wait_through(runtime.terminal_end_ms, generation=generation),
-                    timeout=self._announcement_timeout,
+                    self._playback.wait_through(
+                        end_ms, generation=generation, spoken_after=mark,
+                        min_voiced_ms=_min_voiced_ms(TERMINAL_PROMPTS[directive]),
+                    ),
+                    timeout=limit,
                 )
                 logger.debug("Terminal playback drain completed: call=%s", self._call.diagnostic_id)
         except TimeoutError:
-            logger.warning("Terminal announcement was not confirmed; checking hangup authorization")
+            logger.warning("Terminal playback drain timed out; checking hangup authorization")
         except PlaybackInterrupted:
             logger.warning("Terminal announcement was interrupted; hangup deferred")
             return False

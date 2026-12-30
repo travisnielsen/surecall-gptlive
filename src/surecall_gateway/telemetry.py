@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import logging
 import re
 import threading
 import time
@@ -8,8 +10,13 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from azure.monitor.opentelemetry.exporter import AzureMonitorTraceExporter
+from azure.monitor.opentelemetry.exporter import (
+    AzureMonitorLogExporter,
+    AzureMonitorTraceExporter,
+)
 from opentelemetry import trace
+from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -25,6 +32,7 @@ _OUTCOMES = frozenset({"success", "error", "cancelled", "timeout", "not_found", 
 _CHECKPOINTS = frozenset(
     {"intent", "address", "description", "safety", "review", "sms", "order", "close", "handoff"}
 )
+_EXPORTED_LOGGERS = ("surecall.gateway", "surecall_gateway")
 
 
 def _safe_version(value: str | None, attribute: str) -> str | None:
@@ -59,17 +67,41 @@ def scoped_span(
         yield span
 
 
+class _CallLogHandler(LoggingHandler):
+    """Export gateway log lines, tagged with the current call's Live session ID."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Other handlers share the record, so change a copy.
+        record = copy.copy(record)
+        if record.exc_info and record.exc_info[0] is not None:
+            # Provider error text and stack traces stay in the process logs.
+            record.msg = f"{record.getMessage()} error_type={record.exc_info[0].__name__}"
+            record.args = ()
+        record.exc_info = record.exc_text = record.stack_info = None
+        scope = _CALL_SCOPE.get()
+        if scope is not None and scope[1] is not None:
+            setattr(record, "gen_ai.conversation.id", scope[1])
+        super().emit(record)
+
+
 class GatewayTelemetry:
-    """Lifecycle owner for gateway-only OpenTelemetry spans."""
+    """Lifecycle owner for gateway-only OpenTelemetry spans and exported logs."""
 
     def __init__(
         self,
         tracer: Tracer | None = None,
         *,
         provider: TracerProvider | None = None,
+        log_provider: LoggerProvider | None = None,
     ) -> None:
         self._tracer = tracer
         self._provider = provider
+        self._log_provider = log_provider
+        self._log_handler: _CallLogHandler | None = None
+        if log_provider is not None:
+            self._log_handler = _CallLogHandler(logger_provider=log_provider)
+            for name in _EXPORTED_LOGGERS:
+                logging.getLogger(name).addHandler(self._log_handler)
         self._shutdown = False
         self._shutdown_lock = threading.Lock()
 
@@ -188,6 +220,11 @@ class GatewayTelemetry:
             if self._shutdown:
                 return
             self._shutdown = True
+        if self._log_handler is not None:
+            for name in _EXPORTED_LOGGERS:
+                logging.getLogger(name).removeHandler(self._log_handler)
+        if self._log_provider is not None:
+            self._log_provider.shutdown()
         if self._provider is not None:
             self._provider.shutdown()
 
@@ -196,13 +233,25 @@ def create_gateway_telemetry(
     connection_string: str | None,
     *,
     provider: TracerProvider | None = None,
+    log_provider: LoggerProvider | None = None,
+    export_logs: bool = False,
 ) -> GatewayTelemetry:
-    """Create gateway tracing without installing a global provider or auto-instrumentation."""
+    """Create gateway telemetry without installing a global provider or auto-instrumentation."""
     if connection_string is None or not connection_string.strip():
         return GatewayTelemetry()
 
     if provider is None:
-        provider = TracerProvider(resource=Resource.create({"service.name": "surecall-gateway"}))
+        resource = Resource.create({"service.name": "surecall-gateway"})
+        provider = TracerProvider(resource=resource)
+        if export_logs and log_provider is None:
+            log_provider = LoggerProvider(resource=resource)
+            log_provider.add_log_record_processor(
+                BatchLogRecordProcessor(
+                    AzureMonitorLogExporter.from_connection_string(
+                        connection_string.strip(), disable_offline_storage=True
+                    )
+                )
+            )
         exporter = AzureMonitorTraceExporter.from_connection_string(
             connection_string.strip(),
             disable_offline_storage=True,
@@ -219,4 +268,5 @@ def create_gateway_telemetry(
     return GatewayTelemetry(
         provider.get_tracer("surecall.gateway"),
         provider=provider if owns_provider else None,
+        log_provider=log_provider,
     )

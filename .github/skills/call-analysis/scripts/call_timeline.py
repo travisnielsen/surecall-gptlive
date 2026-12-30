@@ -61,7 +61,8 @@ def query(app_id: str, since: str, kql: str) -> list[Row]:
     return rows
 
 
-def resolve_session(app_id: str, since: str, identifier: str) -> str:
+def resolve_session(app_id: str, since: str, identifier: str) -> str | None:
+    """Return the Live session, or None for a call ID whose call never reached one."""
     if _SESSION_ID.fullmatch(identifier):
         return identifier
     if _TRACE_ID.fullmatch(identifier):
@@ -79,6 +80,8 @@ def resolve_session(app_id: str, since: str, identifier: str) -> str:
         "| where isnotempty(session) | distinct session",
     )
     sessions = [row["session"] for row in rows if _SESSION_ID.fullmatch(row["session"])]
+    if not sessions and _CALL_ID.fullmatch(identifier):
+        return None
     if len(sessions) != 1:
         raise SystemExit(
             f"Found {len(sessions)} sessions for {identifier}. Try a longer --since, "
@@ -152,6 +155,30 @@ def fetch_timeline(app_id: str, since: str, session: str) -> list[Row]:
     return sorted(rows, key=_time)
 
 
+def fetch_logs(
+    app_id: str, since: str, *, session: str | None, traces: set[str], calls: set[str]
+) -> list[Row]:
+    """Return exported gateway log lines as timeline rows."""
+    # Lines written outside the call's span, such as before answering, name only the call ID.
+    conditions = [f'message contains "call={call}"' for call in sorted(calls)]
+    if session:
+        conditions.append(f'tostring(customDimensions["gen_ai.conversation.id"]) == "{session}"')
+    if traces:
+        conditions.append(
+            "operation_Id in (" + ", ".join(f'"{trace}"' for trace in sorted(traces)) + ")"
+        )
+    rows = query(
+        app_id,
+        since,
+        f"traces | where {' or '.join(conditions)} "
+        "| project timestamp, message, severityLevel, operation_Id, customDimensions "
+        "| order by timestamp asc",
+    )
+    for row in rows:
+        row.update(log=True, duration=0, name="log", success=None)
+    return rows
+
+
 def _time(row: Row) -> datetime:
     # App Insights returns seven fractional digits; datetime accepts six.
     text = re.sub(r"(\.\d{6})\d+", r"\1", row["timestamp"]).replace("Z", "+00:00")
@@ -169,9 +196,12 @@ def _messages(raw: str) -> str:
 
 
 def describe(row: Row) -> tuple[str, str]:
-    """Return the source label and a one-line summary for a span."""
+    """Return the source label and a one-line summary for a span or log line."""
     d = row["customDimensions"]
     name = row["name"]
+    if row.get("log"):
+        level = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")[int(row["severityLevel"])]
+        return "log", f"{level} {row['message']}"
     if "session.id" in d:
         operation = d.get("gen_ai.operation.name", name)
         if operation == "audio_input":
@@ -234,6 +264,7 @@ def print_timeline(rows: list[Row], session: str, full: bool) -> None:
             {row["operation_Id"] for row, label, _ in described if label.startswith(source)}
         )
         print(f"{source} traces: {', '.join(traces) or 'none'}")
+    print(f"gateway log lines: {sum(label == 'log' for _, label, _ in described)}")
     print("\n   +sec  took_ms  source     event")
     for row, source, summary in described:
         summary = " ".join(summary.split())
@@ -262,7 +293,8 @@ def main() -> int:
     parser.add_argument("--since", default="48h", help="lookback, e.g. 3h or 7d")
     parser.add_argument("--app", help="Application Insights application ID")
     parser.add_argument("--full", action="store_true", help="do not truncate content")
-    parser.add_argument("--json", action="store_true", help="print raw spans")
+    parser.add_argument("--json", action="store_true", help="print raw spans and log lines")
+    parser.add_argument("--no-logs", action="store_true", help="omit gateway log lines")
     args = parser.parse_args()
     if bool(args.identifier) == args.list:
         parser.error("provide an identifier or --list")
@@ -273,12 +305,27 @@ def main() -> int:
         list_calls(app_id, args.since, args.limit)
         return 0
     session = resolve_session(app_id, args.since, args.identifier)
-    rows = fetch_timeline(app_id, args.since, session)
+    rows = fetch_timeline(app_id, args.since, session) if session else []
+    if not args.no_logs:
+        traces = {
+            row["operation_Id"]
+            for row in rows
+            if "gen_ai.conversation.id" in row["customDimensions"]
+        }
+        calls = {row["customDimensions"].get("surecall.call.id") for row in rows}
+        if not session:
+            calls.add(args.identifier)
+        calls = {call for call in calls if call and _CALL_ID.fullmatch(call)}
+        if session or calls:
+            logs = fetch_logs(app_id, args.since, session=session, traces=traces, calls=calls)
+            rows = sorted(rows + logs, key=_time)
+    if not rows:
+        raise SystemExit(f"Nothing found for {args.identifier}; try a longer --since.")
     if args.json:
         json.dump(rows, sys.stdout, indent=2)
         print()
     else:
-        print_timeline(rows, session, args.full)
+        print_timeline(rows, session or "none", args.full)
     return 0
 
 
