@@ -399,6 +399,10 @@ class CallObservation:
         return self._observer.routine_pending
 
     @property
+    def last_input_at(self) -> float | None:
+        return self._observer.last_input_at
+
+    @property
     def input_version(self) -> int:
         return self._observer.input_version
 

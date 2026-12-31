@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from azure.core.credentials_async import AsyncTokenCredential
 from fastapi import WebSocket, WebSocketDisconnect
-from opentelemetry.trace import Span
+from opentelemetry.trace import INVALID_SPAN, Span
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
@@ -29,6 +29,10 @@ _TRANSFER_STATES = frozenset(
 _FRAME_BYTES = 960
 _FRAME_SECONDS = 0.02
 _CATCHUP_FRAME_SECONDS = 0.016
+# Queued input absorbs late ACS frames. Catch up only when it outgrows this cushion, then drain
+# to the floor; draining on any queued frame inserts silence into the caller's speech.
+_CATCHUP_START_FRAMES = 5
+_CATCHUP_STOP_FRAMES = 2
 _PCM_BYTES_PER_MS = 48
 # Peak PCM16 amplitude above which a frame counts as speech rather than silence or noise.
 _SPEECH_PEAK = 500
@@ -316,7 +320,7 @@ class Playback:
         self._greeting_started_at: float | None = None
         self._first_frame_sent = False
         self._first_non_silent_frame_sent = False
-        self._queue: asyncio.Queue[tuple[int, bytes, float, int | None]] = asyncio.Queue(
+        self._queue: asyncio.Queue[tuple[int, bytes, float, int | None, float]] = asyncio.Queue(
             maxsize=_MAX_OUTPUT_FRAMES
         )
         self._generation = 0
@@ -471,9 +475,12 @@ class Playback:
                 f"Output audio queue overflow: queued={self._queue.qsize()} "
                 f"incoming={len(chunks)} limit={self._queue.maxsize} frames"
             )
+        received_at = asyncio.get_running_loop().time()
         for index, chunk in enumerate(chunks):
             boundary = end_ms if index == len(chunks) - 1 and type(end_ms) is int else None
-            self._queue.put_nowait((self._generation, chunk, gap if index == 0 else 0.0, boundary))
+            self._queue.put_nowait(
+                (self._generation, chunk, gap if index == 0 else 0.0, boundary, received_at)
+            )
         self._last_end_ms = end_ms
         self._output_bytes = output_bytes
         self._untimed_margin_ms = untimed_margin_ms
@@ -521,7 +528,7 @@ class Playback:
         loop = asyncio.get_running_loop()
         next_frame = loop.time()
         while True:
-            generation, data, gap, boundary = await self._queue.get()
+            generation, data, gap, boundary, received_at = await self._queue.get()
             self._pending = True
             try:
                 if generation != self._generation:
@@ -559,7 +566,13 @@ class Playback:
                     next_frame = max(next_frame + gap + duration, loop.time())
                     if boundary is not None:
                         self._sent_end_ms = boundary
+                    utterance = self._utterance_start_ms
                     self._track_speech(data)
+                    if self._utterance_start_ms != utterance:
+                        logger.debug(
+                            "Speech playback started: call=%s queued_ms=%.0f",
+                            self._diagnostic_id, (loop.time() - received_at) * 1000,
+                        )
                     self._progress.set()
             finally:
                 self._pending = False
@@ -662,7 +675,9 @@ class LiveMediaRelay:
                     ) as span:
                         ended = "error"
                         try:
-                            ended = await self._run(websocket, live, input_queue, buffered, call)
+                            ended = await self._run(
+                                websocket, live, input_queue, buffered, call, span
+                            )
                         except asyncio.CancelledError as error:
                             # Cancellation is how a normal hangup stops this task.
                             cancelled = error
@@ -698,6 +713,7 @@ class LiveMediaRelay:
         input_queue: asyncio.Queue[bytes],
         buffered: list[dict[str, Any]],
         call: Call,
+        span: Span = INVALID_SPAN,
     ) -> str:
         """Bridge audio until one side stops, returning which side ended the call."""
         diagnostic_id = call.diagnostic_id
@@ -713,10 +729,14 @@ class LiveMediaRelay:
             else None
         )
         live_closed = asyncio.Event()
+        input_frames = 0
+        silence_inserted = 0
 
         async def send_input() -> None:
+            nonlocal input_frames, silence_inserted
             loop = asyncio.get_running_loop()
             deadline = loop.time()
+            catching_up = False
             while True:
                 await asyncio.sleep(max(0, deadline - loop.time()))
                 if loop.time() - deadline > 0.2:
@@ -725,6 +745,8 @@ class LiveMediaRelay:
                     audio = input_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     audio = _SILENCE
+                    silence_inserted += 1
+                input_frames += 1
                 await send(
                     {
                         "type": "session.input_audio.append",
@@ -732,7 +754,11 @@ class LiveMediaRelay:
                     }
                 )
                 # Drain startup backlog without dropping caller audio.
-                deadline += _CATCHUP_FRAME_SECONDS if not input_queue.empty() else _FRAME_SECONDS
+                queued = input_queue.qsize()
+                catching_up = queued > _CATCHUP_START_FRAMES or (
+                    catching_up and queued > _CATCHUP_STOP_FRAMES
+                )
+                deadline += _CATCHUP_FRAME_SECONDS if catching_up else _FRAME_SECONDS
 
         async def read_live() -> None:
             events = iter(buffered)
@@ -798,6 +824,8 @@ class LiveMediaRelay:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            span.set_attribute("app.media.input_frames", input_frames)
+            span.set_attribute("app.media.input_silence_inserted", silence_inserted)
             try:
                 if delegation is not None:
                     await delegation.close()

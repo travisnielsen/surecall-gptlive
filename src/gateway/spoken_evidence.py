@@ -74,7 +74,9 @@ class _GeneratedSpeech:
                 and candidate.end_ms is not None
                 and (
                     candidate.text.lstrip().startswith(self._text)
-                    # The voice may lead in: "For 100 Oak Street, before we continue, ...".
+                    # The voice may lead in: "Thanks, I'll check that. Before we continue, ..."
+                    # or "For 100 Oak Street, before we continue, ...".
+                    or any(f"{mark} {self._text}" in candidate.text for mark in ".?!")
                     or f", {self._text[0].lower()}{self._text[1:]}" in candidate.text
                     or (
                         self._text in {NORMAL_GOODBYE, OFF_TOPIC_GOODBYE}

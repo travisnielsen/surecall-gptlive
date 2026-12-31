@@ -293,7 +293,12 @@ class WorkflowRuntime:
                 group.create_task(self._handle_native_checkpoint(identifier))
 
     async def _handle_native_checkpoint(self, identifier: str) -> None:
-        with scoped_span("gateway.delegation", delegation_id=identifier):
+        with scoped_span("gateway.delegation", delegation_id=identifier) as span:
+            if self.observer.last_input_at is not None:
+                span.set_attribute(
+                    "app.delegation.since_caller_transcript_ms",
+                    (time.monotonic() - self.observer.last_input_at) * 1000,
+                )
             await self._run_native_checkpoint(identifier)
 
     async def _run_native_checkpoint(self, identifier: str) -> None:

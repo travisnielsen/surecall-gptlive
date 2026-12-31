@@ -56,7 +56,7 @@ def query(app_id: str, since: str, kql: str) -> list[Row]:
     rows = [dict(zip(names, values, strict=True)) for values in table["rows"]]
     for row in rows:
         dimensions = row.get("customDimensions")
-        if isinstance(dimensions, str):
+        if dimensions is None or isinstance(dimensions, str):
             row["customDimensions"] = json.loads(dimensions or "{}")
     return rows
 
@@ -235,6 +235,9 @@ def describe(row: Row) -> tuple[str, str]:
             ("app.outcome", "outcome"),
             ("app.call.end_reason", "end_reason"),
             ("app.call.control_state", "control_state"),
+            ("app.media.input_frames", "input_frames"),
+            ("app.media.input_silence_inserted", "silence_inserted"),
+            ("app.delegation.since_caller_transcript_ms", "since_caller_transcript_ms"),
             ("gen_ai.response.id", "response"),
         ):
             if key in d:

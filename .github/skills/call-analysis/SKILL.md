@@ -52,6 +52,12 @@ restarted.
 - `gateway.call` `end_reason` is `gateway_hangup`, `transfer`, `remote_disconnect` (the caller,
   network or ACS dropped first), `live_closed` (the Live session ended first), `error` or
   `cancelled`. `control_state=hangup_unknown` means the hangup request was not confirmed.
+- On `gateway.call`, `silence_inserted` counts the 20 ms frames (out of `input_frames`) the
+  gateway filled because no caller audio had arrived. More than a few percent means late ACS audio.
+- On `gateway.delegation`, `since_caller_transcript_ms` is how long the caller's transcript had
+  been complete when the delegation arrived.
+- `Speech playback started: queued_ms=` is how long the first audio of an utterance waited in the
+  gateway before being sent to ACS. The log time minus `queued_ms` is when GPT-Live delivered it.
 - Gateway spans and logs hold no transcripts or order text; caller numbers are masked. `log`
   lines carry the workflow state (`Workflow state:`), timing (`Call timing:`) and disconnect or
   hangup detail. Most need `GATEWAY_LOG_LEVEL=DEBUG`.

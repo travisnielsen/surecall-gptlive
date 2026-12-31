@@ -1313,6 +1313,42 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             call.closed.set()
             await asyncio.wait_for(task, 1)
 
+    async def test_late_input_frames_do_not_accumulate_inserted_silence(self):
+        ws = FakeWebSocket()
+        live = FakeLive()
+        call = await self.prepare_call(ws)
+        audio = b"\x01\x00" * 480
+        frame = json.dumps(
+            {"kind": "AudioData", "audioData": {"data": base64.b64encode(audio).decode()}}
+        )
+        await live.incoming.put(
+            {"type": "session.started", "session": {"delegation": {"type": "client"}}}
+        )
+        task = asyncio.create_task(LiveMediaRelay(FakeConnector(live))(ws, call))
+
+        async def send_in_bursts():
+            loop = asyncio.get_running_loop()
+            deadline = loop.time()
+            for _ in range(30):
+                for _ in range(3):
+                    await ws.incoming.put(frame)
+                deadline += 0.06
+                await asyncio.sleep(max(0, deadline - loop.time()))
+
+        producer = asyncio.create_task(send_in_bursts())
+        try:
+            received = []
+            while received.count(audio) < 90:
+                event = await asyncio.wait_for(live.outgoing.get(), 1)
+                received.append(base64.b64decode(event["audio"]))
+            speech = received[received.index(audio) :]
+            self.assertLessEqual(len(speech) - 90, 6)
+        finally:
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+            call.closed.set()
+            await asyncio.wait_for(task, 1)
+
     async def test_failed_personalization_discards_output_and_preserves_input_for_retry(self):
         ws = FakeWebSocket()
         provisional, generic = FakeLive(), FakeLive()

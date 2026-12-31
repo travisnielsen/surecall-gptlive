@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from hashlib import sha256
@@ -63,6 +64,7 @@ class NativeCheckpointObserver:
         self._latest: str | None = None
         self._active = 0
         self.input_version = 0
+        self.last_input_at: float | None = None
         self.last_result: ObservationResult | None = None
 
     def _feed(self, event: dict[str, Any], *, caller: bool) -> None:
@@ -115,6 +117,7 @@ class NativeCheckpointObserver:
         if caller:
             self._caller_ids.add(identifier)
             self.input_version += 1
+            self.last_input_at = time.monotonic()
 
     def feed(self, event: dict[str, Any]) -> None:
         self._feed(event, caller=True)

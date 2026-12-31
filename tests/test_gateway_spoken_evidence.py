@@ -65,6 +65,13 @@ class SafetyQuestionEvidenceTests(unittest.TestCase):
         })
         self.assertIsNotNone(question)
 
+    def test_question_after_a_lead_in_sentence_is_recognised(self):
+        question = self.feed({
+            "delta": "Thanks, I’ll check the report details. " + SAFETY_QUESTION,
+            "start_ms": 1200, "end_ms": 3000,
+        })
+        self.assertIsNotNone(question)
+
     def test_prior_or_interrupted_question_and_barge_in_do_not_clear_gate(self):
         self.assertIsNone(
             self.feed(
