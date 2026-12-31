@@ -3,45 +3,586 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sample calls: GPT-Live voice agent</title>
+  <meta name="color-scheme" content="dark">
+  <title>Call replay: GPT-Live voice agent</title>
   <style>
-    :root { color-scheme: light dark; }
-    body { font: 1rem/1.6 system-ui, sans-serif; max-width: 44rem; margin: 0 auto; padding: 1.5rem; }
-    section { margin-top: 2.5rem; }
-    audio { width: 100%; }
+    :root {
+      color-scheme: dark;
+      --bg: #111315;
+      --panel: #191c1f;
+      --line: #30363b;
+      --muted: #9da5ad;
+      --text: #edf0f2;
+      --caller: #8be0b1;
+      --agent: #83bfff;
+      --gateway: #c3a3ef;
+    }
+    * { box-sizing: border-box; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font: 15px/1.5 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      margin: 0;
+    }
+    main { margin: 38px auto 64px; max-width: 1240px; padding: 0 20px; }
+    a { color: #9ccfff; }
+    .eyebrow { color: #aeb7bf; font-size: 12px; font-weight: 700; letter-spacing: .13em; margin: 0 0 9px; }
+    h1 { font-size: clamp(26px, 4vw, 36px); letter-spacing: -.035em; line-height: 1.15; margin: 0; }
+    h2 { font-size: 20px; margin: 0; }
+    .subhead { color: var(--muted); margin: 10px 0 24px; }
+    .library { align-items: center; display: flex; flex-wrap: wrap; gap: 10px 14px; margin: 0 0 24px; }
+    .library h2 { width: 100%; }
+    .library label { font-weight: 650; }
+    #call-picker {
+      background: #202428;
+      border: 1px solid #434b52;
+      border-radius: 7px;
+      color: var(--text);
+      font: inherit;
+      max-width: 100%;
+      min-width: min(320px, 100%);
+      padding: 9px 12px;
+    }
+    #call-picker:focus-visible { outline: 2px solid #9ccfff; outline-offset: 3px; }
+    #call-picker:disabled { opacity: .7; }
+    .status { color: var(--muted); font-size: 13px; }
+    .status { min-height: 21px; margin: 0 0 13px; }
+    .status:empty { display: none; }
+    .status.error { color: #ffb4a9; }
+    .call-meta { align-items: center; color: var(--muted); display: flex; flex-wrap: wrap; font-size: 13px; gap: 8px 18px; margin: 18px 0 0; }
+    .call-meta code { color: #d7dce0; overflow-wrap: anywhere; }
+    .badge { border: 1px solid #3b4147; border-radius: 999px; padding: 3px 9px; }
+    .player { background: var(--panel); border: 1px solid #292e32; border-radius: 14px; margin-top: 14px; overflow: hidden; }
+    .loaded-title { font-size: 19px; margin: 0; padding: 17px 19px 0; }
+    .call-description { color: var(--muted); margin: 5px 19px 0; }
+    .transport { align-items: center; display: flex; gap: 14px; padding: 17px 19px 12px; }
+    button { font: inherit; }
+    #play {
+      background: #262c31;
+      border: 1px solid #434b52;
+      border-radius: 50%;
+      color: white;
+      cursor: pointer;
+      display: grid;
+      height: 44px;
+      padding: 0;
+      place-items: center;
+      width: 44px;
+    }
+    .control-icon { fill: currentColor; height: 20px; width: 20px; }
+    .pause-icon { display: none; }
+    #play.is-playing .play-icon { display: none; }
+    #play.is-playing .pause-icon { display: block; }
+    #play:disabled { cursor: not-allowed; opacity: .48; }
+    #play:not(:disabled):hover { background: #343c43; }
+    #play:focus-visible, input:focus-visible, summary:focus-visible {
+      outline: 2px solid #9ccfff;
+      outline-offset: 3px;
+    }
+    .clock { font-variant-numeric: tabular-nums; min-width: 115px; }
+    .clock span { color: var(--muted); }
+    .transport-note { color: var(--muted); font-size: 12px; margin-left: auto; }
+    .visualizer { display: grid; grid-template-columns: 146px minmax(0, 1fr); padding: 0 18px 0 0; }
+    .lane-names { display: grid; grid-template-rows: 28px repeat(3, 78px); }
+    .lane-name {
+      align-items: center;
+      border-radius: 8px 0 0 8px;
+      display: flex;
+      font-weight: 650;
+      margin: 3px 0;
+      padding: 0 12px 0 18px;
+    }
+    .lane-name.caller { background: #1c3328; color: var(--caller); }
+    .lane-name.agent { background: #1c2b38; color: var(--agent); }
+    .lane-name.gateway { background: #292431; color: var(--gateway); }
+    .timeline-scroll { min-width: 0; overflow: hidden; }
+    .timeline-inner { height: 262px; min-width: 0; position: relative; }
+    #ticks { height: 28px; position: relative; }
+    #ticks span {
+      color: #9099a1;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      position: absolute;
+      top: 4px;
+      transform: translateX(-50%);
+      white-space: nowrap;
+    }
+    #ticks span:first-child { transform: none; }
+    #ticks span:last-child { transform: translateX(-100%); }
+    #timeline { display: block; height: 234px; width: 100%; }
+    .playhead { background: #e8edf0; height: 234px; left: 0; pointer-events: none; position: absolute; top: 28px; width: 1px; z-index: 2; }
+    .playhead::before { background: #e8edf0; border-radius: 50%; content: ""; height: 7px; left: -3px; position: absolute; top: -3px; width: 7px; }
+    .seek-wrap { padding: 0 22px 14px 164px; }
+    input[type="range"] { accent-color: #dfe7ed; cursor: pointer; height: 18px; margin: 0; width: 100%; }
+    .range-label { clip: rect(0,0,0,0); height: 1px; overflow: hidden; position: absolute; white-space: nowrap; width: 1px; }
+    audio { display: none; }
+    .details { border-top: 1px solid var(--line); margin-top: 3px; }
+    details { border-bottom: 1px solid var(--line); }
+    summary { cursor: pointer; font-size: 17px; font-weight: 600; list-style-position: inside; padding: 17px 20px; }
+    .detail-note { color: var(--muted); font-size: 13px; margin: 0 20px 14px; }
+    .transcript { display: grid; padding: 0 20px 15px; }
+    .turn { border-top: 1px solid #292e32; display: grid; gap: 12px; grid-template-columns: 92px minmax(0, 1fr); padding: 12px 0; }
+    .speaker { font-size: 13px; font-weight: 700; }
+    .speaker.caller { color: var(--caller); }
+    .speaker.agent { color: var(--agent); }
+    .turn p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .event-list { display: grid; gap: 7px; list-style: none; margin: 0; padding: 0 20px 18px; }
+    .event-list li { align-items: baseline; color: #d9d2e7; display: flex; flex-wrap: wrap; gap: 7px 12px; }
+    .event-time { color: var(--gateway); font-variant-numeric: tabular-nums; min-width: 48px; }
+    .event-status { border: 1px solid #514762; border-radius: 999px; font-size: 11px; padding: 1px 7px; text-transform: capitalize; }
+    @media (max-width: 700px) {
+      main { margin-top: 25px; padding: 0 12px; }
+      .visualizer { grid-template-columns: 112px minmax(0, 1fr); padding-right: 10px; }
+      .lane-name { font-size: 12px; padding-left: 10px; }
+      .seek-wrap { padding-left: 122px; padding-right: 14px; }
+      .transport { gap: 10px; padding-left: 13px; }
+      .transport-note { display: none; }
+      .turn { grid-template-columns: 76px minmax(0, 1fr); }
+    }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; } }
   </style>
 </head>
 <body>
-  <h1>Sample calls</h1>
-  <p>
-    Recorded calls to a demo work-order line built with GPT-Live, Microsoft Teams Phone and
-    Azure Communication Services. The agent's voice is AI-generated, and all names, addresses
-    and work orders are made up.
-  </p>
-  <p><a href="https://github.com/travisnielsen/surecall-gptlive">Source code and documentation</a></p>
+  <main>
+    <header>
+      <p class="eyebrow">GPT-LIVE · CALL REPLAY</p>
+      <h1>Replay a test call</h1>
+      <p class="subhead">Listen to the call while exploring its speaker channels, gateway activity, and transcript.</p>
+    </header>
 
-  <section>
-    <h2>Report a new issue</h2>
-    <p>Address check, safety question, read-back and order creation.</p>
-    <audio controls preload="metadata" src="new-issue.mp3" aria-label="Report a new issue"></audio>
-  </section>
+    <section class="library" aria-labelledby="library-heading">
+      <h2 id="library-heading">Published calls</h2>
+      <label for="call-picker">Choose a call</label>
+      <select id="call-picker" disabled>
+        <option>Loading call catalog…</option>
+      </select>
+      <p class="status" id="status" role="status" aria-live="polite">Loading the public call catalog…</p>
+    </section>
 
-  <section>
-    <h2>Check a work order</h2>
-    <p>Status report followed by natural follow-up questions.</p>
-    <audio controls preload="metadata" src="order-status.mp3" aria-label="Check a work order"></audio>
-  </section>
+    <section class="player" id="replay" aria-label="Call recording and timeline" hidden>
+      <h2 class="loaded-title" id="loaded-title"></h2>
+      <p class="call-description" id="call-description"></p>
+      <div class="call-meta">
+        <span class="badge" id="audio-badge"></span>
+        <span class="badge" id="activity-badge"></span>
+      </div>
+      <div class="transport">
+        <button id="play" type="button" aria-label="Play recording" disabled>
+          <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path class="play-icon" d="M8 5v14l11-7z"></path>
+            <path class="pause-icon" d="M6 5h4v14H6zM14 5h4v14h-4z"></path>
+          </svg>
+        </button>
+        <div class="clock"><span id="current-time">0:00</span> / <span id="duration">0:00</span></div>
+        <span class="transport-note">Select the timeline or use the slider to seek</span>
+      </div>
+      <div class="visualizer">
+        <div class="lane-names" aria-hidden="true">
+          <div></div>
+          <div class="lane-name caller">Caller</div>
+          <div class="lane-name agent">GPT-Live</div>
+          <div class="lane-name gateway" id="event-lane-name">Gateway</div>
+        </div>
+        <div class="timeline-scroll" id="timeline-scroll">
+          <div class="timeline-inner" id="timeline-inner">
+            <div id="ticks" aria-hidden="true"></div>
+            <canvas id="timeline" aria-label="Caller and GPT-Live channel waveforms with call-event markers"></canvas>
+            <div class="playhead" id="playhead" aria-hidden="true"></div>
+          </div>
+        </div>
+      </div>
+      <div class="seek-wrap">
+        <label class="range-label" for="seek">Seek through the recording</label>
+        <input id="seek" type="range" min="0" max="1" step="0.05" value="0" disabled>
+      </div>
+      <audio id="recording" preload="none"></audio>
+      <div class="details">
+        <details>
+          <summary>Transcript <span id="transcript-count"></span></summary>
+          <p class="detail-note">Turns are shown in recorded order. Per-turn playback timestamps are not included in this export.</p>
+          <div class="transcript" id="transcript"></div>
+        </details>
+        <details>
+          <summary id="events-summary">Gateway activity <span id="event-count"></span></summary>
+          <p class="detail-note">Each block spans the gateway's processing of one delegation, from start to finish.</p>
+          <ul class="event-list" id="events"></ul>
+        </details>
+      </div>
+    </section>
 
-  <section>
-    <h2>Change your mind</h2>
-    <p>Interrupting and correcting an address or issue description.</p>
-    <audio controls preload="metadata" src="correction.mp3" aria-label="Change your mind"></audio>
-  </section>
+  </main>
 
-  <section>
-    <h2>Go off topic</h2>
-    <p>Redirection back to work orders.</p>
-    <audio controls preload="metadata" src="off-topic.mp3" aria-label="Go off topic"></audio>
-  </section>
+  <script>
+    const callPicker = document.getElementById('call-picker');
+    const statusNode = document.getElementById('status');
+    const replay = document.getElementById('replay');
+    const audio = document.getElementById('recording');
+    const canvas = document.getElementById('timeline');
+    const ctx = canvas.getContext('2d');
+    const plot = document.getElementById('timeline-inner');
+    const playhead = document.getElementById('playhead');
+    const seek = document.getElementById('seek');
+    const play = document.getElementById('play');
+    const laneHeight = 78;
+    let audioDuration = 0;
+    let axisDuration = 0;
+    let waveformData = [];
+    let channelSpeakers = [];
+    let callEvents = [];
+    let publicCalls = [];
+    let pendingSeek = null;
+    const waveformPointCount = 1400;
+
+    function formatTime(seconds) {
+      const safe = Math.max(0, Math.floor(seconds));
+      return `${Math.floor(safe / 60)}:${String(safe % 60).padStart(2, '0')}`;
+    }
+
+    function showStatus(message, isError = false) {
+      statusNode.textContent = message;
+      statusNode.classList.toggle('error', isError);
+    }
+
+    function groupTranscriptRows(rows) {
+      const turns = [];
+      for (const row of rows) {
+        const speaker = row.speaker || 'unknown';
+        const text = (row.text || '').trim();
+        if (!text) continue;
+        const previous = turns[turns.length - 1];
+        if (previous && previous.speaker === speaker) {
+          previous.text += ` ${text}`;
+        } else {
+          turns.push({ speaker, text });
+        }
+      }
+      return turns;
+    }
+
+    function addTranscript(rows) {
+      const root = document.getElementById('transcript');
+      root.replaceChildren();
+      const turns = groupTranscriptRows(rows);
+      for (const turn of turns) {
+        const row = document.createElement('div');
+        row.className = 'turn';
+        const speaker = document.createElement('span');
+        const isAgent = turn.speaker === 'agent';
+        speaker.className = `speaker ${isAgent ? 'agent' : 'caller'}`;
+        speaker.textContent = isAgent ? 'GPT-Live' : turn.speaker === 'caller' ? 'Caller' : 'Unknown';
+        const text = document.createElement('p');
+        text.textContent = turn.text || '';
+        row.append(speaker, text);
+        root.append(row);
+      }
+      document.getElementById('transcript-count').textContent = `· ${turns.length} turns`;
+    }
+
+    function addEvents(events) {
+      const root = document.getElementById('events');
+      root.replaceChildren();
+      for (const [index, event] of events.entries()) {
+        const item = document.createElement('li');
+        const time = document.createElement('span');
+        time.className = 'event-time';
+        time.textContent = `+${formatTime(event.start_ms / 1000)}`;
+        const state = document.createElement('span');
+        state.className = 'event-status';
+        state.textContent = event.status || 'unknown';
+        const description = document.createElement('span');
+        description.textContent = `Gateway delegation ${index + 1} · ${Math.round(event.duration_ms || 0)} ms`;
+        item.append(time, state, description);
+        root.append(item);
+      }
+      document.getElementById('event-count').textContent = `· ${events.length}`;
+      document.getElementById('activity-badge').textContent = `${events.length} gateway delegations`;
+    }
+
+    function drawTimeline() {
+      if (!waveformData.length || !axisDuration) return;
+      const width = Math.max(1, plot.clientWidth);
+      const height = laneHeight * 3;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      const audioEndX = audioDuration / axisDuration * width;
+      const lanes = [
+        { color: '#8be0b1', background: '#1c3328', speaker: 'caller' },
+        { color: '#83bfff', background: '#1c2b38', speaker: 'agent' },
+        { color: '#c3a3ef', background: '#292431', speaker: 'events' },
+      ];
+
+      lanes.forEach((lane, index) => {
+        const y = index * laneHeight;
+        ctx.fillStyle = lane.background;
+        ctx.fillRect(0, y, width, laneHeight - 3);
+        ctx.strokeStyle = '#ffffff20';
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, y + laneHeight / 2);
+        ctx.lineTo(width, y + laneHeight / 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      });
+
+      ctx.fillStyle = '#11131566';
+      ctx.fillRect(audioEndX, 0, width - audioEndX, height);
+      if (axisDuration > audioDuration) {
+        ctx.strokeStyle = '#ffffff30';
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(audioEndX, 0);
+        ctx.lineTo(audioEndX, height);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      for (let laneIndex = 0; laneIndex < 2; laneIndex += 1) {
+        const lane = lanes[laneIndex];
+        const speaker = lane.speaker;
+        const channelIndex = channelSpeakers.indexOf(speaker);
+        const values = waveformData[channelIndex] || [];
+        const center = laneIndex * laneHeight + laneHeight / 2;
+        const barWidth = Math.max(1, audioEndX / values.length * .62);
+        ctx.fillStyle = lane.color;
+        values.forEach((value, i) => {
+          const x = (i / values.length) * audioEndX;
+          const amplitude = Math.max(1, value * 31);
+          ctx.fillRect(x, center - amplitude, barWidth, amplitude * 2);
+        });
+      }
+
+      const eventY = 2 * laneHeight + laneHeight / 2;
+      ctx.font = '11px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      for (const event of callEvents) {
+        const x = event.start_ms / (axisDuration * 1000) * width;
+        if (x < 0 || x > width) continue;
+        const span = Math.max(3, (event.duration_ms || 0) / (axisDuration * 1000) * width);
+        const color = ['success', 'accepted'].includes(event.status) ? '#c3a3ef' : '#f5b96c';
+        ctx.fillStyle = `${color}55`;
+        ctx.fillRect(x, eventY - 18, span, 36);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(x, eventY - 18, span, 36);
+        ctx.fillStyle = color;
+        ctx.fillText(`${((event.duration_ms || 0) / 1000).toFixed(1)}s`, x + span / 2, eventY - 25);
+      }
+
+      const ticks = document.getElementById('ticks');
+      ticks.replaceChildren();
+      const tickValues = [];
+      const tickInterval = Math.max(15, Math.ceil(axisDuration / Math.max(1, Math.floor(width / 64)) / 15) * 15);
+      for (let seconds = 0; seconds < axisDuration; seconds += tickInterval) tickValues.push(seconds);
+      if (tickValues.length && (axisDuration - tickValues[tickValues.length - 1]) * width / axisDuration < 48) {
+        tickValues.pop();
+      }
+      tickValues.push(axisDuration);
+      tickValues.forEach((seconds, index) => {
+        const label = document.createElement('span');
+        label.textContent = formatTime(seconds);
+        label.style.left = `${seconds / axisDuration * 100}%`;
+        if (index === 0) label.style.transform = 'none';
+        if (index === tickValues.length - 1) label.style.transform = 'translateX(-100%)';
+        ticks.append(label);
+      });
+      updateProgress();
+    }
+
+    function updateProgress(time = audio.currentTime) {
+      const current = Number.isFinite(time) ? time : 0;
+      document.getElementById('current-time').textContent = formatTime(current);
+      seek.value = String(current);
+      playhead.style.left = `${Math.max(0, Math.min(100, current / axisDuration * 100))}%`;
+    }
+
+    function seekAudio(time) {
+      const target = Math.max(0, Math.min(audioDuration, time));
+      if (audio.readyState === 0) {
+        pendingSeek = target;
+        updateProgress(target);
+        return;
+      }
+      audio.currentTime = Math.min(target, audio.duration);
+      updateProgress(audio.currentTime);
+    }
+
+    function publicAssetUrl(path) {
+      if (typeof path !== 'string' || !path) throw new Error('Call catalog contains an empty asset path.');
+      const url = new URL(path, document.baseURI);
+      if (url.origin !== window.location.origin) throw new Error('Call assets must be hosted with this site.');
+      return url;
+    }
+
+    async function fetchPublicAsset(path) {
+      const url = publicAssetUrl(path);
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`Could not load ${path} (${response.status}).`);
+      return response.blob();
+    }
+
+    async function fetchPublicJson(path) {
+      const blob = await fetchPublicAsset(path);
+      try {
+        return JSON.parse(await blob.text());
+      } catch (error) {
+        throw new Error(`${path} is not valid JSON: ${error.message}`);
+      }
+    }
+
+    async function renderCall(transcript, references, timeline, waveform, call) {
+      if (!Array.isArray(transcript) || !Array.isArray(references) || !references.length) {
+        throw new Error('The published transcript or recording metadata has an unexpected format.');
+      }
+      channelSpeakers = references[0].channel_speakers || [];
+      if (!channelSpeakers.includes('caller') || !channelSpeakers.includes('agent')) {
+        throw new Error('Published recording channels must identify both caller and agent.');
+      }
+      if (
+        !Number.isFinite(waveform?.duration) ||
+        waveform.duration <= 0 ||
+        !Array.isArray(waveform.waveforms) ||
+        waveform.waveforms.length !== channelSpeakers.length ||
+        !waveform.waveforms.every(values =>
+          Array.isArray(values) &&
+          values.length === waveformPointCount &&
+          values.every(value => Number.isFinite(value) && value >= 0 && value <= 1)
+        )
+      ) {
+        throw new Error('The published waveform summary has an unexpected format.');
+      }
+      const events = Array.isArray(timeline?.events)
+        ? timeline.events.filter(event => event.kind === 'delegation')
+        : [];
+      waveformData = waveform.waveforms;
+      audioDuration = waveform.duration;
+      callEvents = events;
+      const latestEvent = Math.max(0, ...callEvents.map(event =>
+        (Number(event.start_ms) || 0) + (Number(event.duration_ms) || 0)
+      ));
+      axisDuration = Math.max(audioDuration, latestEvent / 1000);
+      audio.pause();
+      audio.preload = 'none';
+      audio.src = publicAssetUrl(call.recording).href;
+      pendingSeek = null;
+      play.disabled = false;
+      seek.disabled = false;
+      seek.max = String(audioDuration);
+      seek.value = '0';
+      document.getElementById('duration').textContent = formatTime(audioDuration);
+      document.getElementById('loaded-title').textContent = call.title;
+      document.getElementById('call-description').textContent = call.description || '';
+      addTranscript(transcript);
+      addEvents(callEvents);
+      document.getElementById('audio-badge').textContent = `Recording · ${formatTime(audioDuration)}`;
+      replay.hidden = false;
+      drawTimeline();
+      showStatus('');
+    }
+
+    async function loadPublishedCall(call) {
+      try {
+        showStatus(`Loading ${call.title} from the public catalog…`);
+        replay.hidden = true;
+        audio.pause();
+        const [transcript, references, timeline, waveform] = await Promise.all([
+          fetchPublicJson(call.transcript),
+          fetchPublicJson(call.recording_references),
+          fetchPublicJson(call.timeline),
+          fetchPublicJson(call.waveform),
+        ]);
+        await renderCall(transcript, references, timeline, waveform, call);
+      } catch (error) {
+        showStatus(`Could not load ${call.title}: ${error.message}`, true);
+      }
+    }
+
+    async function initializePublicCalls() {
+      if (window.location.protocol === 'file:') {
+        callPicker.replaceChildren(new Option('Open the hosted static site', ''));
+        callPicker.disabled = true;
+        showStatus('The public call catalog is available when this page is hosted.');
+        return;
+      }
+      try {
+        const response = await fetch(new URL('calls/index.json', document.baseURI));
+        if (!response.ok) throw new Error(`Call catalog request failed (${response.status}).`);
+        const catalog = await response.json();
+        if (!Array.isArray(catalog.calls)) throw new Error('Call catalog must contain a calls list.');
+        publicCalls = catalog.calls.filter(call =>
+          call && typeof call.id === 'string' && typeof call.title === 'string'
+        );
+        callPicker.replaceChildren();
+        for (const call of publicCalls) {
+          const option = document.createElement('option');
+          option.value = call.id;
+          option.textContent = call.title;
+          callPicker.append(option);
+        }
+        callPicker.disabled = publicCalls.length === 0;
+        if (!publicCalls.length) {
+          callPicker.append(new Option('No published calls yet', ''));
+          showStatus('No calls are in the public catalog yet.');
+          return;
+        }
+        callPicker.value = publicCalls[0].id;
+        await loadPublishedCall(publicCalls[0]);
+      } catch (error) {
+        callPicker.replaceChildren(new Option('Published call catalog unavailable', ''));
+        callPicker.disabled = true;
+        showStatus(`Could not load the public call catalog: ${error.message}`, true);
+      }
+    }
+
+    callPicker.addEventListener('change', () => {
+      const call = publicCalls.find(item => item.id === callPicker.value);
+      if (call) loadPublishedCall(call);
+    });
+    play.addEventListener('click', async () => {
+      if (audio.paused) {
+        try {
+          await audio.play();
+        } catch (error) {
+          showStatus(`Playback could not start: ${error.message}`, true);
+        }
+      } else {
+        audio.pause();
+      }
+    });
+    audio.addEventListener('play', () => {
+      play.classList.add('is-playing');
+      play.setAttribute('aria-label', 'Pause recording');
+    });
+    audio.addEventListener('pause', () => {
+      play.classList.remove('is-playing');
+      play.setAttribute('aria-label', 'Play recording');
+    });
+    audio.addEventListener('timeupdate', () => updateProgress());
+    audio.addEventListener('loadedmetadata', () => {
+      if (pendingSeek !== null) {
+        const target = Math.min(pendingSeek, audio.duration);
+        pendingSeek = null;
+        audio.currentTime = target;
+        updateProgress(target);
+      } else {
+        updateProgress();
+      }
+    });
+    audio.addEventListener('seeked', () => updateProgress());
+    audio.addEventListener('error', () => showStatus('The selected recording could not be played by this browser.', true));
+    seek.addEventListener('input', () => seekAudio(Number(seek.value)));
+    canvas.addEventListener('click', event => {
+      if (!axisDuration || !audioDuration) return;
+      const bounds = canvas.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+      seekAudio(Math.min(audioDuration, ratio * axisDuration));
+    });
+    window.addEventListener('resize', drawTimeline);
+    initializePublicCalls();
+  </script>
 </body>
 </html>

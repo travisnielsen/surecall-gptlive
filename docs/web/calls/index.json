@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "calls": [
+    {
+      "id": "new-work-order",
+      "title": "New work order",
+      "description": "Report a new issue, safety check, and order creation.",
+      "recording": "calls/new-work-order/recording.mp3",
+      "transcript": "calls/new-work-order/transcript.json",
+      "recording_references": "calls/new-work-order/recording_references.json",
+      "timeline": "calls/new-work-order/call-timeline.json",
+      "waveform": "calls/new-work-order/waveform.json"
+    }
+  ]
+}
