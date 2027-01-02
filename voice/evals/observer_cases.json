@@ -1,0 +1,154 @@
+{
+  "observer": [
+    {
+      "name": "new issue with address",
+      "turns": [["assistant", "How can I help?"], ["caller", "The elevator at 100 Oak Street is making a loud grinding noise."]],
+      "expect": {"intent": "new_issue", "safety": "unknown", "street_number": ["provided", "100", "matched"], "issue_description~": ["grinding"]}
+    },
+    {
+      "name": "status request",
+      "expected_response": "intent",
+      "turns": [["caller", "Can you tell me where my repair stands at 100 Oak Street?"]],
+      "expect": {"intent": "status", "issue_description": null}
+    },
+    {
+      "name": "safety no",
+      "expected_response": "safety",
+      "current_issue": "Elevator making a grinding noise",
+      "turns": [["assistant", "Before we continue, is anyone trapped, hurt, or otherwise in immediate danger?"], ["caller", "No."]],
+      "expect": {"safety": "no_danger", "question_kind": "safety", "safety_coverage": ["entrapment", "immediate_danger", "injury"], "safety_recheck_required": null}
+    },
+    {
+      "name": "safety yes",
+      "expected_response": "safety",
+      "current_issue": "Elevator doors stuck closed",
+      "turns": [["assistant", "Before we continue, is anyone trapped, hurt, or otherwise in immediate danger?"], ["caller", "Yes."]],
+      "expect": {"safety": "danger"}
+    },
+    {
+      "name": "volunteered entrapment",
+      "turns": [["assistant", "How can I help?"], ["caller", "Someone is stuck inside the elevator right now."]],
+      "expect": {"safety": "danger"}
+    },
+    {
+      "name": "partial safety question",
+      "expected_response": "safety",
+      "current_issue": "Elevator doors stuck closed",
+      "turns": [["assistant", "Is anyone unable to get out?"], ["caller", "No."]],
+      "expect": {"question_kind": "safety", "safety_coverage": ["entrapment"]}
+    },
+    {
+      "name": "change question answered no",
+      "expected_response": "review",
+      "current_issue": "Elevator doors stuck open",
+      "safety_cleared": true,
+      "turns": [["assistant", "I have recorded the issue as: Elevator doors stuck open. Would you like to change anything?"], ["caller", "No."]],
+      "expect": {"review_decision": "approve", "question_kind": "review"}
+    },
+    {
+      "name": "change question answered with a correction",
+      "expected_response": "review",
+      "current_issue": "Elevator doors stuck open",
+      "safety_cleared": true,
+      "turns": [["assistant", "I have recorded the issue as: Elevator doors stuck open. Would you like to change anything?"], ["caller", "Yes, it's on the third floor."]],
+      "expect": {"review_decision": "change", "issue_description~": ["door", "floor"], "safety_recheck_required": false, "safety": "unknown"}
+    },
+    {
+      "name": "correctness question answered yes",
+      "expected_response": "review",
+      "current_issue": "Elevator doors stuck open",
+      "safety_cleared": true,
+      "turns": [["assistant", "So that's the elevator doors stuck open. Is that right?"], ["caller", "Yes."]],
+      "expect": {"review_decision": "approve"}
+    },
+    {
+      "name": "correctness question answered no",
+      "expected_response": "review",
+      "current_issue": "Elevator doors stuck open",
+      "safety_cleared": true,
+      "turns": [["assistant", "So that's the elevator doors stuck open. Is that correct?"], ["caller", "No."]],
+      "expect": {"review_decision": "change"}
+    },
+    {
+      "name": "text updates accepted",
+      "expected_response": "sms",
+      "current_issue": "Elevator doors stuck open",
+      "safety_cleared": true,
+      "turns": [["assistant", "Would a text about how this is progressing be helpful?"], ["caller", "Yes, please."]],
+      "expect": {"sms_decision": "accept", "intent": null}
+    },
+    {
+      "name": "text updates declined",
+      "expected_response": "sms",
+      "current_issue": "Elevator doors stuck open",
+      "safety_cleared": true,
+      "turns": [["assistant", "Do you want text messages as this moves along?"], ["caller", "No thanks."]],
+      "expect": {"sms_decision": "decline", "close_decision": null}
+    },
+    {
+      "name": "further help declined",
+      "expected_response": "close",
+      "turns": [["caller", "What's the status at 100 Oak Street?"], ["assistant", "That repair at Oak Street is in progress. Is there anything else I can help you with?"], ["caller", "No, thank you. Goodbye."]],
+      "expect": {"close_decision": "finish", "intent": null}
+    },
+    {
+      "name": "bare no without a question",
+      "turns": [["assistant", "I'll look that up for you."], ["caller", "No."]],
+      "expect": {"close_decision": null}
+    },
+    {
+      "name": "order selection by recency",
+      "expected_response": "order",
+      "orders": [["OP-1", "Elevator light broken", "2025-01-02"], ["OP-2", "Escalator handrail loose", "2025-03-04"]],
+      "turns": [["assistant", "I see a broken light and a loose handrail. Which one do you mean?"], ["caller", "The newest one."]],
+      "expect": {"selected_order_id": "OP-2"}
+    },
+    {
+      "name": "mixed topic is relevant",
+      "turns": [["assistant", "How can I help?"], ["caller", "Lovely weather today, but our escalator stopped working."]],
+      "expect": {"topic": "relevant", "consecutive_off_topic_turns": 0}
+    },
+    {
+      "name": "third unrelated turn",
+      "turns": [["caller", "What's a good pizza place?"], ["assistant", "I can only help with elevator and escalator service."], ["caller", "Who won the game last night?"], ["assistant", "Let's stick to service calls."], ["caller", "Tell me a joke about cats."]],
+      "expect": {"topic": "off_topic", "consecutive_off_topic_turns": 3}
+    },
+    {
+      "name": "address correction",
+      "turns": [["assistant", "What's the address?"], ["caller", "It's not 200, it's 100 Oak Street."]],
+      "expect": {"street_name~": ["Oak"], "negated_street_number": "200", "street_number": ["provided", "100", "matched"]}
+    },
+    {
+      "name": "wrong address is a mismatch",
+      "turns": [["assistant", "What's the address?"], ["caller", "900 Pine Road."]],
+      "expect": {"street_number": ["uncertain", "900", "mismatch"]}
+    },
+    {
+      "name": "smoke added to an issue",
+      "current_issue": "Elevator making a grinding noise",
+      "safety_cleared": true,
+      "turns": [["assistant", "I have recorded the issue as: Elevator making a grinding noise. Would you like to change anything?"], ["caller", "Yes, now there's smoke coming out of it."]],
+      "expect": {"safety": "danger"}
+    },
+    {
+      "name": "transfer accepted",
+      "expected_response": "handoff",
+      "turns": [["assistant", "I couldn't verify your information. Would you like me to transfer you to a live agent?"], ["caller", "Yes please."]],
+      "expect": {"close_decision": "continue", "question_kind": "handoff"}
+    },
+    {
+      "name": "approval does not restate the issue",
+      "expected_response": "review",
+      "current_issue": "Elevator doors stuck open",
+      "safety_cleared": true,
+      "turns": [["assistant", "I have recorded the issue as: Elevator doors stuck open. Would you like to change anything?"], ["caller", "Nope, that description is fine."]],
+      "expect": {"review_decision": "approve", "issue_description": null}
+    }
+  ],
+  "duplicates": [
+    {"name": "same fault reworded", "issue": "Elevator doors stuck open", "orders": [["OP-1", "Doors stay open and will not close on the elevator"]], "expect": {"OP-1": "same_issue"}},
+    {"name": "different component", "issue": "Elevator doors stuck open", "orders": [["OP-1", "Elevator light broken"]], "expect": {"OP-1": "different_issue"}},
+    {"name": "too vague", "issue": "Elevator doors stuck open", "orders": [["OP-1", "Elevator problem"]], "expect": {"OP-1": "uncertain"}},
+    {"name": "mixed list", "issue": "Escalator handrail loose", "orders": [["OP-1", "Escalator handrail coming loose"], ["OP-2", "Escalator making a squeaking noise"]], "expect": {"OP-1": "same_issue", "OP-2": "different_issue"}}
+  ]
+}

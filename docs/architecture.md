@@ -146,6 +146,10 @@ sequenceDiagram
 Caller ID is only a lookup hint, not identity verification. Without a unique
 match, or if the personalized session fails, the greeting is generic.
 
+Caller audio that arrives while the call starts up is queued. Before sending it,
+the gateway cuts each quiet stretch to 200 ms, because a long backlog would delay
+GPT-Live's replies until it drained.
+
 ### 2. Delegation and typed response
 
 Alex says: *"What's the status of the work order at 100 Main Street, Springfield?"*
@@ -221,7 +225,7 @@ Results go back to GPT-Live as directives:
 | Directive | Effect | Used for |
 | --- | --- | --- |
 | `session.thinking.append` | Quiet context that the model words itself | Guidance, verified address, status and order facts, most prompts |
-| `session.commentary.append` | Content for the model to speak | Farewells, first safety question, "no open work orders", repeating the closing question |
+| `session.commentary.append` | Content for the model to speak | Farewells, first safety question, first issue read-back (up to 500 bytes), "no open work orders", repeating the closing question |
 
 ```json
 { "type": "session.thinking.append", "delegation_id": "dlg_1",
@@ -307,21 +311,87 @@ sequenceDiagram
   L-->>C: Confirms order, asks if anything else
   G->>G: State: closing question asked
   C->>L: "No, that's all"
+  L-->>C: "You're welcome. Thank you for calling Contoso..."
   L->>G: Delegation
   G->>O: Conversation + checkpoint
   O-->>G: close_decision = finish
   G->>G: State: phase = finishing
-  G->>L: session.commentary.append (farewell)
-  L-->>C: "Thank you for calling Contoso..."
-  G->>G: Wait for farewell audio to drain
+  G->>G: Wait for farewell audio to finish
   G->>G: Hang up through ACS
   G->>G: State: phase = closed
 ```
 
 A new issue passes each gate in order: safety answer, duplicate check, review,
-text-update choice, then create. If it duplicates an open order, that order is
+text-update choice, then create. The first read-back asks whether to change
+anything. After a change, the voice model's own acknowledgment covers the new
+detail and the gateway asks only the text-message question; moving on approves
+the revised description unless the caller corrects it.
+If it duplicates an open order, that order is
 reported instead. Status checks need two matching address parts, not a safety
 answer.
+
+Duplicate comparison is a separate request, made by the gateway only when a
+description and open orders exist, so the observer prompt carries no comparison
+rules. To shorten the review pause it starts while the safety question is being
+asked; that result is used only if the description and open orders are still the
+same, and it never bypasses the safety gate. It uses the existing observer model with its own short instructions and
+names every supplied open order by ID with `same_issue`, `different_issue` or
+`uncertain`. The gateway validates ID coverage and rejects stale results, not
+equivalent wording. A claimed match is judged a second time, against the claimed
+orders only, before it can suppress creation. A confirmed match routes to the
+existing order; all-different results continue intake only when no other
+comparison remains uncertain. Uncertainty prompts one targeted question about the
+differing equipment, component or symptom. Missing evidence or verifier failures
+do not authorize creation or claim a duplicate. Awaited results are fenced against
+caller changes. Both comparisons are model judgments, not deterministic proof; no
+additional Azure service is used.
+
+For safety, issue review, text-update consent, closing and handoff questions,
+the observer assesses actual assistant speech and cites its transcript events
+with the fresh caller reply. Meaning may be paraphrased, include context, or span
+adjacent fragments. The gateway never matches the wording: it records a question
+only from the observer's assessment of the caller's reply, and passes the observer
+a short label for the question it last sent (`safety`, `review`, `sms`,
+`handoff`) as a hint, never as proof that it was asked. The gateway checks
+speaker, generation, request/issue revision and question-before-answer timing.
+Safety also requires coverage of entrapment, injury and immediate danger;
+partial coverage prompts only the missing aspects. Existing backend
+ordering and approval gates remain mandatory. Missing question meaning or
+invalid question/answer associations get at most one internal retry, bounded
+to eight seconds, before caller clarification. The retry supplies only the
+latest fresh caller reply and immediately preceding eligible current-revision
+assistant speech, with the same trusted issue/order snapshot. It cannot
+repair missing, stale or overlapping speech by guessing. Recovered evidence
+remains bound to the original checkpoint; only a newer delegation supersedes it,
+because trailing transcript fragments arrive routinely during inference. Previously validated issue and address facts are preserved.
+Failed or unresolved recovery cannot authorize a question-dependent action;
+reported danger takes priority without waiting for routine recovery.
+Known partial safety coverage is not retried.
+A question assessment is not
+proof of audio playback or caller hearing, nor a real-world safety guarantee.
+
+The text-message offer is semantic guidance, not a stored spoken phrase.
+GPT-Live chooses natural wording that clearly identifies the text channel.
+The observer must ground the offer and explicit reply before the gateway
+records the preference; sending the guidance alone never establishes consent.
+
+A clear, current observer summary that revises an issue replaces the draft directly;
+the caller is not asked to repeat the complete issue. Conflicting summaries or a
+request to change without replacement details still require clarification.
+Description changes reset duplicate checks and approval. The observer recommends
+whether an update materially changes the safety posture using the transcript and
+trusted prior clearance, with a fresh caller quote supporting its recommendation.
+Only an explicit, current recommendation that no recheck is needed preserves an
+existing clearance and its original question/answer timestamps. The gateway binds
+that same evidence to the revised backend issue; it does not invent a new answer.
+Missing or uncertain recommendations reset safety, as do materially changed risks.
+An unsupported optional recommendation is discarded independently, not allowed
+to invalidate a grounded safety answer or other caller facts. Ordinary answers
+without an issue update must leave both recommendation fields null.
+A recheck uses "With that update, can you re-confirm if anyone is trapped, hurt, or
+in immediate danger?" and requires generated question evidence and a fresh negative
+answer. Reported danger always takes precedence. The observer recommendation is a
+model judgment, not a guarantee of real-world safety.
 
 ### Workflow rules
 
@@ -344,8 +414,17 @@ answer.
 - **Wording:** gateway text is in
   [`messages.json`](../src/gateway/messages.json) (`en-US` only). The initial
   greeting is in the voice YAML.
+- **Farewell:** when the caller is finished, GPT-Live says the closing line itself,
+  so there is no pause while the observer checks. Before requesting a farewell,
+  the gateway waits for the recent transcript to settle and asks the observer's
+  model (not the observer agent), yes or no, whether a goodbye was already said,
+  in any language or wording. If that fails, the gateway says the farewell.
+
+  If the observer disagrees that the caller is finished, the call stays open even
+  though the farewell was said. The gateway's own farewell is `en-US` only.
 - **Hangup:** the gateway waits for farewell audio to be sent and play out, with
-  timeouts. Caller speech or a hazard can still defer it.
+  timeouts. A hazard or a new request defers it. If the caller only talks over the
+  farewell (a polite "thanks"), it hangs up after 5 seconds of quiet from both sides.
 - **Playback timing:** playback is estimated from the audio sent (for untimed
   Live audio, from the byte count), so it doesn't prove the caller heard it.
   After a timeout, hangup or transfer can proceed without confirmation, and a
@@ -411,8 +490,13 @@ several seconds from the gateway clock.
   exactly-once across restarts. The gateway handles one call at a time.
 - A crash or unavailable backend during order creation may need manual
   reconciliation. There is no automatic cleanup of call-context rows.
-- Sessions request `store: false` and there is no ACS recording. Telemetry can
-  still retain metadata, including the greeting name in the Foundry connection URL.
+- The voice agent sets `store: true`, so Foundry retains each call's transcript
+  and a stereo recording (caller left, agent right). Use demo data only, and set
+  `store: false` in the
+  [agent definition](../voice/voice-assistant.yaml) before handling real
+  callers. ACS records calls only if `gateway_record_calls` is set
+  ([call recording](deployment.md#call-recording)). Telemetry can also
+  retain metadata, including the greeting name in the Foundry connection URL.
 
 ## Local verification and limitations
 

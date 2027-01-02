@@ -49,9 +49,6 @@
     .status { min-height: 21px; margin: 0 0 13px; }
     .status:empty { display: none; }
     .status.error { color: #ffb4a9; }
-    .call-meta { align-items: center; color: var(--muted); display: flex; flex-wrap: wrap; font-size: 13px; gap: 8px 18px; margin: 18px 0 0; }
-    .call-meta code { color: #d7dce0; overflow-wrap: anywhere; }
-    .badge { border: 1px solid #3b4147; border-radius: 999px; padding: 3px 9px; }
     .player { background: var(--panel); border: 1px solid #292e32; border-radius: 14px; margin-top: 14px; overflow: hidden; }
     .loaded-title { font-size: 19px; margin: 0; padding: 17px 19px 0; }
     .call-description { color: var(--muted); margin: 5px 19px 0; }
@@ -85,13 +82,16 @@
     .visualizer { display: grid; grid-template-columns: 146px minmax(0, 1fr); padding: 0 18px 0 0; }
     .lane-names { display: grid; grid-template-rows: 28px repeat(3, 78px); }
     .lane-name {
-      align-items: center;
+      align-items: flex-start;
       border-radius: 8px 0 0 8px;
       display: flex;
+      flex-direction: column;
       font-weight: 650;
+      justify-content: center;
       margin: 3px 0;
       padding: 0 12px 0 18px;
     }
+    .lane-name small { font-size: 11px; font-weight: 400; opacity: 0.75; }
     .lane-name.caller { background: #1c3328; color: var(--caller); }
     .lane-name.agent { background: #1c2b38; color: var(--agent); }
     .lane-name.gateway { background: #292431; color: var(--gateway); }
@@ -127,9 +127,14 @@
     .speaker.agent { color: var(--agent); }
     .turn p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
     .event-list { display: grid; gap: 7px; list-style: none; margin: 0; padding: 0 20px 18px; }
-    .event-list li { align-items: baseline; color: #d9d2e7; display: flex; flex-wrap: wrap; gap: 7px 12px; }
+    .event-list li { border: 1px solid var(--line); border-radius: 8px; color: #d9d2e7; min-width: 0; padding: 12px; }
+    .event-header { align-items: baseline; display: flex; flex-wrap: wrap; gap: 7px 12px; }
+    .event-decision { margin: 10px 0; overflow-wrap: anywhere; }
+    .event-response { border: 0; }
+    .event-response summary { font-size: 13px; padding: 5px 0; }
+    .event-response h3 { font-size: 13px; margin: 10px 0 0; }
+    .event-response pre { background: var(--bg); border-radius: 6px; font-size: 12px; margin: 8px 0 0; overflow-wrap: anywhere; padding: 12px; white-space: pre-wrap; }
     .event-time { color: var(--gateway); font-variant-numeric: tabular-nums; min-width: 48px; }
-    .event-status { border: 1px solid #514762; border-radius: 999px; font-size: 11px; padding: 1px 7px; text-transform: capitalize; }
     @media (max-width: 700px) {
       main { margin-top: 25px; padding: 0 12px; }
       .visualizer { grid-template-columns: 112px minmax(0, 1fr); padding-right: 10px; }
@@ -146,8 +151,8 @@
   <main>
     <header>
       <p class="eyebrow">GPT-LIVE · CALL REPLAY</p>
-      <h1>Replay a test call</h1>
-      <p class="subhead">Listen to the call while exploring its speaker channels, gateway activity, and transcript.</p>
+      <h1>SureCall Scenarios</h1>
+      <p class="subhead">Listen to a call and see how the agent works. The voice agent talks with the caller, a call observer reads what the caller said, and the gateway decides what happens next.</p>
     </header>
 
     <section class="library" aria-labelledby="library-heading">
@@ -162,10 +167,6 @@
     <section class="player" id="replay" aria-label="Call recording and timeline" hidden>
       <h2 class="loaded-title" id="loaded-title"></h2>
       <p class="call-description" id="call-description"></p>
-      <div class="call-meta">
-        <span class="badge" id="audio-badge"></span>
-        <span class="badge" id="activity-badge"></span>
-      </div>
       <div class="transport">
         <button id="play" type="button" aria-label="Play recording" disabled>
           <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -179,14 +180,14 @@
       <div class="visualizer">
         <div class="lane-names" aria-hidden="true">
           <div></div>
-          <div class="lane-name caller">Caller</div>
-          <div class="lane-name agent">GPT-Live</div>
+          <div class="lane-name caller">Caller<small>gpt-realtime-2.1</small></div>
+          <div class="lane-name agent">Agent<small>gpt-live</small></div>
           <div class="lane-name gateway" id="event-lane-name">Gateway</div>
         </div>
         <div class="timeline-scroll" id="timeline-scroll">
           <div class="timeline-inner" id="timeline-inner">
             <div id="ticks" aria-hidden="true"></div>
-            <canvas id="timeline" aria-label="Caller and GPT-Live channel waveforms with call-event markers"></canvas>
+            <canvas id="timeline" aria-label="Caller and agent channel waveforms with call-event markers"></canvas>
             <div class="playhead" id="playhead" aria-hidden="true"></div>
           </div>
         </div>
@@ -203,8 +204,8 @@
           <div class="transcript" id="transcript"></div>
         </details>
         <details>
-          <summary id="events-summary">Gateway activity <span id="event-count"></span></summary>
-          <p class="detail-note">Each block spans the gateway's processing of one delegation, from start to finish.</p>
+          <summary id="events-summary">Call Steps <span id="event-count"></span></summary>
+          <p class="detail-note">A step happens each time the voice agent hands a question to the gateway.</p>
           <ul class="event-list" id="events"></ul>
         </details>
       </div>
@@ -269,7 +270,7 @@
         const speaker = document.createElement('span');
         const isAgent = turn.speaker === 'agent';
         speaker.className = `speaker ${isAgent ? 'agent' : 'caller'}`;
-        speaker.textContent = isAgent ? 'GPT-Live' : turn.speaker === 'caller' ? 'Caller' : 'Unknown';
+        speaker.textContent = isAgent ? 'Agent' : turn.speaker === 'caller' ? 'Caller' : 'Unknown';
         const text = document.createElement('p');
         text.textContent = turn.text || '';
         row.append(speaker, text);
@@ -278,7 +279,34 @@
       document.getElementById('transcript-count').textContent = `· ${turns.length} turns`;
     }
 
+    function addFlyout(item, sections) {
+      const present = sections.filter(([, value]) => Array.isArray(value) && value.length);
+      if (!present.length) return;
+      const details = document.createElement('details');
+      details.className = 'event-response';
+      const summary = document.createElement('summary');
+      summary.textContent = 'Details';
+      details.append(summary);
+      for (const [title, value] of present) {
+        const heading = document.createElement('h3');
+        heading.textContent = title;
+        const json = document.createElement('pre');
+        json.textContent = JSON.stringify(value, null, 2);
+        details.append(heading, json);
+      }
+      item.append(details);
+    }
+
     function addEvents(events) {
+      const decisionLabels = {
+        verified_address: 'Verify service address',
+        status_report: 'Report work-order status',
+        safety_question: 'Ask about immediate danger',
+        review_issue: 'Confirm the issue with the caller',
+        text_offer: 'Offer text updates',
+        order_created: 'Confirm work-order creation',
+        normal_goodbye: 'End the call with a farewell',
+      };
       const root = document.getElementById('events');
       root.replaceChildren();
       for (const [index, event] of events.entries()) {
@@ -286,16 +314,25 @@
         const time = document.createElement('span');
         time.className = 'event-time';
         time.textContent = `+${formatTime(event.start_ms / 1000)}`;
-        const state = document.createElement('span');
-        state.className = 'event-status';
-        state.textContent = event.status || 'unknown';
         const description = document.createElement('span');
-        description.textContent = `Gateway delegation ${index + 1} · ${Math.round(event.duration_ms || 0)} ms`;
-        item.append(time, state, description);
+        description.textContent = `Step ${index + 1}`;
+        const header = document.createElement('div');
+        header.className = 'event-header';
+        header.append(time, description);
+        item.append(header);
+        if (Array.isArray(event.decisions) && event.decisions.length) {
+          const decision = document.createElement('p');
+          decision.className = 'event-decision';
+          decision.textContent = event.decisions.map(value => decisionLabels[value] || value.replaceAll('_', ' ')).join(' → ');
+          item.append(decision);
+        }
+        addFlyout(item, [
+          ['Observer recommendations', event.observer],
+          ['Gateway response', event.response],
+        ]);
         root.append(item);
       }
       document.getElementById('event-count').textContent = `· ${events.length}`;
-      document.getElementById('activity-badge').textContent = `${events.length} gateway delegations`;
     }
 
     function drawTimeline() {
@@ -370,7 +407,8 @@
         ctx.lineWidth = 1.5;
         ctx.strokeRect(x, eventY - 18, span, 36);
         ctx.fillStyle = color;
-        ctx.fillText(`${((event.duration_ms || 0) / 1000).toFixed(1)}s`, x + span / 2, eventY - 25);
+        ctx.fillText(`Step ${callEvents.indexOf(event) + 1}`, x + span / 2, eventY - 25);
+        ctx.fillText(`${((event.duration_ms || 0) / 1000).toFixed(1)}s`, x + span / 2, eventY + 31);
       }
 
       const ticks = document.getElementById('ticks');
@@ -478,7 +516,6 @@
       document.getElementById('call-description').textContent = call.description || '';
       addTranscript(transcript);
       addEvents(callEvents);
-      document.getElementById('audio-badge').textContent = `Recording · ${formatTime(audioDuration)}`;
       replay.hidden = false;
       drawTimeline();
       showStatus('');

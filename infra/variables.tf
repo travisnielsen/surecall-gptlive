@@ -189,6 +189,12 @@ variable "gateway_export_logs" {
   default     = false
 }
 
+variable "gateway_record_calls" {
+  description = "Record each call with ACS (temporary 24-hour storage) and log the download address. Demo data only."
+  type        = bool
+  default     = false
+}
+
 variable "enable_gateway" {
   description = "Deploy the client-delegation gateway; does not change call routing."
   type        = bool

@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from websockets.exceptions import ConnectionClosed
 
@@ -25,7 +25,7 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         self.runtime = SimpleNamespace(
             workflow=SimpleNamespace(snapshot=self.snapshot),
             announce_transfer=AsyncMock(),
-            announce_terminal=AsyncMock(),
+            announce_terminal=AsyncMock(return_value=False),
             terminal_is_current=lambda _: True,
         )
         self.actions = WorkflowActions(
@@ -396,15 +396,51 @@ class WorkflowActionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await task)
         self.provider.hang_up.assert_awaited_once()
 
-    async def test_interrupted_goodbye_defers_hangup(self):
+    async def test_farewell_already_spoken_hangs_up_after_its_audio(self):
         self.snapshot = SimpleNamespace(
             phase=WorkflowPhase.FINISHING, disposition=ObservationDisposition.CONTINUE
         )
         self.runtime.workflow.snapshot = self.snapshot
-        self.runtime.terminal_end_ms = 200
+        self.runtime.announce_terminal.return_value = True
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def wait_for_quiet(seconds, wanted):
+            entered.set()
+            await release.wait()
+            return True
+
         self.actions._playback = SimpleNamespace(
-            generation=1, position=0.0,
-            wait_through=AsyncMock(side_effect=PlaybackInterrupted()),
+            generation=1, position=0.0, wait_for_quiet=wait_for_quiet
         )
-        await self.actions.normal_close(self.snapshot)
+        self.actions._announcement_timeout = 1
+        task = asyncio.create_task(self.actions.normal_close(self.snapshot))
+        await asyncio.wait_for(entered.wait(), 1)
         self.provider.hang_up.assert_not_awaited()
+        release.set()
+        self.assertTrue(await task)
+        self.provider.hang_up.assert_awaited_once()
+
+    async def test_interrupted_goodbye_hangs_up_only_if_no_request_follows(self):
+        for new_request in (False, True):
+            with self.subTest(new_request=new_request):
+                self.setUp()
+                self.snapshot = SimpleNamespace(
+                    phase=WorkflowPhase.FINISHING,
+                    disposition=ObservationDisposition.CONTINUE,
+                )
+                self.runtime.workflow.snapshot = self.snapshot
+                self.runtime.terminal_end_ms = 200
+                current = [True]
+                self.runtime.terminal_is_current = lambda _, current=current: current[0]
+                playback = Playback(AsyncMock())
+                playback.wait_through = AsyncMock(side_effect=PlaybackInterrupted())
+                self.actions._playback = playback
+                with patch(
+                    "gateway.workflow_actions._INTERRUPTED_CLOSE_QUIET_SECONDS", 0.05
+                ):
+                    task = asyncio.create_task(self.actions.normal_close(self.snapshot))
+                    await asyncio.sleep(0.02)
+                    self.provider.hang_up.assert_not_awaited()
+                    current[0] = not new_request
+                    self.assertEqual(await asyncio.wait_for(task, 1), not new_request)
+                self.assertEqual(self.provider.hang_up.await_count, int(not new_request))

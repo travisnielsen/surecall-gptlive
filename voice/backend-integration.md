@@ -116,8 +116,10 @@ to the tenant's Entra signing-key endpoint.
 Terraform connects Application Insights to the Foundry project using its
 managed identity; the Terraform output identifies the resource. The backend
 uses connection-string ingestion. The Foundry connection and trace ingestion
-require live verification. Do not enable sensitive-content capture, recording,
-or conversation storage without separate authorization.
+require live verification. The voice assistant has conversation storage
+(`store: true`) enabled for this demo, which records audio and transcripts in
+Foundry. Do not enable sensitive-content capture or other recording without
+separate authorization.
 
 The [voice assistant definition](voice-assistant.yaml) is owned by Terraform.
 The only MCP tool is `lookup_caller_greeting`. The gateway may request only a

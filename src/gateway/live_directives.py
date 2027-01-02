@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from .call_context import CreatedOrder, CustomerAddress, OpenOrder
+from .call_observer import SafetyAspect
 from .intake import DuplicateResult
 from .media import GuardedSend
 from .messages import guidance, speakable, spoken, status_label
@@ -22,7 +23,7 @@ from .spoken_evidence import (
     NORMAL_GOODBYE,
     OFF_TOPIC_GOODBYE,
     SAFETY_QUESTION,
-    TEXT_UPDATES_QUESTION,
+    SAFETY_RECHECK_QUESTION,
     TRANSFER_ANNOUNCEMENT,
     TRANSFER_FAILURE,
     issue_review_prompt,
@@ -104,6 +105,7 @@ class LiveDirectives:
         self._on_sent = on_sent
         self._order_context = order_context or OrderContext()
         self._spoken_safety_revisions: set[int] = set()
+        self._spoken_review_revisions: set[int] = set()
         self._street: str | None = None
         self._street_mentioned = False
         self._supplied_orders: tuple[OpenOrder, ...] | None = None
@@ -226,7 +228,7 @@ class LiveDirectives:
                 expected.call_id,
             )
             return False
-        data = {"status": status_label(order.status)}
+        data = {"issue": expected.intake.description, "status": status_label(order.status)}
         if (number := _spoken_order_id(order.order_id)) is not None:
             data["work_order_id"] = number
         data = json.dumps(data, ensure_ascii=True)
@@ -236,7 +238,10 @@ class LiveDirectives:
                 "event_id": str(uuid4()),
                 "delegation_id": self._delegation_id(),
                 "content": guidance(
-                    "order_created", follow_up=self._follow_up(), data=data,
+                    "order_created",
+                    text_note=guidance("order_text_note") if expected.intake.text_updates else "",
+                    follow_up=self._follow_up(),
+                    data=data,
                 ),
             },
             current,
@@ -257,11 +262,21 @@ class LiveDirectives:
             raise ValueError("invalid Live directive ID") from None
         if parsed.version != 4 or str(parsed) != event_id:
             raise ValueError("invalid Live directive ID")
-        prompt = (
-            issue_review_prompt(expected.intake.description)
-            if directive is Directive.REVIEW_ISSUE
-            else TEXT_UPDATES_QUESTION
-        )
+        commentary = False
+        revision = expected.intake.issue_revision
+        if directive is Directive.REVIEW_ISSUE:
+            line = issue_review_prompt(
+                expected.intake.description, revised=expected.intake.revised
+            )
+            # Commentary is spoken, so resends stay quiet. It also cannot be split into parts.
+            commentary = (
+                revision not in self._spoken_review_revisions and len(line.encode("utf-8")) <= 500
+            )
+            content = line if commentary else guidance(
+                "say_quoted_text", quoted_text=json.dumps(line, ensure_ascii=True),
+            )
+        else:
+            content = guidance("text_offer")
 
         def current() -> bool:
             snapshot = self._workflow.snapshot
@@ -284,18 +299,21 @@ class LiveDirectives:
                 expected.call_id, directive,
             )
             return False
-        return await self._send(
+        sent = await self._send(
             {
-                "type": "session.thinking.append",
+                "type": (
+                    "session.commentary.append" if commentary else "session.thinking.append"
+                ),
                 "event_id": event_id,
                 "delegation_id": self._delegation_id(),
-                "content": guidance(
-                    "say_quoted_text", quoted_text=json.dumps(prompt, ensure_ascii=True)
-                ),
+                "content": content,
             },
             current,
             directive=directive.value,
         )
+        if sent and directive is Directive.REVIEW_ISSUE:
+            self._spoken_review_revisions.add(revision)
+        return sent
 
     async def status(
         self,
@@ -421,7 +439,9 @@ class LiveDirectives:
         return guidance(key, count=len(orders), data=data)
 
     async def append(
-        self, directive: Directive, expected: WorkflowSnapshot, *, event_id: str | None = None
+        self, directive: Directive, expected: WorkflowSnapshot, *, event_id: str | None = None,
+        duplicate_orders: tuple[OpenOrder, ...] = (),
+        missing_safety: tuple[SafetyAspect, ...] = (),
     ) -> bool:
         if not isinstance(directive, Directive):
             raise ValueError("invalid workflow directive")
@@ -505,6 +525,11 @@ class LiveDirectives:
             )
             return False
         content = _CONTENTS[directive]
+        if directive is Directive.DUPLICATE_UNCERTAIN and duplicate_orders:
+            content = guidance("duplicate_uncertain_details", data=json.dumps({
+                "reported_issue": expected.intake.description,
+                "existing_issues": [order.description for order in duplicate_orders],
+            }, ensure_ascii=True))
         if directive in {Directive.INTAKE, Directive.STATUS}:
             missing = []
             if not expected.address.ready:
@@ -523,13 +548,27 @@ class LiveDirectives:
         # Commentary is spoken promptly; thinking is quiet context.
         commentary = directive in {Directive.NORMAL_GOODBYE, Directive.CLOSE_OFF_TOPIC}
         revision = expected.intake.issue_revision
+        safety_question = (
+            SAFETY_RECHECK_QUESTION
+            if any(previous < revision for previous in self._spoken_safety_revisions)
+            else SAFETY_QUESTION
+        )
+        if directive is Directive.SAFETY_QUESTION:
+            content = guidance("ask_exactly", text=safety_question)
+            if missing_safety:
+                content = guidance(
+                    "safety_missing", aspects=", ".join(
+                        aspect.replace("_", " ") for aspect in missing_safety
+                    ),
+                )
         if (
             directive is Directive.SAFETY_QUESTION
+            and not missing_safety
             and expected.intake.safety_question_sequence is None
             and revision not in self._spoken_safety_revisions
         ):
             # Later resends stay quiet so the question is not repeated aloud.
-            commentary, content = True, SAFETY_QUESTION
+            commentary, content = True, safety_question
         sent = await self._send(
             {
                 "type": (

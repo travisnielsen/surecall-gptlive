@@ -4,6 +4,8 @@ from azure.core.credentials import AccessToken
 
 from gateway.call_observer import ObservationInput
 
+TEXT_UPDATES_QUESTION = "Would you like a text when there's news about the repair?"
+
 
 class SyntheticCredential:
     async def __aenter__(self):

@@ -43,6 +43,8 @@ class Call:
     media_ready: asyncio.Event = field(default_factory=asyncio.Event)
     media_closed: asyncio.Event = field(default_factory=asyncio.Event)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
+    connected: asyncio.Event = field(default_factory=asyncio.Event)
+    recording_active: asyncio.Event = field(default_factory=asyncio.Event)
     diagnostic_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
 

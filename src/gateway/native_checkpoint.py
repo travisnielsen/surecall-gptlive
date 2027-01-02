@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -9,10 +11,12 @@ from typing import Any, Protocol
 from .call_context import CustomerAddress, OpenOrder
 from .call_observer import (
     CallObserverError,
+    CallObserverFailureReason,
     ExpectedAnswer,
     ObservationContext,
     ObservationInput,
     ObservationResult,
+    without_question_decisions,
 )
 from .observation_fence import ObservationRevision
 from .transcript import (
@@ -21,6 +25,69 @@ from .transcript import (
     TranscriptCandidate,
     TranscriptError,
 )
+
+logger = logging.getLogger(__name__)
+
+_RECOVERABLE_ASSESSMENTS = frozenset({
+    CallObserverFailureReason.EVIDENCE,
+    CallObserverFailureReason.QUESTION_PROVENANCE,
+    CallObserverFailureReason.CALLER_PROVENANCE,
+    CallObserverFailureReason.CLOSING_PROVENANCE,
+})
+
+
+def _question_recovery_source(source: ObservationInput) -> ObservationInput | None:
+    conversation = source.conversation
+    fresh = set(source.transcript_event_ids)
+    index = next((
+        index for index in range(len(conversation) - 1, -1, -1)
+        if conversation[index].role == "caller"
+        and fresh.intersection(conversation[index].event_ids)
+    ), None)
+    if index is None:
+        return None
+
+    def current(entry: ConversationEntry) -> bool:
+        return (
+            entry.generation == source.generation and entry.issue_revision == source.issue_revision
+            and source.request_revision <= entry.workflow_revision <= source.workflow_revision
+            and entry.start_ms is not None and entry.end_ms is not None
+        )
+
+    def preceding(entry: ConversationEntry) -> bool:
+        return (
+            entry.role == "assistant" and current(entry)
+            and entry.end_ms is not None and reply.start_ms is not None
+            and entry.end_ms < reply.start_ms
+        )
+
+    reply = conversation[index]
+    if not current(reply):
+        return None
+    first = index
+    while (
+        first > 0 and conversation[first - 1].role == "caller"
+        and current(conversation[first - 1])
+        and set(conversation[first - 1].event_ids) <= fresh
+    ):
+        first -= 1
+    replies = conversation[first:index + 1]
+    if any(not set(entry.event_ids) <= fresh for entry in replies):
+        return None
+    reply = replies[0]
+    before = first
+    while before > 0 and preceding(conversation[before - 1]):
+        before -= 1
+    questions = conversation[before:first]
+    if not questions:
+        return None
+    return replace(
+        source, utterance="".join(entry.text for entry in replies),
+        transcript_event_ids=tuple(
+            identifier for entry in replies for identifier in entry.event_ids
+        ),
+        conversation=(*questions, *replies),
+    )
 
 
 class ObservationInterpreter(Protocol):
@@ -156,6 +223,20 @@ class NativeCheckpointObserver:
         self._packets[identifier] = candidate, source
         return turn_id
 
+    async def _recover_assessment(
+        self, source: ObservationInput, focused: ObservationInput
+    ) -> ObservationResult:
+        logger.debug("Retrying focused question assessment: call=%s turn=%s",
+                     source.call_id, source.turn_id)
+        try:
+            async with asyncio.timeout(8):
+                result = await self._interpreter.interpret(focused)
+        except TimeoutError:
+            raise CallObserverError(
+                "Focused question assessment timed out", reason=CallObserverFailureReason.TIMEOUT,
+            ) from None
+        return replace(result, source=source)
+
     async def checkpoint(
         self, identifier: str, *, reference_address: CustomerAddress | None = None,
         reference_orders: tuple[OpenOrder, ...] | None = None,
@@ -173,10 +254,106 @@ class NativeCheckpointObserver:
         )
         self._active += 1
         try:
-            result = await self._interpreter.interpret(source)
+            retried = False
+            try:
+                result = await self._interpreter.interpret(source)
+            except CallObserverError as error:
+                focused = _question_recovery_source(source)
+                if (
+                    error.reason not in _RECOVERABLE_ASSESSMENTS or focused is None
+                    or identifier != self._latest
+                ):
+                    raise
+                logger.warning(
+                    "Recovering checkpoint assessment internally: call=%s turn=%s reason=%s",
+                    source.call_id, source.turn_id, error.reason,
+                )
+                retried = True
+                result = await self._recover_assessment(source, focused)
+            observation = result.observation
+            if (
+                not retried and observation is not None and observation.safety != "danger"
+                and result.hazard_evidence is None and identifier == self._latest
+                and (result.recovery_reason is not None or (
+                    result.question_event_ids and observation.question_assessment is None
+                    and (
+                        observation.safety == "no_danger"
+                        or observation.review_decision == "approve"
+                        or observation.sms_decision is not None
+                        or (result.close_basis == "question"
+                            and observation.close_decision is not None)
+                    )
+                ))
+                and (focused := _question_recovery_source(source)) is not None
+            ):
+                retried = True
+                logger.debug("Retrying missing question meaning: call=%s turn=%s",
+                             source.call_id, source.turn_id)
+                try:
+                    retry = await self._recover_assessment(source, focused)
+                except (CallObserverError, TimeoutError):
+                    logger.warning("Question meaning retry unavailable: call=%s turn=%s",
+                                   source.call_id, source.turn_id)
+                    retry = None
+                if retry is not None and (
+                    retry.hazard_evidence is not None
+                    or (retry.observation is not None and retry.observation.safety == "danger")
+                ):
+                    result = retry
+                elif (
+                    retry is not None and retry.observation is not None
+                    and retry.observation.question_assessment is not None
+                ):
+                    result = replace(retry, observation=observation.model_copy(update={
+                        "question_assessment": retry.observation.question_assessment,
+                        "safety": retry.observation.safety,
+                        "safety_evidence": retry.observation.safety_evidence,
+                        "review_decision": retry.observation.review_decision,
+                        "sms_decision": retry.observation.sms_decision,
+                        "close_decision": retry.observation.close_decision,
+                    }))
+                else:
+                    logger.warning("Question meaning remains unresolved: call=%s turn=%s",
+                                   source.call_id, source.turn_id)
+                    result = replace(
+                        result,
+                        observation=without_question_decisions(
+                            observation, question_close=result.close_basis == "question",
+                        ),
+                        question_event_ids=(), question_end_ms=None,
+                        close_basis=(
+                            None if result.close_basis == "question" else result.close_basis
+                        ),
+                        close_evidence=None if result.close_basis == "question"
+                        else result.close_evidence,
+                        answer_start_ms=None, answer_end_ms=None,
+                    )
+            if (
+                retried and result.observation is not None
+                and result.hazard_evidence is None and result.observation.safety != "danger"
+                and (result.observation.question_assessment is None
+                     or not result.question_event_ids or result.recovery_reason is not None)
+            ):
+                logger.warning("Focused question recovery did not establish usable evidence: "
+                               "call=%s turn=%s", source.call_id, source.turn_id)
+                result = replace(
+                    result,
+                    observation=without_question_decisions(
+                        result.observation, question_close=result.close_basis == "question",
+                    ),
+                    question_event_ids=(), question_end_ms=None,
+                    close_basis=(
+                        None if result.close_basis == "question" else result.close_basis
+                    ),
+                    close_evidence=(
+                        None if result.close_basis == "question" else result.close_evidence
+                    ),
+                    recovery_reason=None,
+                )
             danger = result.hazard_evidence is not None or (
                 result.observation is not None and result.observation.safety == "danger"
             )
+            # Only a newer delegation supersedes: trailing transcript fragments are routine.
             if identifier != self._latest and not danger:
                 return False
             if result.answer_start_ms is not None:

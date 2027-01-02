@@ -527,6 +527,37 @@ class CallContextStoreTests(unittest.TestCase):
                 context_id, connection, snapshot["revision"], 1, snapshot["snapshot"], "clear"
             )
 
+    def test_revised_issue_rebinds_prior_safety_but_requires_new_duplicate_and_review_gates(self):
+        context_id, revision = self.prepare_bound_order()
+        connection = self.FIRST_CONNECTION
+        issue = self.store.set_bound_issue(
+            context_id, connection, revision, "Elevator light does not come on"
+        )
+        question = self.store.record_bound_question(
+            context_id, connection, issue["revision"], 2, 100
+        )
+        safe = self.store.record_bound_safety_clearance(
+            context_id, connection, question["revision"], 2, 200
+        )
+        with self.assertRaises(Conflict):
+            self.store.create_bound_order(context_id, connection, safe["revision"], 2)
+        snapshot = self.store.snapshot_bound_duplicates(
+            context_id, connection, safe["revision"], 2
+        )
+        duplicate = self.store.record_bound_duplicate_result(
+            context_id, connection, snapshot["revision"], 2, snapshot["snapshot"], "clear"
+        )
+        review = self.store.record_bound_review(
+            context_id, connection, duplicate["revision"], 2, 700, 800
+        )
+        choice = self.store.record_bound_text_choice(
+            context_id, connection, review["revision"], 2, 900, 1000, False
+        )
+        created = self.store.create_bound_order(context_id, connection, choice["revision"], 2)
+        self.assertEqual(created["outcome"], "confirmed")
+        order = self.table.get_entity("surecall", f"order_{created['woId']}")
+        self.assertEqual(order["description"], "Elevator light does not come on")
+
     def test_concurrent_new_order_invalidates_prior_duplicate_clearance(self):
         context_id, revision = self.prepare_bound_order()
         self.store.create_operator_order("12045550100", "30000000", "Other issue", "OPEN")

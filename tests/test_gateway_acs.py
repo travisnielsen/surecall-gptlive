@@ -1,12 +1,29 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from azure.communication.callautomation import PhoneNumberIdentifier
+from azure.communication.callautomation import PhoneNumberIdentifier, RecordingProperties
 
 from gateway.acs import AcsCallControl
 
 
 class AcsCallControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_start_recording_requests_unmixed_audio_by_call_connection(self):
+        client = MagicMock()
+        client.start_recording = AsyncMock(
+            return_value=RecordingProperties(recording_id="r-1", recording_state="active")
+        )
+        with patch("gateway.acs.CallAutomationClient", return_value=client):
+            control = AcsCallControl("https://acs.example", MagicMock())
+            result = await control.start_recording("connection-1", "https://gateway/callbacks/h")
+            self.assertEqual(result, ("r-1", True))
+        client.start_recording.assert_awaited_once_with(
+            call_connection_id="connection-1",
+            recording_state_callback_url="https://gateway/callbacks/h",
+            recording_content_type="audio",
+            recording_channel_type="unmixed",
+            recording_format_type="wav",
+        )
+
     async def test_submit_transfer_passes_destination_and_operation_context(self):
         connection = MagicMock()
         connection.transfer_call_to_participant = AsyncMock()

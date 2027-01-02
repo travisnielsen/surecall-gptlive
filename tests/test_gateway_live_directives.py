@@ -3,15 +3,21 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from uuid import uuid4
 
 from gateway.call_context import CustomerAddress, OpenOrder
 from gateway.call_observer import CallerObservation, ObservationInput, ObservationResult
 from gateway.calls import Call
 from gateway.live_directives import Directive, LiveDirectives, OrderContext
 from gateway.observation_state import ObservationDisposition, ObservationState
-from gateway.spoken_evidence import CLOSE_QUESTION
+from gateway.spoken_evidence import (
+    CLOSE_QUESTION,
+    SAFETY_QUESTION,
+    SAFETY_RECHECK_QUESTION,
+    issue_review_prompt,
+)
 from gateway.transcript import TranscriptCandidate
-from gateway.workflow import CallWorkflow, WorkflowPhase
+from gateway.workflow import CallWorkflow, DuplicateResult, WorkflowPhase
 from tests.test_gateway_call_observer import observation
 
 
@@ -113,6 +119,60 @@ class LiveDirectivesTests(unittest.IsolatedAsyncioTestCase):
             await self.directives.append(Directive.SAFETY_QUESTION, self.workflow.snapshot)
         )
         self.assertEqual(self.sender.events[-1]["type"], "session.thinking.append")
+
+    async def test_changed_issue_uses_follow_up_safety_question_and_resends_stay_quiet(self):
+        self.sender.release.set()
+        await self.observe("1", "broken light", intent="new_issue")
+        await self.workflow.select_intent(self.workflow.snapshot.revision, "1")
+        await self.workflow.set_issue_description(self.workflow.snapshot.revision, "broken light")
+        original = self.workflow.snapshot
+        self.assertTrue(await self.directives.append(Directive.SAFETY_QUESTION, original))
+        self.assertEqual(self.sender.events[-1]["content"], SAFETY_QUESTION)
+        await self.workflow.set_issue_description(
+            original.revision, "broken light on the third floor"
+        )
+        changed = self.workflow.snapshot
+        self.assertFalse(await self.directives.append(Directive.SAFETY_QUESTION, original))
+        self.assertTrue(await self.directives.append(Directive.SAFETY_QUESTION, changed))
+        self.assertEqual(self.sender.events[-1]["type"], "session.commentary.append")
+        self.assertEqual(self.sender.events[-1]["content"], SAFETY_RECHECK_QUESTION)
+        self.assertTrue(await self.directives.append(Directive.SAFETY_QUESTION, changed))
+        self.assertEqual(self.sender.events[-1]["type"], "session.thinking.append")
+        self.assertIn(SAFETY_RECHECK_QUESTION, self.sender.events[-1]["content"])
+        self.assertFalse(changed.intake.safety_cleared)
+
+    async def test_issue_read_back_is_spoken_once_and_long_lines_stay_on_thinking(self):
+        def review(description, revision):
+            return replace(
+                self.workflow.snapshot, phase=WorkflowPhase.INTAKE,
+                disposition=ObservationDisposition.CONTINUE,
+                intake=replace(
+                    self.workflow.snapshot.intake, description=description,
+                    issue_revision=revision, safety_cleared=True,
+                    duplicate=DuplicateResult.CLEAR,
+                ),
+            )
+
+        workflow = SimpleNamespace(snapshot=review("Broken light", 1))
+        directives = LiveDirectives(workflow, self.sender.send)
+        self.sender.release.set()
+
+        async def send():
+            self.assertTrue(await directives.intake_prompt(
+                Directive.REVIEW_ISSUE, workflow.snapshot, event_id=str(uuid4()),
+            ))
+            return self.sender.events[-1]
+
+        line = issue_review_prompt("Broken light")
+        first = await send()
+        self.assertEqual(
+            (first["type"], first["content"]), ("session.commentary.append", line)
+        )
+        resent = await send()
+        self.assertEqual(resent["type"], "session.thinking.append")
+        self.assertIn(line, resent["content"])
+        workflow.snapshot = review("é" * 300, 2)
+        self.assertEqual((await send())["type"], "session.thinking.append")
 
     async def test_status_report_voices_only_speakable_order_numbers(self):
         snapshot = replace(

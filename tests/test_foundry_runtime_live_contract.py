@@ -9,10 +9,10 @@ from gateway.call_observer import ObservationInput, project_call_observer
 from gateway.spoken_evidence import (
     CLOSE_QUESTION,
     SAFETY_QUESTION,
-    TEXT_UPDATES_QUESTION,
     issue_review_prompt,
 )
 from gateway.transcript import ConversationEntry
+from tests.support import TEXT_UPDATES_QUESTION
 
 
 @unittest.skipUnless(

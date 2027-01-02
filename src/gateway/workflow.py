@@ -190,12 +190,26 @@ class CallWorkflow:
             turn = next(
                 (item for item in self._observations.turns if item.turn_id == turn_id), None
             )
+            assessment = turn.observation.question_assessment if turn is not None else None
+            observer_question = (
+                assessment is not None and assessment.complete and assessment.kind == "handoff"
+                and bool(turn.question_event_ids) and turn.question_end_ms is not None
+            ) if turn is not None else False
+            question_sequence = (
+                turn.question_end_ms if observer_question and turn is not None
+                else self._handoff_question_sequence
+            )
+            question_revision = (
+                turn.revision.workflow_revision if observer_question and turn is not None
+                else self._handoff_question_revision
+            )
             if (
                 turn is None
                 or turn.uncertain
                 or turn.start_ms is None
-                or turn.start_ms <= self._handoff_question_sequence
-                or turn.revision.workflow_revision < self._handoff_question_revision
+                or question_sequence is None or question_revision is None
+                or turn.start_ms <= question_sequence
+                or turn.revision.workflow_revision < question_revision
                 or turn.revision.issue_revision != expected.issue_revision
                 or turn.observation.close_decision not in {"continue", "finish"}
             ):
@@ -303,9 +317,12 @@ class CallWorkflow:
             if index is None:
                 raise ValueError("closing answer is unavailable")
             turn = turns[index]
+            assessment = turn.observation.question_assessment
             observer_question = (
-                turn.close_basis == "question" and bool(turn.question_event_ids)
-                and turn.question_end_ms is not None
+                bool(turn.question_event_ids) and turn.question_end_ms is not None
+                and (turn.close_basis == "question" or (
+                    assessment is not None and assessment.complete and assessment.kind == "close"
+                ))
             )
             explicit = (
                 turn.close_basis == "explicit"
@@ -386,7 +403,10 @@ class CallWorkflow:
             expected, expected.workflow_revision + 1, expected.issue_revision, select
         )
 
-    async def set_issue_description(self, expected: ObservationRevision, description: str) -> None:
+    async def set_issue_description(
+        self, expected: ObservationRevision, description: str, *,
+        safety_assessment_turn_id: str | None = None,
+    ) -> None:
         """Replace a proposed draft; no order is authorized by this operation."""
 
         def update() -> None:
@@ -396,7 +416,25 @@ class CallWorkflow:
                 raise ValueError("workflow operation or clarification is pending")
             if self._intake.snapshot.issue_revision != expected.issue_revision:
                 raise ValueError("issue revision is inconsistent")
-            self._intake.update_description(description)
+            preserve_safety = False
+            if safety_assessment_turn_id is not None:
+                turn = next(
+                    (item for item in self._observations.turns[self._request_start :]
+                     if item.turn_id == safety_assessment_turn_id),
+                    None,
+                )
+                if (
+                    turn is None or turn.uncertain or turn.revision != expected
+                    or turn.observation.issue_description != description
+                ):
+                    raise ValueError("issue safety assessment is unavailable or stale")
+                preserve_safety = (
+                    self._intake.snapshot.safety_cleared
+                    and turn.observation.safety_recheck_required is False
+                    and bool(turn.observation.safety_recheck_evidence)
+                    and turn.observation.safety != "danger"
+                )
+            self._intake.update_description(description, preserve_safety=preserve_safety)
 
         await self._observations.transition(
             expected, expected.workflow_revision + 1, expected.issue_revision + 1, update
@@ -493,12 +531,33 @@ class CallWorkflow:
             expected, expected.workflow_revision + 1, expected.issue_revision, show
         )
 
+    def note_readback(self, revision: int) -> None:
+        self._intake.note_readback(revision)
+
     async def record_review_prompt(
         self, expected: ObservationRevision, evidence: QuestionEvidence
     ) -> None:
         def record() -> None:
             self._require_prompt(expected, evidence)
             self._intake.review_observed(expected.issue_revision, sequence=evidence.end_ms)
+
+        await self._observations.transition(
+            expected, expected.workflow_revision + 1, expected.issue_revision, record
+        )
+
+    async def record_updated_review(
+        self, expected: ObservationRevision, evidence: QuestionEvidence
+    ) -> None:
+        """Record a read-back of a revised description that also offered text updates.
+
+        The caller was not asked to approve it; moving on is approval unless they correct it.
+        """
+        def record() -> None:
+            self._require_prompt(expected, evidence)
+            revision, end = expected.issue_revision, evidence.end_ms
+            self._intake.review_observed(revision, sequence=end - 2)
+            self._intake.approve(revision, sequence=end - 1)
+            self._intake.text_offer_observed(revision, sequence=end)
 
         await self._observations.transition(
             expected, expected.workflow_revision + 1, expected.issue_revision, record

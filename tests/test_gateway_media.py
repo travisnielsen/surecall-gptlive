@@ -38,15 +38,15 @@ from gateway.spoken_evidence import (
     HANDOFF_QUESTION,
     NORMAL_GOODBYE,
     SAFETY_QUESTION,
-    TEXT_UPDATES_QUESTION,
     TRANSFER_ANNOUNCEMENT,
     issue_review_prompt,
 )
 from gateway.telemetry import GatewayTelemetry
 from gateway.workflow import WorkflowPhase
 from gateway.workflow_actions import WorkflowActions, create_workflow_runtime
+from tests.support import TEXT_UPDATES_QUESTION
 from tests.test_gateway_call_context import Credential
-from tests.test_gateway_call_observer import observation
+from tests.test_gateway_call_observer import observation, question_assessment
 from tests.test_gateway_workflow_runtime import GroundedCheckpointInterpreter
 from tests.test_hosted_backend import FakeAuthorizer, FakeTable
 
@@ -388,14 +388,12 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(observer.closed)
 
     async def test_composed_workflow_handoff_with_client_delegation_and_inferred_turn(self):
-        class Interpreter:
-            async def interpret(self, source):
-                return ObservationResult(
-                    source,
-                    CallerObservation.model_validate(
-                        observation(intent=None, issue_description=None, close_decision="continue")
-                    ),
-                )
+        interpreter = GroundedCheckpointInterpreter({
+            "Yes please": observation(
+                intent=None, issue_description=None, close_decision="continue",
+                question_assessment=question_assessment("handoff"),
+            ),
+        })
 
         ws = FakeWebSocket()
         live = FakeLive()
@@ -417,7 +415,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             nonlocal runtime
             runtime = create_workflow_runtime(
                 active_call,
-                Interpreter(),
+                interpreter,
                 object(),
                 provider,
                 "+12045550100",
@@ -476,11 +474,6 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("handoff", delegation["content"])
             self.assertNotIn("backend connection", delegation["content"])
             await generated(offer, HANDOFF_QUESTION, 1000)
-            async with asyncio.timeout(2):
-                while (
-                    runtime is None or runtime.workflow.snapshot.handoff_question_sequence is None
-                ):
-                    await asyncio.sleep(0)
             await live.incoming.put(
                 {
                     "type": "session.input_transcript.delta",
@@ -712,38 +705,26 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             safety = await directive(SAFETY_QUESTION)
             self.assertIn(SAFETY_QUESTION, safety["content"])
             await answer_prompt(safety, SAFETY_QUESTION, 1000)
-            async with asyncio.timeout(2):
-                while (
-                    runtime is None
-                    or runtime.workflow.snapshot.intake.safety_question_sequence is None
-                ):
-                    await asyncio.sleep(0)
             self.assertEqual(store.list_orders(), [])
             await caller("Nobody is hurt", 1300)
             review = await directive("Broken light")
             self.assertIn("Broken light", review["content"])
             await answer_prompt(review, issue_review_prompt("Broken light"), 2000)
-            async with asyncio.timeout(2):
-                while runtime.workflow.snapshot.intake.review_sequence is None:
-                    await asyncio.sleep(0)
             self.assertEqual(store.list_orders(), [])
             await caller("No changes", 2300)
-            offer = await directive(TEXT_UPDATES_QUESTION)
-            self.assertIn(TEXT_UPDATES_QUESTION, offer["content"])
+            offer = await directive("text-message channel")
+            self.assertIn("in your own words", offer["content"])
+            self.assertNotIn(TEXT_UPDATES_QUESTION, offer["content"])
             await answer_prompt(offer, TEXT_UPDATES_QUESTION, 3000)
-            async with asyncio.timeout(2):
-                while runtime.workflow.snapshot.intake.text_offer_sequence is None:
-                    await asyncio.sleep(0)
+            self.assertIsNone(runtime.workflow.snapshot.intake.text_offer_sequence)
             self.assertEqual(store.list_orders(), [])
             await caller("No texts", 3300)
             confirmation = await directive("work order was created")
             self.assertIn("work order was created", confirmation["content"])
+            self.assertIn('"issue": ', confirmation["content"])
             self.assertIn(CLOSE_QUESTION, confirmation["content"])
             self.assertEqual(len(store.list_orders()), 1)
             await answer_prompt(confirmation, CLOSE_QUESTION, 4000)
-            async with asyncio.timeout(2):
-                while runtime.workflow.snapshot.close_question_sequence is None:
-                    await asyncio.sleep(0)
             await caller("No, thank you", 4300)
             goodbye = await directive(NORMAL_GOODBYE)
             self.assertIn("Thank you for calling Contoso. Have a nice day.", goodbye["content"])
@@ -992,6 +973,15 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             player.cancel()
             await asyncio.gather(player, return_exceptions=True)
 
+    async def test_wait_for_quiet_restarts_when_someone_speaks(self):
+        playback = Playback(FakeWebSocket())
+        task = asyncio.create_task(playback.wait_for_quiet(0.2, lambda: True))
+        for _ in range(3):
+            await asyncio.sleep(0.1)
+            await playback.interrupt()
+        self.assertFalse(task.done())
+        self.assertTrue(await asyncio.wait_for(task, 1))
+
     async def test_long_untimed_stream_logs_drain_progress_and_clock_mismatch(self):
         playback = Playback(FakeWebSocket(), "long-call")
         for duration in (20000, 20000, 30000):
@@ -1105,13 +1095,13 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             player.cancel()
             await asyncio.gather(player, return_exceptions=True)
 
-    async def test_live_connector_pins_version_and_disables_storage(self):
+    async def test_live_connector_pins_version_and_does_not_override_storage(self):
         connector = FoundryLiveConnector(
             "https://foundry.example/api/projects/demo", "client-agent", "3", object()
         )
         query = parse_qs(urlsplit(connector.url).query)
         self.assertEqual(query["agent_version_override"], ["3"])
-        self.assertEqual(query["store"], ["false"])
+        self.assertNotIn("store", query)
 
     async def test_live_connector_encodes_greeting_without_a_subprotocol(self):
         credential = SimpleNamespace(get_token=AsyncMock(return_value=SimpleNamespace(token="t")))
@@ -1200,7 +1190,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         ws = FakeWebSocket()
         live = FakeLive()
         call = await self.prepare_call(ws)
-        audio = b"\x01\x00" * 480
+        audio = b"\x00\x10" * 480
         next_audio = b"\x02\x00" * 480
 
         def frame(data):
@@ -1516,6 +1506,33 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(task, 1)
         self.assertTrue(ws.outgoing.empty())
 
+    async def test_greeting_session_opens_only_after_recording_starts(self):
+        ws = FakeWebSocket()
+        live = FakeLive()
+        connector = RecordingConnector(live)
+        call = await self.prepare_call(ws)
+        requested = asyncio.Event()
+        release = asyncio.Event()
+
+        async def record(_):
+            requested.set()
+            await release.wait()
+
+        await live.incoming.put(
+            {"type": "session.started", "session": {"delegation": {"type": "client"}}}
+        )
+        task = asyncio.create_task(
+            LiveMediaRelay(connector, start_recording=record)(ws, call)
+        )
+        await asyncio.wait_for(requested.wait(), 1)
+        await asyncio.sleep(0.05)
+        self.assertEqual(connector.greetings, [])
+        release.set()
+        await asyncio.wait_for(live.outgoing.get(), 1)
+        self.assertEqual(connector.greetings, [None])
+        call.closed.set()
+        await asyncio.wait_for(task, 1)
+
     async def test_startup_audio_backlog_is_forwarded_without_overflow(self):
         ws = FakeWebSocket()
         live = FakeLive()
@@ -1534,7 +1551,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        audio = b"\x01\x00" * 480
+        audio = b"\x00\x10" * 480
         frame = json.dumps(
             {"kind": "AudioData", "audioData": {"data": base64.b64encode(audio).decode()}}
         )
@@ -1542,6 +1559,9 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             await ws.incoming.put(json.dumps({"kind": "AudioData", "audioData": {"silent": True}}))
         for _ in range(80):
             await ws.incoming.put(frame)
+        # Dead air buffered after the speech is cut to a short pause.
+        for _ in range(100):
+            await ws.incoming.put(json.dumps({"kind": "AudioData", "audioData": {"silent": True}}))
         task = asyncio.create_task(relay(ws, call))
         await asyncio.sleep(0.05)
         await live.incoming.put(
@@ -1560,7 +1580,7 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
         producer = asyncio.create_task(send_new_audio())
         try:
             started = asyncio.get_running_loop().time()
-            for expected in [audio] * 80 + [next_audio] * 15:
+            for expected in [audio] * 80 + [bytes(960)] * 10 + [next_audio] * 15:
                 sent = await asyncio.wait_for(live.outgoing.get(), timeout=1)
                 self.assertEqual(base64.b64decode(sent["audio"]), expected)
             self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 1.3)

@@ -6,13 +6,7 @@ from gateway.call_observer import CallerObservation, ObservationInput, Observati
 from gateway.calls import Call
 from gateway.intake import DuplicateResult
 from gateway.observation_state import ObservationDisposition, ObservationState
-from gateway.spoken_evidence import (
-    SAFETY_QUESTION,
-    TEXT_UPDATES_QUESTION,
-    IntakePromptEvidence,
-    SafetyQuestionEvidence,
-    issue_review_prompt,
-)
+from gateway.spoken_evidence import QuestionEvidence
 from gateway.transcript import TranscriptCandidate
 from gateway.workflow import CallWorkflow, OperationKind, WorkflowPhase
 from tests.test_gateway_call_observer import observation
@@ -23,6 +17,9 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.call = Call("handle", "event", b"context", 0, connection_id="connection")
         self.observations = ObservationState(self.call.diagnostic_id, 1)
         self.workflow = CallWorkflow(self.call, self.observations)
+
+    def question(self, event_id, end_ms):
+        return QuestionEvidence(self.call.diagnostic_id, 1, end_ms, (event_id,))
 
     async def observe(
         self, turn_id, text, *, uncertain=False, start_ms=None, end_ms=None, **fields
@@ -95,19 +92,9 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.observe("issue", "broken light", intent="new_issue")
         await self.workflow.select_intent(self.workflow.snapshot.revision, "issue")
         await self.workflow.set_issue_description(self.workflow.snapshot.revision, "broken light")
-        tracker = SafetyQuestionEvidence(self.call.diagnostic_id)
-        tracker.arm(1, after_ms=1000)
-        question = tracker.feed(
-            {
-                "type": "session.output_transcript.delta",
-                "event_id": "question",
-                "delta": SAFETY_QUESTION,
-                "start_ms": 1100,
-                "end_ms": 2000,
-            }
+        await self.workflow.record_safety_question(
+            self.workflow.snapshot.revision, self.question("question", 2000)
         )
-        self.assertIsNotNone(question)
-        await self.workflow.record_safety_question(self.workflow.snapshot.revision, question)
         candidate = TranscriptCandidate(
             "answer",
             ("event-answer",),
@@ -150,18 +137,7 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
             safety="no_danger",
             safety_evidence="Nobody is hurt",
         )
-        tracker = SafetyQuestionEvidence(self.call.diagnostic_id)
-        tracker.arm(1, after_ms=1000)
-        question = tracker.feed(
-            {
-                "type": "session.output_transcript.delta",
-                "event_id": "question",
-                "delta": SAFETY_QUESTION,
-                "start_ms": 1100,
-                "end_ms": 2000,
-            }
-        )
-        self.assertIsNotNone(question)
+        question = self.question("question", 2000)
         with self.assertRaises(ValueError):
             await self.workflow.record_safety_question(
                 self.workflow.snapshot.revision, replace(question, call_id="other-call")
@@ -191,19 +167,9 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
         await self.observe("issue", "broken light", intent="new_issue")
         await self.workflow.select_intent(self.workflow.snapshot.revision, "issue")
         await self.workflow.set_issue_description(self.workflow.snapshot.revision, "broken light")
-        tracker = SafetyQuestionEvidence(self.call.diagnostic_id)
-        tracker.arm(1, after_ms=0)
-        question = tracker.feed(
-            {
-                "type": "session.output_transcript.delta",
-                "event_id": "safety",
-                "delta": SAFETY_QUESTION,
-                "start_ms": 10,
-                "end_ms": 20,
-            }
+        await self.workflow.record_safety_question(
+            self.workflow.snapshot.revision, self.question("safety", 20)
         )
-        self.assertIsNotNone(question)
-        await self.workflow.record_safety_question(self.workflow.snapshot.revision, question)
         await self.observe(
             "safe",
             "Nobody is hurt",
@@ -214,20 +180,7 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.workflow.record_safety_answer(self.workflow.snapshot.revision, "safe")
         await self.workflow.record_duplicate(self.workflow.snapshot.revision, DuplicateResult.CLEAR)
-        review = IntakePromptEvidence(
-            self.call.diagnostic_id, 1, issue_review_prompt("broken light")
-        )
-        review.arm(after_ms=40)
-        prompt = review.feed(
-            {
-                "type": "session.output_transcript.delta",
-                "event_id": "review",
-                "delta": issue_review_prompt("broken light"),
-                "start_ms": 50,
-                "end_ms": 60,
-            }
-        )
-        self.assertIsNotNone(prompt)
+        prompt = self.question("review", 60)
         with self.assertRaises(ValueError):
             await self.workflow.record_review_prompt(
                 self.workflow.snapshot.revision, replace(prompt, call_id="other-call")
@@ -240,18 +193,7 @@ class CallWorkflowTests(unittest.IsolatedAsyncioTestCase):
             "approved", "No changes", start_ms=70, end_ms=80, review_decision="approve"
         )
         await self.workflow.record_review_approval(self.workflow.snapshot.revision, "approved")
-        offer = IntakePromptEvidence(self.call.diagnostic_id, 1, TEXT_UPDATES_QUESTION)
-        offer.arm(after_ms=80)
-        offer_evidence = offer.feed(
-            {
-                "type": "session.output_transcript.delta",
-                "event_id": "offer",
-                "delta": TEXT_UPDATES_QUESTION,
-                "start_ms": 90,
-                "end_ms": 100,
-            }
-        )
-        self.assertIsNotNone(offer_evidence)
+        offer_evidence = self.question("offer", 100)
         await self.workflow.record_text_offer(self.workflow.snapshot.revision, offer_evidence)
         await self.observe("decline", "No texts", start_ms=110, end_ms=120, sms_decision="decline")
         await self.workflow.record_text_choice(self.workflow.snapshot.revision, "decline")

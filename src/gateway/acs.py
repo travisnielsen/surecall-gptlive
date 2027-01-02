@@ -6,10 +6,15 @@ from azure.communication.callautomation import (
     MediaStreamingAudioChannelType,
     MediaStreamingContentType,
     MediaStreamingOptions,
+    RecordingChannel,
+    RecordingContent,
+    RecordingFormat,
+    RecordingState,
     StreamingTransportType,
 )
 from azure.communication.callautomation.aio import CallAutomationClient
 from azure.core.credentials_async import AsyncTokenCredential
+from azure.core.exceptions import AzureError
 
 
 class AcsCallControl:
@@ -37,6 +42,20 @@ class AcsCallControl:
 
     async def hang_up(self, connection_id: str) -> None:
         await self._client.get_call_connection(connection_id).hang_up(is_for_everyone=True)
+
+    async def start_recording(self, connection_id: str, callback_url: str) -> tuple[str, bool]:
+        """Record audio with one channel per participant; return the ID and whether active."""
+        # Teams Phone Extensibility calls can only be recorded by call connection ID.
+        result = await self._client.start_recording(
+            call_connection_id=connection_id,
+            recording_state_callback_url=callback_url,
+            recording_content_type=RecordingContent.AUDIO,
+            recording_channel_type=RecordingChannel.UNMIXED,
+            recording_format_type=RecordingFormat.WAV,
+        )
+        if not result.recording_id:
+            raise AzureError("ACS recording response has no recording ID")
+        return result.recording_id, result.recording_state == RecordingState.ACTIVE
 
     async def submit_transfer(
         self, connection_id: str, target: CommunicationIdentifier, operation_context: str

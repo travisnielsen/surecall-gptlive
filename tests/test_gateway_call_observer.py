@@ -14,11 +14,12 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from gateway.call_context import CustomerAddress
+from gateway.call_context import CustomerAddress, OpenOrder
 from gateway.call_observer import (
     CallObserver,
     CallObserverError,
     CallObserverFailureReason,
+    DuplicateComparison,
     ObservationBatch,
     ObservationInput,
     WorkflowContext,
@@ -67,6 +68,23 @@ def text_result(fields):
     return result([{"type": "output_text", "text": json.dumps(fields), "annotations": []}])
 
 
+def comparison(description, order, decision="same_issue"):
+    return DuplicateComparison(
+        order_id=order.order_id, decision=decision,
+        reason="Both descriptions report the same fault." if decision == "same_issue"
+        else "The reported fault details differ or are insufficient.",
+    )
+
+
+def question_assessment(kind, *, complete=True, safety_coverage=None):
+    return {
+        "kind": kind, "complete": complete,
+        "safety_coverage": safety_coverage if safety_coverage is not None else (
+            ["entrapment", "injury", "immediate_danger"] if kind == "safety" else []
+        ),
+    }
+
+
 @asynccontextmanager
 async def interpreter(handler, **kwargs):
     async with (
@@ -92,6 +110,195 @@ class GatewayCallObserverTests(unittest.IsolatedAsyncioTestCase):
             utterance="The light is broken. Nobody is trapped or hurt.",
         ))
 
+    async def test_semantic_safety_question_accepts_variations_and_fragmented_speech(self):
+        for fragments in (
+            ("Before we continue with this elevator, is anyone trapped, hurt, or in danger?",),
+            ("Can everyone get out safely? Is anybody injured or facing an immediate risk?",),
+            ("Is anyone unable to leave? ", "Any injuries or immediate danger?"),
+        ):
+            with self.subTest(fragments=fragments):
+                questions = tuple(
+                    ConversationEntry(
+                        "assistant", f"q-{index}", (f"q-{index}",), text,
+                        1, 3, 2, index * 20, index * 20 + 10,
+                    )
+                    for index, text in enumerate(fragments)
+                )
+                reply = ConversationEntry(
+                    "caller", "reply", self.source.transcript_event_ids, "No", 1, 3, 2, 100, 110,
+                )
+                source = replace(
+                    self.source, utterance=reply.text, conversation=(*questions, reply),
+                    expected_answer=None,
+                )
+                fields = observation(
+                    intent=None, issue_description=None, safety="no_danger",
+                    safety_evidence="No", question_assessment=question_assessment("safety"),
+                    question_event_ids=[entry.event_ids[0] for entry in questions],
+                    answer_event_ids=list(reply.event_ids),
+                )
+                async with interpreter(lambda _, fields=fields: text_result(fields)) as client:
+                    observed = await client.interpret(source)
+                self.assertEqual(observed.observation.safety, "no_danger")
+                self.assertEqual(observed.question_end_ms, questions[-1].end_ms)
+                self.assertEqual(observed.answer_start_ms, 100)
+
+    async def test_partial_safety_or_wrong_question_kind_does_not_authorize_an_answer(self):
+        question = ConversationEntry(
+            "assistant", "q", ("question",), "Can everyone get out?", 1, 3, 2, 0, 50,
+        )
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "No; the doors are stuck open.",
+            1, 3, 2, 100, 110,
+        )
+        source = replace(self.source, utterance=reply.text, conversation=(question, reply))
+        for assessment in (
+            question_assessment("safety", safety_coverage=["entrapment"]),
+            question_assessment("safety", complete=False),
+            question_assessment("sms"),
+            {"kind": "invented"},
+        ):
+            with self.subTest(assessment=assessment):
+                fields = observation(
+                    intent=None, issue_description="Doors stuck open", safety="no_danger",
+                    safety_evidence="No", question_assessment=assessment,
+                    question_event_ids=["question"], answer_event_ids=list(reply.event_ids),
+                )
+                async with interpreter(lambda _, fields=fields: text_result(fields)) as client:
+                    observed = await client.interpret(source)
+                self.assertEqual(observed.observation.issue_description, "Doors stuck open")
+                self.assertEqual(observed.observation.safety, "unknown")
+
+    async def test_question_assessment_cannot_use_stale_or_late_speech(self):
+        question = ConversationEntry(
+            "assistant", "q", ("question",), "Any entrapment, injury or immediate risk?",
+            1, 3, 2, 0, 50,
+        )
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "No", 1, 3, 2, 100, 110,
+        )
+        for changed in (
+            replace(question, generation=0), replace(question, issue_revision=1),
+            replace(question, end_ms=100), replace(question, workflow_revision=1),
+        ):
+            with self.subTest(question=changed):
+                source = replace(
+                    self.source, utterance=reply.text, conversation=(changed, reply),
+                    request_revision=2,
+                )
+                fields = observation(
+                    intent=None, issue_description=None, safety="no_danger",
+                    safety_evidence="No", question_assessment=question_assessment("safety"),
+                    question_event_ids=["question"], answer_event_ids=list(reply.event_ids),
+                )
+                async with interpreter(lambda _, fields=fields: text_result(fields)) as client:
+                    with self.assertRaises(CallObserverError):
+                        await client.interpret(source)
+
+    async def test_bad_question_provenance_preserves_issue_update_but_not_clearance(self):
+        question = ConversationEntry(
+            "assistant", "q", ("question",), "Anyone trapped, injured or in danger?",
+            1, 3, 2, 0, 50,
+        )
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "No; the doors are stuck open.",
+            1, 3, 2, 100, 110,
+        )
+        source = replace(self.source, utterance=reply.text, conversation=(question, reply))
+        fields = observation(
+            intent=None, issue_description="Doors stuck open", safety="no_danger",
+            safety_evidence="No", question_assessment=question_assessment("safety"),
+            question_event_ids=["invented"], answer_event_ids=list(reply.event_ids),
+        )
+        async with interpreter(lambda _: text_result(fields)) as client:
+            with self.assertLogs("gateway.call_observer", "WARNING"):
+                observed = await client.interpret(source)
+        self.assertEqual(observed.observation.issue_description, "Doors stuck open")
+        self.assertEqual(observed.observation.safety, "unknown")
+        self.assertIsNone(observed.observation.question_assessment)
+        self.assertEqual(observed.question_event_ids, ())
+
+    async def test_duplicate_verification_is_focused_and_independent(self):
+        description = "Elevator doors stuck open"
+        orders = (OpenOrder("OP-1", "Elevator light broken", "OPEN"),)
+        different = comparison(description, orders[0], "different_issue")
+        requests = []
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return result([{
+                "type": "output_text", "text": json.dumps({
+                    "comparisons": [different.model_dump()],
+                }), "annotations": [],
+            }])
+
+        async with interpreter(handler, model="observer-model") as client:
+            self.assertEqual(await client.verify_duplicates(description, orders), (different,))
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual(request["model"], "observer-model")
+        self.assertFalse(request["store"])
+        self.assertNotIn("agent_reference", request)
+        self.assertEqual(json.loads(request["input"]), {
+            "reported_issue": description,
+            "orders": [{"order_id": "OP-1", "description": "Elevator light broken"}],
+        })
+        self.assertTrue(request["text"]["format"]["strict"])
+
+    async def test_duplicate_verifier_rejects_unavailable_or_ungrounded_results(self):
+        orders = (OpenOrder("OP-1", "Broken light", "OPEN"),)
+        item = comparison("Broken light", orders[0]).model_dump()
+        bad_results = (
+            {"comparisons": []},
+            {"comparisons": [item, item]},
+            {"comparisons": [{**item, "order_id": "unknown"}]},
+            {"comparisons": [{**item, "reason": " "}]},
+            {"comparisons": [{**item, "decision": "invalid"}]},
+        )
+        for fields in bad_results:
+            with self.subTest(fields=fields):
+                async with interpreter(lambda _, fields=fields: result([{
+                    "type": "output_text", "text": json.dumps(fields), "annotations": [],
+                }]), model="observer-model") as client:
+                    with self.assertLogs("gateway.call_observer", "WARNING"):
+                        with self.assertRaises(CallObserverError):
+                            await client.verify_duplicates("Broken light", orders)
+        async with interpreter(lambda _: None) as client:
+            with self.assertRaises(CallObserverError):
+                await client.verify_duplicates("Broken light", orders)
+        async with interpreter(
+            lambda _: httpx2.Response(503, json={"error": {"message": "unavailable"}}),
+            model="observer-model",
+        ) as client:
+            with self.assertLogs("gateway.call_observer", "WARNING"):
+                with self.assertRaises(CallObserverError):
+                    await client.verify_duplicates("Broken light", orders)
+
+    async def test_duplicate_verifier_rejects_incomplete_json_and_timeout(self):
+        orders = (OpenOrder("OP-1", "Broken light", "OPEN"),)
+        for response in (
+            result([], status="incomplete"),
+            result([{"type": "output_text", "text": "not json", "annotations": []}]),
+        ):
+            with self.subTest(response=response):
+                async with interpreter(
+                    lambda _, response=response: response, model="observer-model",
+                ) as client:
+                    with self.assertLogs("gateway.call_observer", "WARNING"):
+                        with self.assertRaises(CallObserverError):
+                            await client.verify_duplicates("Broken light", orders)
+
+        async def slow_response(_):
+            await asyncio.sleep(1)
+            return result([])
+
+        async with interpreter(
+            slow_response, model="observer-model", timeout=0.01,
+        ) as client:
+            with self.assertLogs("gateway.call_observer", "WARNING"):
+                with self.assertRaises(CallObserverError):
+                    await client.verify_duplicates("Broken light", orders)
+
     async def test_warm_up_uses_the_pinned_agent_and_tolerates_service_failure(self):
         requests = []
 
@@ -105,6 +312,29 @@ class GatewayCallObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0]["agent_reference"]["name"], "policy")
         self.assertFalse(requests[0]["store"])
         self.assertEqual(json.loads(requests[0]["input"])["fresh_episodes"], [])
+
+    async def test_farewell_check_asks_the_observer_model_and_tolerates_failure(self):
+        requests = []
+        responses = [
+            result([{
+                "type": "output_text", "text": '{"said_goodbye": true}', "annotations": [],
+            }]),
+            httpx2.Response(503, json={"error": {"message": "unavailable"}}),
+        ]
+
+        def handler(request):
+            requests.append(json.loads(request.content))
+            return responses.pop(0)
+
+        turns = (("assistant", "Tot ziens!"),)
+        async with interpreter(handler) as client:
+            self.assertFalse(await client.said_goodbye(turns))
+        async with interpreter(handler, model="observer-model") as client:
+            self.assertTrue(await client.said_goodbye(turns))
+            with self.assertLogs("gateway.call_observer", "WARNING"):
+                self.assertFalse(await client.said_goodbye(turns))
+        self.assertEqual(requests[0]["model"], "observer-model")
+        self.assertNotIn("agent_reference", requests[0])
 
     async def test_native_request_compares_private_address_in_one_inference(self):
         text = "Status at one hundred Oak St"
@@ -281,6 +511,29 @@ class GatewayCallObserverTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(
                             error.exception.reason, CallObserverFailureReason.QUESTION_PROVENANCE,
                         )
+
+    async def test_close_survives_an_unsupported_safety_clearance(self):
+        # The observer echoed the earlier safety answer on the caller's closing turn.
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "That was it. Thanks.",
+            1, 3, 2, 100, 150,
+        )
+        source = replace(
+            self.source, utterance=reply.text, expected_answer="close", conversation=(reply,),
+        )
+        for evidence in (None, "No."):
+            with self.subTest(evidence=evidence):
+                fields = observation(
+                    intent=None, issue_description=None, close_decision="finish",
+                    consecutive_off_topic_turns=0, question_event_ids=[],
+                    close_basis="explicit", close_evidence=reply.text,
+                    answer_event_ids=list(reply.event_ids),
+                    safety="no_danger", safety_evidence=evidence,
+                )
+                async with interpreter(lambda _, fields=fields: text_result(fields)) as client:
+                    result = await client.interpret(source)
+                self.assertEqual(result.observation.close_decision, "finish")
+                self.assertEqual(result.observation.safety, "unknown")
 
     async def test_closing_quote_allows_punctuation_spacing_without_changing_words(self):
         for text, valid in (
@@ -486,12 +739,13 @@ class GatewayCallObserverTests(unittest.IsolatedAsyncioTestCase):
 
     def test_contextual_short_answer_rules_are_explicit(self):
         path = Path(__file__).resolve().parents[1] / "voice/call-observer.yaml"
-        instructions = path.read_text()
+        instructions = " ".join(path.read_text().split())
         for phrase in (
-            'safety: "No" or "No." means no_danger',
-            'review: "No" or "No." means the description is approved',
-            'sms: "Yes" or "Yes." means accept text updates',
-            "A clear refusal of further help",
+            "Read a short answer against the question actually asked",
+            'asked whether to change anything, "No" approves and "Yes" means change',
+            'Asked whether the summary is correct or right, "Yes" approves',
+            "sms: agreeing to the offer means accept, refusing means decline",
+            "clearly refuses further help",
         ):
             self.assertIn(phrase, instructions)
 
@@ -613,6 +867,95 @@ class GatewayCallObserverTests(unittest.IsolatedAsyncioTestCase):
                 ) as client:
                     with self.assertRaisesRegex(CallObserverError, "issue description"):
                         await client.interpret(self.source)
+
+    async def test_safety_recheck_recommendation_is_separate_from_a_safety_answer(self):
+        update = "The lights don't come on"
+        source = with_caller(replace(
+            self.source, utterance=update,
+            current_issue_description="Elevator lights flickering",
+            workflow_context=WorkflowContext("intake", True, True, False, False),
+        ))
+        for recommendation in (False, True, None):
+            with self.subTest(recommendation=recommendation):
+                fields = observation(
+                    intent=None, issue_description="Elevator lights do not come on",
+                    consecutive_off_topic_turns=0, safety_recheck_required=recommendation,
+                    safety_recheck_evidence=update if recommendation is not None else None,
+                )
+                async with interpreter(lambda request, fields=fields: text_result(fields)) as client:
+                    result = await client.interpret(source)
+                self.assertIs(result.observation.safety_recheck_required, recommendation)
+                self.assertEqual(result.observation.safety, "unknown")
+
+    async def test_no_recheck_recommendation_requires_prior_clearance_and_fresh_evidence(self):
+        update = "The lights don't come on"
+        source = with_caller(replace(
+            self.source, utterance=update,
+            current_issue_description="Elevator lights flickering",
+            workflow_context=WorkflowContext("intake", True, True, False, False),
+        ))
+        fields = observation(
+            intent=None, issue_description="Elevator lights do not come on",
+            consecutive_off_topic_turns=0, safety_recheck_required=False,
+            safety_recheck_evidence=update,
+        )
+        for context, evidence in (
+            (None, update),
+            (WorkflowContext("intake", True, False, False, False), update),
+            (source.workflow_context, None),
+            (source.workflow_context, "invented evidence"),
+        ):
+            with self.subTest(context=context, evidence=evidence):
+                async with interpreter(lambda request, evidence=evidence: text_result({
+                    **fields, "safety_recheck_evidence": evidence,
+                })) as client:
+                    observed = await client.interpret(replace(source, workflow_context=context))
+                self.assertEqual(observed.observation.issue_description, fields["issue_description"])
+                self.assertIsNone(observed.observation.safety_recheck_required)
+                self.assertIsNone(observed.observation.safety_recheck_evidence)
+
+    async def test_reported_danger_overrides_no_recheck_recommendation(self):
+        source = with_caller(replace(
+            self.source, utterance="There is smoke",
+            current_issue_description="Elevator moving slowly",
+            workflow_context=WorkflowContext("intake", True, True, False, False),
+        ))
+        fields = observation(
+            intent=None, issue_description="Elevator moving slowly with smoke",
+            safety="danger", safety_evidence="smoke", consecutive_off_topic_turns=0,
+            safety_recheck_required=False, safety_recheck_evidence="smoke",
+        )
+        async with interpreter(lambda request: text_result(fields)) as client:
+            result = await client.interpret(source)
+        self.assertEqual(result.hazard_evidence, "smoke")
+        self.assertEqual(result.observation.safety, "danger")
+        self.assertIsNone(result.observation.safety_recheck_required)
+
+    async def test_invalid_recheck_recommendation_does_not_discard_valid_safety_answer(self):
+        reply = ConversationEntry(
+            "caller", "reply", self.source.transcript_event_ids, "No.", 1, 3, 2, 100, 110,
+        )
+        question = ConversationEntry(
+            "assistant", "q", ("question",), "Anyone trapped, injured or in immediate danger?",
+            1, 3, 2, 0, 50,
+        )
+        source = replace(
+            self.source, utterance=reply.text, conversation=(question, reply),
+            workflow_context=WorkflowContext("intake", True, False, False, False),
+            current_issue_description="Doors stuck open", expected_answer="safety",
+        )
+        fields = observation(
+            intent=None, issue_description=None, safety="no_danger", safety_evidence="No.",
+            safety_recheck_required=False, safety_recheck_evidence=None,
+            question_assessment=question_assessment("safety"),
+            question_event_ids=["question"], answer_event_ids=list(reply.event_ids),
+        )
+        async with interpreter(lambda _: text_result(fields)) as client:
+            observed = await client.interpret(source)
+        self.assertEqual(observed.observation.safety, "no_danger")
+        self.assertIsNone(observed.observation.safety_recheck_required)
+        self.assertEqual(observed.question_end_ms, 50)
+        self.assertEqual(observed.answer_start_ms, 100)
 
     async def test_result_preserves_source_and_uses_pinned_project_request(self):
         def handle(request):
@@ -779,7 +1122,7 @@ class GatewayCallObserverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(spans), 1)
             self.assertEqual(spans[0].attributes["app.outcome"], "success")
             self.assertEqual(
-                spans[0].attributes["app.schema.version"], "call-observation/v4"
+                spans[0].attributes["app.schema.version"], "call-observation/v8"
             )
             self.assertNotIn(test_source.utterance, str(spans[0].attributes))
             self.assertNotIn("Wacker", str(spans[0].attributes))

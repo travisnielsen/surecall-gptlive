@@ -188,6 +188,7 @@ resource "azurerm_container_app" "gateway" {
           GATEWAY_MAX_CALLS           = "1"
           GATEWAY_LOG_LEVEL           = var.gateway_log_level
           GATEWAY_EXPORT_LOGS         = tostring(var.gateway_export_logs)
+          GATEWAY_RECORD_CALLS        = tostring(var.gateway_record_calls)
           ACS_RESOURCE_ID             = azurerm_communication_service.main.id
           ACS_AUTH_AUDIENCE           = data.azapi_resource.gateway_acs[0].output.properties.immutableResourceId
           ACS_TARGET_RAW_ID           = var.gateway_target_raw_id
@@ -302,6 +303,34 @@ resource "azurerm_eventgrid_system_topic_event_subscription" "gateway" {
 
   depends_on = [
     terraform_data.gateway_subscription_guard,
+    azuread_app_role_assignment.gateway_eventgrid,
+    azuread_app_role_assignment.gateway_eventgrid_writer,
+  ]
+}
+
+resource "azurerm_eventgrid_system_topic_event_subscription" "gateway_recording" {
+  count = var.gateway_record_calls ? length(azurerm_eventgrid_system_topic_event_subscription.gateway) : 0
+
+  name                  = "gateway-recording-file"
+  resource_group_name   = azurerm_resource_group.main.name
+  system_topic          = azurerm_eventgrid_system_topic.acs.name
+  event_delivery_schema = "EventGridSchema"
+  included_event_types  = ["Microsoft.Communication.RecordingFileStatusUpdated"]
+
+  webhook_endpoint {
+    url                               = azurerm_eventgrid_system_topic_event_subscription.gateway[0].webhook_endpoint[0].url
+    active_directory_tenant_id        = data.azuread_client_config.backend.tenant_id
+    active_directory_app_id_or_uri    = azuread_application.gateway_webhook[0].client_id
+    max_events_per_batch              = 1
+    preferred_batch_size_in_kilobytes = 64
+  }
+
+  retry_policy {
+    max_delivery_attempts = 10
+    event_time_to_live    = 60
+  }
+
+  depends_on = [
     azuread_app_role_assignment.gateway_eventgrid,
     azuread_app_role_assignment.gateway_eventgrid_writer,
   ]

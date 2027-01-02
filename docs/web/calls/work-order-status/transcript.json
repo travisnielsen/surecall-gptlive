@@ -1,0 +1,50 @@
+[
+  {
+    "speaker": "caller",
+    "text": "Hi, I’m calling to check the status of an open work order."
+  },
+  {
+    "speaker": "agent",
+    "text": "Sure. What's the service address, including the street number and street name?"
+  },
+  {
+    "speaker": "caller",
+    "text": "The service address is 150 Main Street, Chicago."
+  },
+  {
+    "speaker": "agent",
+    "text": "Thanks, I'll look that up for you."
+  },
+  {
+    "speaker": "agent",
+    "text": "For 150 Main Street, the work order for the broken elevator light is in progress and was last updated today. Parts have been ordered with an estimate of one week, and on-site repair is expected in two weeks."
+  },
+  {
+    "speaker": "agent",
+    "text": "Is there anything else I can help you with?"
+  },
+  {
+    "speaker": "caller",
+    "text": "Yes, could you tell me when the work order was created?"
+  },
+  {
+    "speaker": "agent",
+    "text": "It was created today, January 1st. Anything else I can help with?"
+  },
+  {
+    "speaker": "caller",
+    "text": "Yes—do I have any other work orders open currently?"
+  },
+  {
+    "speaker": "agent",
+    "text": "No, there aren't any other open work orders. Is there anything more I can help with?"
+  },
+  {
+    "speaker": "caller",
+    "text": "No, that was it. Thanks for your help."
+  },
+  {
+    "speaker": "agent",
+    "text": "You're welcome. Thank you for calling Contoso. Have a nice day."
+  }
+]

@@ -227,6 +227,34 @@ run "gateway_subscription_routes_only_the_configured_target" {
     )
     error_message = "The subscription must deliver only the configured ACS target to the authenticated gateway webhook."
   }
+
+  assert {
+    condition     = length(azurerm_eventgrid_system_topic_event_subscription.gateway_recording) == 0
+    error_message = "Call recording must be off unless explicitly enabled."
+  }
+}
+
+run "gateway_recording_delivers_finished_files_to_the_gateway" {
+  command = plan
+
+  variables {
+    enable_gateway                     = true
+    enable_gateway_webhook_identity    = true
+    enable_gateway_event_subscription  = true
+    gateway_record_calls               = true
+    gateway_eventgrid_writer_object_id = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    gateway_webhook_origin             = "https://example.use.devtunnels.ms/"
+  }
+
+  assert {
+    condition = (
+      toset(azurerm_eventgrid_system_topic_event_subscription.gateway_recording[0].included_event_types) == toset(["Microsoft.Communication.RecordingFileStatusUpdated"]) &&
+      azurerm_eventgrid_system_topic_event_subscription.gateway_recording[0].webhook_endpoint[0].url == "https://example.use.devtunnels.ms/events" &&
+      azurerm_eventgrid_system_topic_event_subscription.gateway_recording[0].webhook_endpoint[0].active_directory_app_id_or_uri == azuread_application.gateway_webhook[0].client_id &&
+      one([for env in azurerm_container_app.gateway[0].template[0].container[0].env : env.value if env.name == "GATEWAY_RECORD_CALLS"]) == "true"
+    )
+    error_message = "Recording must be enabled on the gateway and report files to its authenticated webhook."
+  }
 }
 
 run "gateway_subscription_can_route_to_local_tunnel" {
@@ -454,7 +482,7 @@ run "gateway_mcp_identity" {
     condition = (
       azapi_data_plane_resource.gateway_voice_agent[0].name == "voice-assistant" &&
       azapi_data_plane_resource.gateway_voice_agent[0].body.definition.delegation.type == "client" &&
-      azapi_data_plane_resource.gateway_voice_agent[0].body.definition.store == false &&
+      azapi_data_plane_resource.gateway_voice_agent[0].body.definition.store == local.gateway_voice_config.store &&
       azapi_data_plane_resource.gateway_voice_agent[0].body.definition.greeting == local.gateway_voice_config.greeting &&
       azapi_data_plane_resource.gateway_voice_agent[0].body.definition.structured_inputs == local.gateway_voice_config.structured_inputs &&
       length(azurerm_eventgrid_system_topic_event_subscription.gateway) == 0 &&

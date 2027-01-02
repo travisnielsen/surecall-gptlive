@@ -21,6 +21,14 @@ under `artifacts/`. The publisher keeps only caller/agent transcript text, the a
 mapping, delegation timing/status, and a 1,400-point-per-channel waveform summary. It omits
 internal call/session IDs and raw trace content.
 
+With `--include-delegation-details`, it also publishes recorded gateway actions and the
+`thinking`/`commentary` response content captured by GPT-Live. Review this content for public
+access: it can include demo addresses, order details and agent guidance. This is not model
+reasoning or a full WebSocket message. Fields other than response type/content are omitted.
+It also publishes the call observer's findings for each delegation (checkpoint, request, address,
+issue, safety and the caller's answers), without event or turn IDs or evidence quotes.
+Actions and responses are joined by exact delegation ID; unavailable details are not inferred.
+
 To show gateway delegation processing time, fetch the call's trace spans into a private file:
 
 ```bash
@@ -28,7 +36,7 @@ uv run --no-project .github/skills/call-analysis/scripts/call_timeline.py <trace
 ```
 
 The raw trace JSON can contain transcript and other call content. Keep it under `.private/`; the
-publisher extracts only the start, duration and outcome of `gateway.delegation` spans. It places
+publisher extracts the start, duration and outcome of `gateway.delegation` spans by default. It places
 them using `recording_started_at_utc` from `recording_references.json`; voice agent media offsets
 drift from the recording and are not used. A call without gateway spans gets no markers.
 
@@ -45,6 +53,7 @@ uv run --no-project .github/skills/publish-call/scripts/publish_call.py \
   --description "Short public summary" \
   --trace-json .private/call-data/trace-spans.json \
   --compress-mp3 \
+  --include-delegation-details \
   --confirm-public
 ```
 
@@ -54,6 +63,10 @@ FFmpeg with the `libmp3lame` encoder (must be on `PATH`) to publish a 96 kbps MP
 source WAV, preserving its channel count. Without the flag, the WAV is published unchanged. FFmpeg
 is an optional system dependency, not a Python package dependency.
 `--confirm-public` is required because the output is public.
+Omit `--include-delegation-details` to publish timing/status only.
+
+Use `--trim-start <seconds>` to cut a ringback tone or silence from the start of the published
+recording. Gateway markers move with it; the evidence files are not changed.
 
 The script adds minimized assets, including `waveform.json`, under `docs/web/calls/<call-id>/` and
 registers the call in `docs/web/calls/index.json`. The page uses this summary to render the waveform

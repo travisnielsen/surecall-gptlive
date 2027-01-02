@@ -79,6 +79,25 @@ class IntakeDraftTests(unittest.TestCase):
             self.draft.choose_text_updates(self.revision, sequence=8, accept=True)
         self.assertFalse(self.draft.snapshot.text_updates)
 
+    def test_preserving_safety_keeps_provenance_but_invalidates_other_gates(self):
+        self.clear_safety()
+        self.draft.record_duplicate(self.revision, DuplicateResult.CLEAR)
+        self.draft.review_observed(self.revision, sequence=5)
+        self.draft.approve(self.revision, sequence=6)
+        self.draft.update_description("Elevator light does not come on", preserve_safety=True)
+        snapshot = self.draft.snapshot
+        self.assertTrue(snapshot.safety_cleared)
+        self.assertEqual(snapshot.safety_question_sequence, 3)
+        self.assertEqual(snapshot.safety_answer_sequence, 4)
+        self.assertFalse(snapshot.approved)
+        self.assertEqual(snapshot.duplicate, DuplicateResult.UNKNOWN)
+
+    def test_preserving_safety_cannot_create_clearance(self):
+        with self.assertRaisesRegex(ValueError, "no prior safety clearance"):
+            self.draft.update_description("Light does not come on", preserve_safety=True)
+        self.assertFalse(self.draft.snapshot.safety_cleared)
+        self.assertEqual(self.draft.snapshot.issue_revision, self.revision)
+
     def test_hazard_latches_and_blocks_later_actions(self):
         self.clear_safety()
         self.draft.report_hazard()

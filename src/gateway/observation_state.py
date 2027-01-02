@@ -44,6 +44,7 @@ class ObservedTurn:
     close_basis: str | None = None
     question_event_ids: tuple[str, ...] = ()
     question_end_ms: int | None = None
+    workflow_phase: str | None = None
 
 
 class ObservationState:
@@ -148,6 +149,7 @@ class ObservationState:
                 turn.close_basis,
                 turn.question_event_ids,
                 turn.question_end_ms,
+                turn.workflow_phase,
             )
             for turn in self._turns
         )
@@ -235,6 +237,7 @@ class ObservationState:
             result.close_basis,
             result.question_event_ids,
             result.question_end_ms,
+            result.source.workflow_context.phase if result.source.workflow_context else None,
         )
         if self._address_handler is not None and (
             observation.street_number or observation.street_name or observation.city

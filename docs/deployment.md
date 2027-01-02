@@ -178,6 +178,22 @@ Local log export also needs `APPLICATIONINSIGHTS_CONNECTION_STRING`. Logs can
 contain call identifiers. `GATEWAY_LOG_CALLER_ID=true` also logs the
 last four digits of caller numbers.
 
+## Call recording
+
+Set `gateway_record_calls = true` (off by default; local: `GATEWAY_RECORD_CALLS`)
+and deploy. The gateway then waits for ACS to report the call connected, starts
+recording it, and holds the greeting until a `RecordingStateChanged` callback says
+recording is active. It waits at most 8 seconds in total; if recording fails, the
+call continues unrecorded. A second Event Grid subscription on the ACS system topic
+reports the finished file, and the gateway logs its download address. ACS deletes
+the file after 24 hours; no storage account is used. Recording continues after a
+transfer until the call ends.
+
+To download it, keep `gateway_export_logs = true` and follow
+[the call-analysis skill](../.github/skills/call-analysis/SKILL.md#download-the-acs-recording).
+Your Azure CLI sign-in needs access to the ACS resource, such as
+**Communication and Email Service Owner**.
+
 ## Troubleshooting
 
 | Symptom | Check |

@@ -2,6 +2,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from starlette.websockets import WebSocketDisconnect
 
 from gateway.app import GatewaySettings, create_app
+from gateway.calls import CallRegistry
 from gateway.telemetry import GatewayTelemetry
 
 
@@ -132,6 +134,42 @@ class GatewayAppTests(unittest.TestCase):
         finally:
             provider.shutdown()
 
+    def test_recording_event_is_logged_without_answering_a_call(self):
+        event = {
+            "topic": "/subscriptions/test/acs",
+            "eventType": "Microsoft.Communication.RecordingFileStatusUpdated",
+            "subject": "/recording/call/c/serverCallId/s/recordingId/recording-1",
+            "data": {
+                "recordingStorageInfo": {
+                    "recordingChunks": [{"contentLocation": "https://a.asm.skype.com/content"}]
+                }
+            },
+        }
+        with self.assertLogs("gateway", "INFO") as logs:
+            self.assertEqual(self.incoming(event).status_code, 200)
+        self.assertIn("content=https://a.asm.skype.com/content", logs.output[0])
+        self.assertEqual(self.incoming({**event, "topic": "/other"}).status_code, 400)
+        self.assertFalse(self.acs.answers)
+
+    def test_recording_state_callback_is_accepted_during_and_after_the_call(self):
+        self.assertEqual(self.incoming().status_code, 200)
+        callback_path = urlsplit(self.acs.answers[0][1]).path
+
+        def post(path):
+            return self.client.post(
+                path,
+                json=[{
+                    "type": "Microsoft.Communication.RecordingStateChanged",
+                    "data": {"callConnectionId": "connection-1", "state": "active"},
+                }],
+                headers={"authorization": "Bearer acs"},
+            )
+
+        with self.assertLogs("gateway", "INFO") as logs:
+            self.assertEqual(post(callback_path).status_code, 200)
+        self.assertIn("state=active", logs.output[-1])
+        self.assertEqual(post("/callbacks/ended-call").status_code, 200)
+
     def test_unexpected_and_stale_events_are_not_answered(self):
         for event in (
             {**self.event, "topic": "/other"},
@@ -168,12 +206,21 @@ class GatewayAppTests(unittest.TestCase):
             ).status_code,
             404,
         )
-        self.assertEqual(
-            self.client.post(
-                callback_path, json=event, headers={"authorization": "Bearer acs"}
-            ).status_code,
-            200,
-        )
+        matched = []
+        match = CallRegistry.match
+
+        async def spy(*args, **kwargs):
+            matched.append(await match(*args, **kwargs))
+            return matched[-1]
+
+        with patch.object(CallRegistry, "match", spy):
+            self.assertEqual(
+                self.client.post(
+                    callback_path, json=event, headers={"authorization": "Bearer acs"}
+                ).status_code,
+                200,
+            )
+        self.assertTrue(matched[0].connected.is_set())
         with self.assertLogs("gateway", level="WARNING") as logs:
             with self.assertRaises(WebSocketDisconnect):
                 with self.client.websocket_connect(media_path):

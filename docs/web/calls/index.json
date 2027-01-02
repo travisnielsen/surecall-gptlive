@@ -2,14 +2,34 @@
   "schema_version": 1,
   "calls": [
     {
-      "id": "new-work-order",
-      "title": "New work order",
+      "id": "new-issue-intake",
+      "title": "New issue intake",
       "description": "Report a new issue, safety check, and order creation.",
-      "recording": "calls/new-work-order/recording.mp3",
-      "transcript": "calls/new-work-order/transcript.json",
-      "recording_references": "calls/new-work-order/recording_references.json",
-      "timeline": "calls/new-work-order/call-timeline.json",
-      "waveform": "calls/new-work-order/waveform.json"
+      "recording": "calls/new-issue-intake/recording.mp3",
+      "transcript": "calls/new-issue-intake/transcript.json",
+      "recording_references": "calls/new-issue-intake/recording_references.json",
+      "timeline": "calls/new-issue-intake/call-timeline.json",
+      "waveform": "calls/new-issue-intake/waveform.json"
+    },
+    {
+      "id": "work-order-status",
+      "title": "Work order status",
+      "description": "Check an open work order and ask follow-up questions.",
+      "recording": "calls/work-order-status/recording.mp3",
+      "transcript": "calls/work-order-status/transcript.json",
+      "recording_references": "calls/work-order-status/recording_references.json",
+      "timeline": "calls/work-order-status/call-timeline.json",
+      "waveform": "calls/work-order-status/waveform.json"
+    },
+    {
+      "id": "new-issue-updates",
+      "title": "New issue with description update",
+      "description": "New issue intake with description updates, a second safety check, and a text update request.",
+      "recording": "calls/new-issue-updates/recording.mp3",
+      "transcript": "calls/new-issue-updates/transcript.json",
+      "recording_references": "calls/new-issue-updates/recording_references.json",
+      "timeline": "calls/new-issue-updates/call-timeline.json",
+      "waveform": "calls/new-issue-updates/waveform.json"
     }
   ]
 }

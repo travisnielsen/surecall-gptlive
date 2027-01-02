@@ -73,3 +73,17 @@ timeline lines that show it, separate observed facts from hypotheses, and note a
 
 Voice and observer spans contain demo transcripts and addresses. Do not copy them into committed
 files.
+
+## Download the ACS recording
+
+Needs `gateway_record_calls = true` and `gateway_export_logs = true`. Run within 24 hours of the
+call, a few minutes after it ends:
+
+```bash
+uv run python .github/skills/call-analysis/scripts/download_recording.py [call ID]
+```
+
+Without a call ID it takes the newest recording. Files go to `.private/call-data/recordings/`:
+an unmixed 16 kHz WAV (one channel per participant) and its metadata JSON, which says which
+channel is which. The recording is made where the gateway's audio meets ACS, so the caller's
+network delay is not in it: pauses the caller hears may be slightly longer.

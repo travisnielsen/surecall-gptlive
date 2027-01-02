@@ -23,6 +23,9 @@ from .workflow_runtime import TERMINAL_PROMPTS, WorkflowRuntime
 
 logger = logging.getLogger("gateway")
 
+_INTERRUPTED_CLOSE_QUIET_SECONDS = 5.0
+_SPOKEN_CLOSE_QUIET_SECONDS = 1.5
+
 
 def _min_voiced_ms(prompt: str) -> float:
     # A conservative floor on voiced audio, well under natural speech at any usual pace.
@@ -60,6 +63,8 @@ def create_workflow_runtime(
         on_normal_close=actions.normal_close,
         on_requested_transfer=actions.requested_transfer,
         order_context=order_context,
+        farewell_judge=getattr(interpreter, "said_goodbye", None),
+        duplicate_verifier=getattr(interpreter, "verify_duplicates", None),
     )
     actions.runtime = runtime
     return runtime
@@ -251,9 +256,12 @@ class WorkflowActions:
         limit = 3 * self._announcement_timeout
         try:
             end_ms: int | None = None
+            spoken_already = False
             try:
                 async with asyncio.timeout(limit):
-                    await runtime.announce_terminal(directive, expected, timeout=limit)
+                    spoken_already = await runtime.announce_terminal(
+                        directive, expected, timeout=limit
+                    )
             except TimeoutError:
                 logger.warning("Terminal announcement was not confirmed; waiting for its audio")
             else:
@@ -264,11 +272,19 @@ class WorkflowActions:
                     or current.disposition is not expected.disposition
                 ):
                     return False
-                if self._playback is not None:
+                if self._playback is not None and not spoken_already:
                     end_ms = runtime.terminal_end_ms
                     if end_ms is None:
                         raise ValueError("terminal announcement has no output boundary")
-            if self._playback is not None and generation is not None:
+            if spoken_already and self._playback is not None:
+                # The farewell began before this check, so wait for its audio to finish.
+                async with asyncio.timeout(limit):
+                    if not await self._playback.wait_for_quiet(
+                        _SPOKEN_CLOSE_QUIET_SECONDS,
+                        lambda: allowed() and not self._call.closed.is_set(),
+                    ):
+                        return False
+            elif self._playback is not None and generation is not None:
                 # Generated audio can trail its transcript by many seconds.
                 await asyncio.wait_for(
                     self._playback.wait_through(
@@ -281,8 +297,17 @@ class WorkflowActions:
         except TimeoutError:
             logger.warning("Terminal playback drain timed out; checking hangup authorization")
         except PlaybackInterrupted:
-            logger.warning("Terminal announcement was interrupted; hangup deferred")
-            return False
+            if directive is Directive.TRANSFER_FAILURE:
+                logger.warning("Terminal announcement was interrupted; hangup deferred")
+                return False
+            # A "thanks" over the goodbye brings no new request, so hang up once it is quiet.
+            logger.warning("Terminal announcement was interrupted; waiting for quiet")
+            assert self._playback is not None
+            if not await self._playback.wait_for_quiet(
+                _INTERRUPTED_CLOSE_QUIET_SECONDS,
+                lambda: allowed() and not self._call.closed.is_set(),
+            ):
+                return False
         except (ConnectionClosed, OSError):
             logger.warning("Terminal announcement failed; checking hangup authorization")
         except ValueError:

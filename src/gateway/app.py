@@ -16,6 +16,12 @@ from fastapi.responses import JSONResponse
 
 from .call_control import ControlState
 from .calls import Admission, Call, CallRegistry, is_valid_caller_phone
+from .recording import (
+    RECORDING_FILE_EVENT,
+    RECORDING_STATE_EVENT,
+    log_recording_files,
+    record_state,
+)
 from .telemetry import GatewayTelemetry
 
 logger = logging.getLogger("gateway")
@@ -226,6 +232,15 @@ def create_app(
                 raise HTTPException(400, "Missing validation code")
             return JSONResponse({"validationResponse": code})
         for event in events:
+            if event.get("eventType") == RECORDING_FILE_EVENT:
+                topic = event.get("topic")
+                if (
+                    not isinstance(topic, str)
+                    or topic.casefold() != settings.acs_resource_id.casefold()
+                ):
+                    raise HTTPException(400, "Unexpected recording event")
+                log_recording_files(event)
+                continue
             data = event.get("data")
             target = data.get("to") if isinstance(data, dict) else None
             if (
@@ -379,9 +394,16 @@ def create_app(
                     code,
                     sub_code,
                 )
+            if event_type == RECORDING_STATE_EVENT:
+                # The final state arrives after the call is gone; accept it either way.
+                if call is not None:
+                    record_state(call, data if isinstance(data, dict) else {})
+                continue
             if call is None:
                 raise HTTPException(404, "Unknown call")
-            if event_type in {
+            if event_type == "Microsoft.Communication.CallConnected":
+                call.connected.set()
+            elif event_type in {
                 "Microsoft.Communication.CallDisconnected",
                 "Microsoft.Communication.AnswerFailed",
             }:

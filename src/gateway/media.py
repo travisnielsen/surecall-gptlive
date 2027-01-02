@@ -33,6 +33,8 @@ _CATCHUP_FRAME_SECONDS = 0.016
 # to the floor; draining on any queued frame inserts silence into the caller's speech.
 _CATCHUP_START_FRAMES = 5
 _CATCHUP_STOP_FRAMES = 2
+# Longest pause kept between sounds in audio queued during call startup.
+_STARTUP_QUIET_FRAMES = 10
 _PCM_BYTES_PER_MS = 48
 # Peak PCM16 amplitude above which a frame counts as speech rather than silence or noise.
 _SPEECH_PEAK = 500
@@ -121,9 +123,8 @@ class FoundryLiveConnector:
             f"{parsed.path}/agents/{quote(agent_name, safe='')}"
             "/endpoint/protocols/voice/live/sessions"
         )
-        query = urlencode(
-            {"api-version": "v1", "agent_version_override": agent_version, "store": "false"}
-        )
+        # No `store` parameter: it would override the agent definition's recording setting.
+        query = urlencode({"api-version": "v1", "agent_version_override": agent_version})
         self.url = urlunsplit(("wss", parsed.netloc, path, query, ""))
         self.credential = credential
 
@@ -338,6 +339,7 @@ class Playback:
         self._utterance_start_ms: float | None = None
         self._utterance_voiced_ms = 0.0
         self._quiet_ms = 0.0
+        self._voiced_frames = 0
 
     @property
     def generation(self) -> int:
@@ -357,6 +359,7 @@ class Playback:
                 self._utterance_voiced_ms = 0.0
             self._utterance_voiced_ms += duration
             self._quiet_ms = 0.0
+            self._voiced_frames += 1
         else:
             self._quiet_ms += duration
         self._sent_ms += duration
@@ -440,6 +443,23 @@ class Playback:
                 ),
                 (loop.time() - started) * 1000, self._generation, generation,
             )
+
+    async def wait_for_quiet(self, seconds: float, wanted: Callable[[], bool]) -> bool:
+        """Wait until neither side has spoken for `seconds`; stop if no longer wanted.
+
+        Caller speech advances the generation and agent speech sends voiced frames.
+        """
+        loop = asyncio.get_running_loop()
+        activity: tuple[int, int] | None = None
+        quiet_since = loop.time()
+        while wanted():
+            current = (self._generation, self._voiced_frames)
+            if current != activity:
+                activity, quiet_since = current, loop.time()
+            elif loop.time() - quiet_since >= seconds:
+                return True
+            await asyncio.sleep(min(0.1, seconds))
+        return False
 
     def append(self, data: bytes, start_ms: object, end_ms: object) -> None:
         if start_ms is None and end_ms is None:
@@ -578,6 +598,24 @@ class Playback:
                 self._pending = False
 
 
+def _trim_startup_silence(input_queue: asyncio.Queue[bytes]) -> int:
+    """Shorten quiet stretches in audio queued before the Live session was ready.
+
+    The backlog drains only slightly faster than real time, so dead air left in it delays
+    GPT-Live's replies well into the call. Speech is kept. Returns the frames dropped.
+    """
+    dropped = quiet = 0
+    for _ in range(input_queue.qsize()):
+        frame = input_queue.get_nowait()
+        loud = max(map(abs, memoryview(frame).cast("h")), default=0) > _SPEECH_PEAK
+        quiet = 0 if loud else quiet + 1
+        if quiet > _STARTUP_QUIET_FRAMES:
+            dropped += 1
+        else:
+            input_queue.put_nowait(frame)
+    return dropped
+
+
 class LiveMediaRelay:
     def __init__(
         self,
@@ -587,9 +625,11 @@ class LiveMediaRelay:
         ] | None = None,
         greeting_protection_seconds: float = 0,
         telemetry: GatewayTelemetry | None = None,
+        start_recording: Callable[[Call], Awaitable[None]] | None = None,
     ) -> None:
         self.connector = connector
         self.telemetry = telemetry or GatewayTelemetry()
+        self.start_recording = start_recording
         self.workflow_observer_factory = workflow_observer_factory
         self.greeting_protection_seconds = greeting_protection_seconds
 
@@ -599,6 +639,11 @@ class LiveMediaRelay:
             return
         input_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=_MAX_INPUT_FRAMES)
         ready = asyncio.Event()
+        recording = (
+            asyncio.ensure_future(self.start_recording(call))
+            if self.start_recording is not None
+            else None
+        )
 
         async def read_acs() -> None:
             non_silent_seen = False
@@ -621,6 +666,9 @@ class LiveMediaRelay:
                     await asyncio.wait_for(call.lookup_complete.wait(), timeout=_LOOKUP_WAIT)
                 except TimeoutError:
                     logger.warning("Caller lookup timed out; using generic greeting")
+            # GPT-Live greets as soon as the session opens, so record first.
+            if recording is not None:
+                await recording
             if call.closed.is_set():
                 return
             name = call.greeting_name if call.greeting_outcome == "matched" else None
@@ -650,7 +698,11 @@ class LiveMediaRelay:
                         or delegation_settings.get("type") != "client"
                     ):
                         raise RuntimeError("Foundry did not start a client-delegation session")
-                    logger.debug("Live session started: call=%s", call.diagnostic_id)
+                    logger.debug(
+                        "Live session started: call=%s conversation=%s",
+                        call.diagnostic_id,
+                        event.get("conversation_id"),
+                    )
                     buffered: list[dict[str, Any]] = []
                     if personalized:
                         assert name is not None
@@ -702,6 +754,8 @@ class LiveMediaRelay:
                 except (WebSocketDisconnect, ConnectionClosed) as error:
                     _log_disconnect(error, call.diagnostic_id)
         finally:
+            if recording is not None:
+                tasks.add(recording)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -731,6 +785,11 @@ class LiveMediaRelay:
         live_closed = asyncio.Event()
         input_frames = 0
         silence_inserted = 0
+        trimmed = _trim_startup_silence(input_queue)
+        logger.debug(
+            "Startup input audio: call=%s queued_ms=%s trimmed_ms=%s",
+            diagnostic_id, input_queue.qsize() * 20, trimmed * 20,
+        )
 
         async def send_input() -> None:
             nonlocal input_frames, silence_inserted

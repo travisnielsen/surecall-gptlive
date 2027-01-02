@@ -1,0 +1,98 @@
+[
+  {
+    "speaker": "agent",
+    "text": "Thanks for calling Contoso Elevators. I'm an AI assistant. How can I help you, Andrew?"
+  },
+  {
+    "speaker": "caller",
+    "text": "Hi, I’d like to report an issue with an elevator in my building."
+  },
+  {
+    "speaker": "agent",
+    "text": "What's the building address? The street number and street name are enough to start."
+  },
+  {
+    "speaker": "caller",
+    "text": "150 Main Street, Chicago."
+  },
+  {
+    "speaker": "agent",
+    "text": "And what's happening with the elevator?"
+  },
+  {
+    "speaker": "caller",
+    "text": "One of the lights is broken."
+  },
+  {
+    "speaker": "agent",
+    "text": "Okay, let me check that information. Before we continue, is anyone trapped, hurt, or otherwise in immediate danger?"
+  },
+  {
+    "speaker": "caller",
+    "text": "No safety issue."
+  },
+  {
+    "speaker": "agent",
+    "text": "Thanks. I'm checking the report details now."
+  },
+  {
+    "speaker": "agent",
+    "text": "I have recorded the issue as elevator light broken. Would you like to change anything?"
+  },
+  {
+    "speaker": "caller",
+    "text": "No, that’s accurate."
+  },
+  {
+    "speaker": "agent",
+    "text": "Great. I'm saving that approved description now."
+  },
+  {
+    "speaker": "agent",
+    "text": "Would you like to receive text updates about this work order?"
+  },
+  {
+    "speaker": "caller",
+    "text": "No, I’d prefer not to receive text updates."
+  },
+  {
+    "speaker": "agent",
+    "text": "Understood. I'll save it without text updates."
+  },
+  {
+    "speaker": "agent",
+    "text": "The work order was created. Its number is 86119678. Is there anything else I can help you with?"
+  },
+  {
+    "speaker": "caller",
+    "text": "Could you repeat that work order number slowly so I can write it down?"
+  },
+  {
+    "speaker": "agent",
+    "text": "Sure. 8 6"
+  },
+  {
+    "speaker": "agent",
+    "text": "1, 1, then 9, 6, 7."
+  },
+  {
+    "speaker": "agent",
+    "text": "8. Anything else I can help with?"
+  },
+  {
+    "speaker": "caller",
+    "text": "No, that was it. Thanks for your help."
+  },
+  {
+    "speaker": "agent",
+    "text": "You're welcome."
+  },
+  {
+    "speaker": "agent",
+    "text": "Thank you for calling Contoso. Have a nice day."
+  },
+  {
+    "speaker": "caller",
+    "text": "You too—thanks again."
+  }
+]

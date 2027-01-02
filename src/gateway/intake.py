@@ -25,6 +25,7 @@ class IntakeSnapshot:
     text_decision_sequence: int | None
     text_updates: bool | None
     escalated: bool
+    revised: bool  # An earlier version of this description was already read back.
 
 
 class IntakeDraft:
@@ -46,6 +47,7 @@ class IntakeDraft:
         self._text_decision_sequence: int | None = None
         self._text_updates: bool | None = None
         self._escalated = False
+        self._reviewed_revision: int | None = None
 
     @property
     def snapshot(self) -> IntakeSnapshot:
@@ -63,6 +65,10 @@ class IntakeDraft:
             text_decision_sequence=self._text_decision_sequence,
             text_updates=self._text_updates,
             escalated=self._escalated,
+            revised=(
+                self._reviewed_revision is not None
+                and self._reviewed_revision < self._issue_revision
+            ),
         )
 
     def _require_current(self, revision: int) -> None:
@@ -74,16 +80,19 @@ class IntakeDraft:
         ):
             raise ValueError("issue is stale or escalation is latched")
 
-    def update_description(self, description: str) -> int:
+    def update_description(self, description: str, *, preserve_safety: bool = False) -> int:
         if self._escalated:
             raise ValueError("escalation is latched")
         if not isinstance(description, str) or not description.strip() or len(description) > 512:
             raise ValueError("invalid issue description")
+        if preserve_safety and not self._safety_cleared:
+            raise ValueError("no prior safety clearance to preserve")
         self._issue_revision += 1
         self._description = description.strip()
-        self._safety_question_sequence = None
-        self._safety_answer_sequence = None
-        self._safety_cleared = False
+        if not preserve_safety:
+            self._safety_question_sequence = None
+            self._safety_answer_sequence = None
+            self._safety_cleared = False
         self._duplicate = DuplicateResult.UNKNOWN
         self._approved = False
         self._review_sequence = None
@@ -156,6 +165,11 @@ class IntakeDraft:
             self._text_decision_sequence = None
             self._text_updates = None
 
+    def note_readback(self, revision: int) -> None:
+        """Remember a read-back was sent, even if its wording is never matched."""
+        if self._reviewed_revision is None:
+            self._reviewed_revision = revision
+
     def review_observed(self, revision: int, *, sequence: int) -> None:
         self._require_current(revision)
         if not self._safety_cleared or self._duplicate != DuplicateResult.CLEAR:
@@ -181,6 +195,7 @@ class IntakeDraft:
         ):
             raise ValueError("review must follow prior issue events")
         self._review_sequence = sequence
+        self.note_readback(revision)
         self._approval_sequence = None
         self._approved = False
         self._text_offer_sequence = None

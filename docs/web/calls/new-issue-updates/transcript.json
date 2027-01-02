@@ -1,0 +1,58 @@
+[
+  {
+    "speaker": "caller",
+    "text": "My address is 150 Main Street, Chicago. The elevator doors are stuck open."
+  },
+  {
+    "speaker": "agent",
+    "text": "Okay, the doors are stuck open. I'm checking the service details for 150 Main Street. Before we continue, is anyone trapped, hurt, or otherwise in immediate danger?"
+  },
+  {
+    "speaker": "caller",
+    "text": "No."
+  },
+  {
+    "speaker": "agent",
+    "text": "Got it. No immediate danger. I'm continuing with the report. I'm going to create a new work order for this. I have the issue documented as \"elevator doors are stuck open.\" Would you like to change anything?"
+  },
+  {
+    "speaker": "caller",
+    "text": "It’s also stuck on the 3rd floor."
+  },
+  {
+    "speaker": "agent",
+    "text": "Thanks, the third floor. I'll include that detail as well. With that update, can you reconfirm if anyone is trapped, hurt, or in immediate danger?"
+  },
+  {
+    "speaker": "caller",
+    "text": "No."
+  },
+  {
+    "speaker": "agent",
+    "text": "All right, no immediate danger. I'm updating the report with that."
+  },
+  {
+    "speaker": "agent",
+    "text": "Would you like progress updates by text as this work order moves along?"
+  },
+  {
+    "speaker": "caller",
+    "text": "Yes."
+  },
+  {
+    "speaker": "agent",
+    "text": "Yes, text updates. I'm adding that preference now. The work order was created for elevator doors stuck open on the third floor. The ID is 6640 2704. Text messages will be sent when the status changes. Is there anything else I can help you with?"
+  },
+  {
+    "speaker": "caller",
+    "text": "That was it—no further help needed."
+  },
+  {
+    "speaker": "agent",
+    "text": "Okay."
+  },
+  {
+    "speaker": "agent",
+    "text": "Okay, thank you for calling Contoso. Have a nice day."
+  }
+]

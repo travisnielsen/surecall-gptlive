@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 from contextlib import AsyncExitStack
+from functools import partial
 from urllib.parse import urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -22,6 +23,7 @@ from .calls import Call, is_valid_caller_phone
 from .live_directives import OrderContext
 from .mcp_client import McpConnectivityClient
 from .media import FoundryLiveConnector, GuardedSend, LiveMediaRelay, Playback
+from .recording import start_call_recording
 from .telemetry import create_gateway_telemetry
 from .workflow_actions import create_workflow_runtime
 from .workflow_runtime import WorkflowRuntime
@@ -65,6 +67,9 @@ def app_from_environment() -> FastAPI:
     export_logs = os.environ.get("GATEWAY_EXPORT_LOGS", "false").strip().lower()
     if export_logs not in {"true", "false"}:
         raise ValueError("GATEWAY_EXPORT_LOGS must be true or false")
+    record_calls = os.environ.get("GATEWAY_RECORD_CALLS", "false").strip().lower()
+    if record_calls not in {"true", "false"}:
+        raise ValueError("GATEWAY_RECORD_CALLS must be true or false")
     settings = GatewaySettings(
         public_url=os.environ["GATEWAY_PUBLIC_URL"],
         acs_resource_id=os.environ["ACS_RESOURCE_ID"],
@@ -195,6 +200,13 @@ def app_from_environment() -> FastAPI:
             workflow_observer_factory=workflow_factory,
             greeting_protection_seconds=greeting_protection,
             telemetry=telemetry,
+            start_recording=(
+                partial(
+                    start_call_recording, acs, callback_base=settings.public_url.rstrip("/")
+                )
+                if record_calls == "true"
+                else None
+            ),
         ),
         caller_lookup=mcp,
         startup=startup,

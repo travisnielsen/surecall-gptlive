@@ -44,7 +44,7 @@
               "type": "null"
             }
           ],
-          "description": "For provided values, compare caller evidence to the private reference component. Allow equivalent spoken numbers, abbreviations and clear transcription variants, not different addresses. Never match an unstated component. Null without a reference.",
+          "description": "Comparison with the private reference component; null without a reference.",
           "title": "Match"
         }
       },
@@ -73,7 +73,7 @@
               "type": "null"
             }
           ],
-          "description": "Classify an issue report or a request for existing work-order status. Accepting text updates is not a status request. Otherwise null.",
+          "description": "An issue report or a status request still to be handled, else null.",
           "title": "Intent"
         },
         "street_number": {
@@ -109,11 +109,11 @@
               "type": "null"
             }
           ],
-          "description": "Concise paraphrase of the specific issue details supplied in this utterance, without fillers or added facts. A reference to or approval of an existing description is not itself a description.",
+          "description": "Short summary of the issue details supplied in this utterance.",
           "title": "Issue Description"
         },
         "safety": {
-          "description": "Use danger for a reported immediate hazard. Use no_danger only for an explicit denial of danger. If no safety answer is given or it is unclear, use unknown.",
+          "description": "Safety classification of this utterance.",
           "enum": [
             "danger",
             "no_danger",
@@ -131,8 +131,43 @@
               "type": "null"
             }
           ],
-          "description": "Exact words from this utterance supporting the safety classification. Null when there is no relevant statement.",
+          "description": "Exact caller words supporting safety, else null.",
           "title": "Safety Evidence"
+        },
+        "safety_recheck_required": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For an issue update, whether to ask the safety question again.",
+          "title": "Safety Recheck Required"
+        },
+        "safety_recheck_evidence": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact caller words supporting the recheck recommendation, else null.",
+          "title": "Safety Recheck Evidence"
+        },
+        "question_assessment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuestionAssessment"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Meaning of the assistant question cited in question_event_ids."
         },
         "review_decision": {
           "anyOf": [
@@ -191,7 +226,7 @@
           "title": "Close Decision"
         },
         "topic": {
-          "description": "Use relevant if any part concerns the business flow, even if other parts are off topic; use off_topic only when none of it concerns the business flow.",
+          "description": "Whether the utterance concerns the service workflow.",
           "enum": [
             "relevant",
             "off_topic",
@@ -211,7 +246,7 @@
               "type": "null"
             }
           ],
-          "description": "Event-driven checkpoints: current consecutive unrelated caller speech turns, derived from the conversation, capped at three. Relevant or mixed service speech resets the count. Do not count transcript fragments or delegation events as turns.",
+          "description": "Current run of unrelated caller turns.",
           "title": "Consecutive Off Topic Turns"
         },
         "selected_order_id": {
@@ -226,27 +261,12 @@
           "description": "Unambiguous selection from reference_orders, else null.",
           "title": "Selected Order Id"
         },
-        "duplicate_order_ids": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "For the current issue and reference_orders, IDs of existing matching issues. Empty only for a clear no-match; null if candidates or issue details are unavailable or the comparison is uncertain.",
-          "title": "Duplicate Order Ids"
-        },
         "turn_id": {
           "title": "Turn Id",
           "type": "string"
         },
         "question_event_ids": {
-          "description": "IDs from preceding assistant speech containing the question being answered. Must be nonempty when close_basis is question. Cite only current-request speech with the same generation and issue revision; use all relevant adjacent entries if a question spans provenance entries. Otherwise empty.",
+          "description": "Event IDs of the assistant question being answered, else empty.",
           "items": {
             "type": "string"
           },
@@ -280,7 +300,7 @@
           "title": "Close Evidence"
         },
         "answer_event_ids": {
-          "description": "Native fresh caller event IDs supporting a question-dependent answer. Required for safety, review, SMS or question-based closing answers; empty when no question-dependent answer is supplied.",
+          "description": "Event IDs of the fresh caller speech that answers that question, else empty.",
           "items": {
             "type": "string"
           },
@@ -296,6 +316,9 @@
         "issue_description",
         "safety",
         "safety_evidence",
+        "safety_recheck_required",
+        "safety_recheck_evidence",
+        "question_assessment",
         "review_decision",
         "sms_decision",
         "order_selection",
@@ -303,7 +326,6 @@
         "topic",
         "consecutive_off_topic_turns",
         "selected_order_id",
-        "duplicate_order_ids",
         "turn_id",
         "question_event_ids",
         "close_basis",
@@ -311,6 +333,47 @@
         "answer_event_ids"
       ],
       "title": "EpisodeObservation",
+      "type": "object"
+    },
+    "QuestionAssessment": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "safety",
+            "review",
+            "sms",
+            "close",
+            "handoff"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "complete": {
+          "description": "The cited speech establishes the full relevant question, not a fragment.",
+          "title": "Complete",
+          "type": "boolean"
+        },
+        "safety_coverage": {
+          "description": "Safety aspects the cited speech covers; empty for other question kinds.",
+          "items": {
+            "enum": [
+              "entrapment",
+              "injury",
+              "immediate_danger"
+            ],
+            "type": "string"
+          },
+          "title": "Safety Coverage",
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "complete",
+        "safety_coverage"
+      ],
+      "title": "QuestionAssessment",
       "type": "object"
     }
   },

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import wave
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,22 @@ _CALL_ID = re.compile(r"[a-z0-9][a-z0-9-]*\Z")
 _WAVEFORM_POINTS = 1400
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _WEB_ROOT = _REPO_ROOT / "docs" / "web"
+# Observer output fields that may be published; event and turn IDs are never copied.
+_OBSERVER_FIELDS = (
+    "checkpoint",
+    "intent",
+    "street_number",
+    "street_name",
+    "city",
+    "issue_description",
+    "safety",
+    "safety_recheck_required",
+    "review_decision",
+    "sms_decision",
+    "order_selection",
+    "close_decision",
+    "topic",
+)
 
 
 def _read_json(path: Path) -> Any:
@@ -131,6 +147,22 @@ def _public_waveform(recording_path: Path, channel_speakers: list[str]) -> dict[
     return {"duration": frame_count / frame_rate, "waveforms": waveforms}
 
 
+def _trim_wav(source: Path, destination: Path, seconds: float) -> None:
+    try:
+        with wave.open(str(source), "rb") as recording:
+            skip = round(seconds * recording.getframerate())
+            if skip >= recording.getnframes():
+                raise ValueError("trim start must be shorter than the recording")
+            params = recording.getparams()
+            recording.setpos(skip)
+            frames = recording.readframes(recording.getnframes() - skip)
+        with wave.open(str(destination), "wb") as trimmed:
+            trimmed.setparams(params)
+            trimmed.writeframes(frames)
+    except (OSError, wave.Error) as error:
+        raise ValueError(f"unable to trim recording WAV: {error}") from error
+
+
 def _encode_mp3(source: Path, destination: Path) -> None:
     command = [
         "ffmpeg",
@@ -164,7 +196,28 @@ def _encode_mp3(source: Path, destination: Path) -> None:
         raise ValueError(f"ffmpeg failed to encode MP3 audio: {detail}") from error
 
 
-def _sanitize_timeline(events: list[Any]) -> dict[str, list[dict[str, Any]]]:
+def _observer_summary(checkpoint: Any, output: Any) -> dict[str, Any]:
+    """Reduce one call observer reply to its publishable findings."""
+    try:
+        reply = json.loads(json.loads(output)[0]["parts"][0]["content"])
+        observation = reply["observations"][0]
+        facts = {
+            "checkpoint": checkpoint,
+            **{key: observation.get(key) for key in _OBSERVER_FIELDS[1:]},
+        }
+        for key in ("street_number", "street_name", "city"):
+            facts[key] = ", ".join(str(item["value"]) for item in facts[key] or []) or None
+    except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError) as error:
+        raise ValueError("call observer reply is not in the expected format") from error
+    return {
+        key: value for key, value in facts.items()
+        if value not in (None, "", "unknown") and not (key == "topic" and value == "relevant")
+    }
+
+
+def _sanitize_timeline(
+    events: list[Any], include_delegation_details: bool = False
+) -> dict[str, list[dict[str, Any]]]:
     if not isinstance(events, list):
         raise ValueError("timeline must contain an events list")
     public_events = []
@@ -184,17 +237,92 @@ def _sanitize_timeline(events: list[Any]) -> dict[str, list[dict[str, Any]]]:
                 "status": status,
             }
         )
+        if include_delegation_details:
+            if "decisions" in event:
+                decisions = event["decisions"]
+                if not isinstance(decisions, list) or not all(
+                    isinstance(value, str) for value in decisions
+                ):
+                    raise ValueError("delegation decisions must be a list of strings")
+                public_events[-1]["decisions"] = decisions
+            if "observer" in event:
+                observer = event["observer"]
+                if not isinstance(observer, list) or not all(
+                    isinstance(item, dict) for item in observer
+                ):
+                    raise ValueError("delegation observer findings must be a list of objects")
+                public_events[-1]["observer"] = [
+                    {
+                        key: item[key] for key in _OBSERVER_FIELDS
+                        if isinstance(item.get(key), str | bool)
+                    }
+                    for item in observer
+                ]
+            if "response" in event:
+                response = event["response"]
+                if not isinstance(response, list) or not all(
+                    isinstance(item, dict)
+                    and item.get("type") in {"thinking", "commentary"}
+                    and isinstance(item.get("content"), str)
+                    for item in response
+                ):
+                    raise ValueError("delegation response must contain thinking/commentary content")
+                public_events[-1]["response"] = [
+                    {"type": item["type"], "content": item["content"]} for item in response
+                ]
     return {"events": public_events}
 
 
-def _public_timeline(source: Path, trace_json: Path | None) -> dict[str, list[dict[str, Any]]]:
+def _public_timeline(
+    source: Path, trace_json: Path | None, include_delegation_details: bool = False
+) -> dict[str, list[dict[str, Any]]]:
     if trace_json:
         rows = _read_json(trace_json)
         if not isinstance(rows, list):
             raise ValueError("trace JSON must contain a list of spans")
         # Gateway span times share the recording's wall clock. Voice agent media offsets drift.
         started = _recording_start(source)
+        decisions: dict[str, list[str]] = {}
+        responses: dict[str, Any] = {}
+        if include_delegation_details:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                dimensions = row.get("customDimensions") or {}
+                identifier = dimensions.get("app.delegation.id")
+                directive = dimensions.get("app.directive")
+                if (
+                    row.get("name") == "gateway.directive"
+                    and identifier
+                    and directive
+                    and dimensions.get("app.outcome") == "success"
+                ):
+                    decisions.setdefault(identifier, []).append(directive)
+                identifier = dimensions.get("microsoft.foundry.voice.delegation.id")
+                output = dimensions.get("microsoft.foundry.voice.delegation.output")
+                if identifier and output is not None:
+                    try:
+                        responses[identifier] = json.loads(output)
+                    except (TypeError, json.JSONDecodeError) as error:
+                        raise ValueError("delegation response is not valid JSON") from error
         events = []
+        replies: dict[str, Any] = {}
+        observations: list[tuple[datetime, str, Any]] = []
+        if include_delegation_details:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                dimensions = row.get("customDimensions") or {}
+                identifier = dimensions.get("gen_ai.response.id")
+                if not identifier:
+                    continue
+                if str(row.get("name", "")).startswith("invoke_agent call-observer"):
+                    replies[identifier] = dimensions.get("gen_ai.output.messages")
+                elif row.get("name") == "gateway.call_observer.observe":
+                    observations.append((
+                        _timestamp(row.get("timestamp")), identifier,
+                        dimensions.get("app.checkpoint"),
+                    ))
         for row in rows:
             if not isinstance(row, dict) or row.get("name") != "gateway.delegation":
                 continue
@@ -208,14 +336,28 @@ def _public_timeline(source: Path, trace_json: Path | None) -> dict[str, list[di
                     "status": dimensions.get("app.outcome", "unknown"),
                 }
             )
-        return _sanitize_timeline(events)
+            identifier = dimensions.get("app.delegation.id")
+            if identifier in decisions:
+                events[-1]["decisions"] = list(dict.fromkeys(decisions[identifier]))
+            if identifier in responses:
+                events[-1]["response"] = responses[identifier]
+            begin = _timestamp(row.get("timestamp"))
+            end = begin + timedelta(milliseconds=float(row.get("duration") or 0))
+            findings = [
+                _observer_summary(checkpoint, replies[reply])
+                for observed, reply, checkpoint in sorted(observations, key=lambda item: item[0])
+                if begin <= observed <= end and reply in replies
+            ]
+            if findings:
+                events[-1]["observer"] = findings
+        return _sanitize_timeline(events, include_delegation_details)
     path = source / "call-timeline.json"
     if not path.exists():
         return {"events": []}
     payload = _read_json(path)
     if not isinstance(payload, dict) or not isinstance(payload.get("events", []), list):
         raise ValueError("call-timeline.json must contain an events list")
-    return _sanitize_timeline(payload.get("events", []))
+    return _sanitize_timeline(payload.get("events", []), include_delegation_details)
 
 
 def publish_call(
@@ -226,6 +368,8 @@ def publish_call(
     web_root: Path = _WEB_ROOT,
     trace_json: Path | None = None,
     compress_mp3: bool = False,
+    trim_start: float = 0,
+    include_delegation_details: bool = False,
 ) -> Path:
     if not _CALL_ID.fullmatch(call_id):
         raise ValueError("call id must contain lowercase letters, numbers, and hyphens")
@@ -240,7 +384,11 @@ def publish_call(
 
     transcript = _public_transcript(source)
     channels = _public_channels(source)
-    timeline = _public_timeline(source, trace_json)
+    timeline = _public_timeline(source, trace_json, include_delegation_details)
+    if not math.isfinite(trim_start) or trim_start < 0:
+        raise ValueError("trim start must be a non-negative number of seconds")
+    for event in timeline["events"]:
+        event["start_ms"] = max(0, event["start_ms"] - round(trim_start * 1000))
     catalog_path = web_root / "calls" / "index.json"
     if catalog_path.exists():
         catalog = _read_json(catalog_path)
@@ -254,13 +402,17 @@ def publish_call(
     call_dir = web_root / "calls" / call_id
     if call_dir.exists():
         raise FileExistsError(f"call directory already exists: {call_dir}")
-    waveform = _public_waveform(audio_files[0], channels[0]["channel_speakers"])
     recording_name = "recording.mp3" if compress_mp3 else "recording.wav"
     with tempfile.TemporaryDirectory() as temporary_directory:
         recording_source = audio_files[0]
+        if trim_start:
+            recording_source = Path(temporary_directory) / "trimmed.wav"
+            _trim_wav(audio_files[0], recording_source, trim_start)
+        waveform = _public_waveform(recording_source, channels[0]["channel_speakers"])
         if compress_mp3:
-            recording_source = Path(temporary_directory) / recording_name
-            _encode_mp3(audio_files[0], recording_source)
+            encoded = Path(temporary_directory) / recording_name
+            _encode_mp3(recording_source, encoded)
+            recording_source = encoded
         call_dir.mkdir(parents=True)
         shutil.copyfile(recording_source, call_dir / recording_name)
     _write_json(call_dir / "transcript.json", transcript)
@@ -294,17 +446,29 @@ def main() -> int:
     parser.add_argument("--title", required=True)
     parser.add_argument("--description", default="")
     parser.add_argument(
+        "--include-delegation-details",
+        action="store_true",
+        help="publish reviewed gateway actions and GPT-Live response content (synthetic data only)",
+    )
+    parser.add_argument(
         "--trace-json",
         type=Path,
         help=(
             "optional raw span JSON from the call-analysis script; "
-            "only delegation timings are published"
+            "delegation timings, plus reviewed details when explicitly enabled"
         ),
     )
     parser.add_argument(
         "--compress-mp3",
         action="store_true",
         help="publish a 96 kbps MP3 instead of WAV (requires FFmpeg with libmp3lame on PATH)",
+    )
+    parser.add_argument(
+        "--trim-start",
+        type=float,
+        default=0,
+        metavar="SECONDS",
+        help="cut this much audio from the start, such as a ringback tone",
     )
     parser.add_argument(
         "--confirm-public",
@@ -324,6 +488,8 @@ def main() -> int:
             args.description,
             trace_json=args.trace_json,
             compress_mp3=args.compress_mp3,
+            trim_start=args.trim_start,
+            include_delegation_details=args.include_delegation_details,
         )
     except (FileExistsError, ValueError) as error:
         parser.error(str(error))
